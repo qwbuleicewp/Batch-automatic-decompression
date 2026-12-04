@@ -8,16 +8,17 @@
 1. 双击运行，弹出可切换置顶的窗口；把一个或多个压缩包拖进窗口即可批量处理。
 2. 解压模式固定为"解压到压缩包所在文件夹"（保留压缩包内部目录结构）。
    例：E:\\1\\5\\2.RAR  ->  E:\\1\\5\\ 下面。
-3. 密码组保存在本地 txt（一行一个密码）。解压时先试"上一次成功的密码"，
-   再按 txt 里的顺序逐个尝试，最后试空密码。
+3. 密码组保存在本地 txt（一行一个密码）。解压时先试空密码，
+   再试"上一次成功的密码"，最后按 txt 里的顺序逐个尝试。
+   这样无密码压缩包不会被误记成"用了上次成功的密码"。
 4. 遇到解压失败自动跳过该文件，继续处理队列里的下一个。
 5. 解压成功后删除压缩包（默认删除到回收站，可改为彻底删除）。
 6. 窗口顶部三个按钮（三等分占满一行）：
    - 密码组设置：展开/收起内嵌面板，编辑密码 txt 与删除/覆盖等开关
    - 置顶开关：默认开启，可点击关闭/开启
    - 强转模式 开/关
-     开启时，非压缩后缀的文件会被依次追加 .zip / .001 / .rar / .7z 再尝试；
-     四次都失败则还原文件名并跳过。关闭时非压缩文件直接跳过。
+     开启时，非压缩后缀的文件会被依次追加 .zip / .rar / .7z 再尝试；
+     三次都失败则还原文件名并跳过。关闭时非压缩文件直接跳过。
 7. 日志区右上角两个按钮：清除成功日志和队列 / 清除全部日志和队列。
 
 依赖
@@ -67,11 +68,17 @@ ARCHIVE_EXTS = {
     ".cab", ".iso", ".wim", ".zst", ".lz", ".lzma", ".arj", ".lzh", ".ace",
 }
 
-#: 强转模式依次追加的后缀（顺序即尝试顺序，按需求固定为这 4 个）
-STRONG_SUFFIXES = (".zip", ".001", ".rar", ".7z")
+#: 强转模式依次追加的后缀（顺序即尝试顺序，按需求固定为这 3 个）
+#: 不试 .001：Bandizip 会把任意文件当 Split 裸流"成功"解出垃圾文件
+STRONG_SUFFIXES = (".zip", ".rar", ".7z")
 
-#: 分卷命名 xxxx.001 / xxxx.002
-PART_RE = re.compile(r"^(?P<stem>.+)\.(?P<num>\d{3})$")
+#: 带编号的文件名：stem.NNN+任意尾巴（NNN 为 2~4 位数字）
+#: 覆盖 xxxx.001 / xxxx.001删 / asd.001.jpg / asd.002.MP3
+#: 注意：单独一个这样的文件不一定是分卷，必须由 find_volume_group 找"组证据"
+NUMBERED_RE = re.compile(r"^(?P<stem>.+?)\.(?P<num>\d{2,4})(?P<tail>.*)$")
+
+#: 保留旧名给可能外部引用的地方；语义已扩展为"带编号文件名"
+PART_RE = NUMBERED_RE
 
 #: 默认配置
 DEFAULT_SETTINGS = {
@@ -79,6 +86,9 @@ DEFAULT_SETTINGS = {
     "always_on_top": True,         # 窗口置顶（默认开启）
     "auto_refresh": 1,             # 资源管理器刷新：0=从不 1=每成功一个 2=队列结束
     "auto_clear_on_drop": True,    # 拖入新文件时自动清除已完成的队列和日志
+    "external_tool_enable": False, # 预留：外部工具辅助解包（默认关闭）
+    "external_tool_path": "",      # 预留：外部工具可执行文件路径
+    "external_tool_args": "",      # 预留：外部工具命令行参数模板
     "recycle_bin": True,           # 删除压缩包时放进回收站（False = 彻底删除）
     "overwrite": True,             # 目标文件夹已有同名文件时覆盖
     "keep_on_warning": True,       # 解压工具返回"警告"时保留压缩包不删除
@@ -275,6 +285,81 @@ def kind_from_ext(path: Path) -> str:
     }.get(ext, "")
 
 
+def split_volume_info(path: Path):
+    """拆分带编号文件名，返回 (stem, number, tail)；无编号返回 None。
+
+    支持 xxxx.001 / xxxx.001删 / asd.001.jpg / asd.002.MP3。
+    注意：这里只解析"文件名长得像编号文件"，**不判断它是否真是分卷**；
+    真分卷由 find_volume_group 用同目录/同批的组证据确认。
+    """
+    match = NUMBERED_RE.match(path.name)
+    if not match:
+        return None
+    return match.group("stem"), match.group("num"), match.group("tail") or ""
+
+
+def _folder_key(path: Path) -> str:
+    try:
+        return str(path.parent.resolve()).lower()
+    except OSError:
+        return str(path.parent).lower()
+
+
+def volume_group_key(path: Path):
+    """同一组分卷的稳定标识（同目录 + 同名干 + 同号码宽度）。
+
+    不含 tail：asd.001.jpg 与 asd.002.MP3 尾巴不同但属于同一组。
+    """
+    info = split_volume_info(path)
+    if info is None:
+        return None
+    stem, number, _tail = info
+    return _folder_key(path), stem.lower(), len(number)
+
+
+def find_volume_group(path: Path, batch_paths=()) -> List[Path]:
+    """找出 path 所在的分卷组（至少 2 个不同编号），按编号排序返回。
+
+    组证据来源：path 的同目录文件 + 本次拖拽的同批文件。两者取并集，
+    只保留与 path 同目录、同 stem、同号码宽度的其它编号文件。
+    单个 asd.001.jpg（没有 asd.002.* 同伴）不会构成组。
+    """
+    info = split_volume_info(path)
+    if info is None:
+        return []
+    stem, number, _tail = info
+    width = len(number)
+    folder = _folder_key(path)
+
+    members: dict = {number: path}
+    pool: List[Path] = []
+    try:
+        pool.extend(p for p in path.parent.iterdir() if p.is_file())
+    except OSError:
+        pass
+    for item in batch_paths:
+        p = Path(str(item).strip().strip('"'))
+        if p.is_file() and _folder_key(p) == folder:
+            pool.append(p)
+
+    for candidate in pool:
+        if _folder_key(candidate) != folder:
+            continue
+        other = split_volume_info(candidate)
+        if other is None:
+            continue
+        other_stem, other_num, _ = other
+        if other_stem.lower() != stem.lower() or len(other_num) != width:
+            continue
+        if other_num == number:
+            continue
+        members.setdefault(other_num, candidate)
+
+    if len(members) < 2:
+        return []
+    return [members[key] for key in sorted(members)]
+
+
 def resolve_archive_path(path: Path) -> Path:
     """把分卷的任意一卷，解析成"应当交给解压工具的那一卷"。
 
@@ -309,14 +394,12 @@ def resolve_archive_path(path: Path) -> Path:
                     return first
         return path
 
-    # xxxx.001 -> 首卷；xxxx.002 -> 找 xxxx.001
-    match = PART_RE.match(name)
-    if not match:
-        return path
-    if match.group("num") == "001":
-        return path
-    first = path.with_name(f"{match.group('stem')}.001")
-    return first if first.is_file() else path
+    # 带编号文件：先找同组，用组里编号最小的那一卷作为首卷交给解压工具。
+    # 尾巴可以不同（asd.001.jpg / asd.002.MP3），所以按组证据而非拼文件名。
+    group = find_volume_group(path)
+    if group:
+        return group[0]
+    return path
 
 
 def is_probably_archive(path: Path) -> bool:
@@ -325,12 +408,18 @@ def is_probably_archive(path: Path) -> bool:
     注意：这里刻意只看后缀。像 1.txt 这种"真实是 zip 但后缀不对"的文件，
     按需求应由"强转模式"去追加后缀后尝试，而不是在普通模式下被解压。
     """
-    return path.suffix.lower() in ARCHIVE_EXTS
+    # 分卷号后带额外字符时后缀不是标准扩展名（如 1.001删），需靠分卷识别
+    return path.suffix.lower() in ARCHIVE_EXTS or split_volume_info(path) is not None
 
 
 def is_split_volume(path: Path) -> bool:
-    """是否是 xxxx.001 / xxxx.002 这种纯数字分卷。"""
-    return bool(PART_RE.match(path.name))
+    """是否确属分卷组（至少两个同 stem 不同编号的文件，且文件头是压缩格式）。
+
+    单个 asd.001.jpg 若无同伴、或文件头不是压缩包，都不算分卷。
+    """
+    if not find_volume_group(path):
+        return False
+    return header_is_archive(path)
 
 
 def header_is_archive(path: Path) -> bool:
@@ -381,25 +470,24 @@ def load_password_file(path: Path) -> List[str]:
 
 
 def build_candidates(passwords: Sequence[str], known: Sequence[str]) -> List[str]:
-    """候选密码顺序：上次成功 > 已记住的成功密码 > 密码组 > 空密码。"""
-    seen = set()
-    ordered: List[str] = []
+    """候选密码顺序：空密码 > 上次成功 > 已记住的成功密码 > 密码组。
+
+    空密码必须排第一：Bandizip 对无密码压缩包传任何密码都会返回成功，
+    若先试上次成功的密码，无密码文件会被误记成"用了那个密码"。
+    """
+    seen = {""}
+    ordered = [""]
     for item in list(known) + list(passwords):
-        if item in seen:
+        if not item or item in seen:
             continue
         seen.add(item)
         ordered.append(item)
-    if "" not in seen:
-        ordered.append("")
     return ordered
 
 
-def mask_password(password: str) -> str:
-    if not password:
-        return "空密码"
-    if len(password) <= 2:
-        return password[0] + "***"
-    return password[:2] + "***"
+def display_password(password: str) -> str:
+    """日志里显示完整密码（按要求不做脱敏）。"""
+    return password if password else "空密码"
 
 
 # ---------------------------------------------------------------- 命令行引擎
@@ -655,6 +743,15 @@ def classify_failure(text: str) -> str:
     return "解压失败"
 
 
+def is_structural_error(reason: str) -> bool:
+    """这类错误换密码也没用，应立即停止密码循环。"""
+    return reason in (
+        "不是有效的压缩包（或文件已损坏）",
+        "无法读取压缩包数据（可能缺少分卷）",
+        "不支持的压缩/加密算法",
+    )
+
+
 def build_engine(settings: "SettingsStore") -> CliEngine | "PythonEngine":
     """选引擎：Bandizip 优先，其次 7-Zip，最后内置 Python 引擎。"""
     bz = find_bandizip(str(settings.data.get("engine_bandizip") or ""))
@@ -782,7 +879,26 @@ class PythonEngine:
 # ---------------------------------------------------------------- 文件系统操作
 
 STAGE_PREFIX = ".auto_unzip_"
+MOVE_FAILED_DIR_NAME = "移动失败"   # 移动失败时暂存目录的可读名称
 _STAGE_COUNTER = itertools.count()
+
+
+def rename_failed_stage(stage: Path, parent: Path) -> Path:
+    """把"解压成功但移动失败"的暂存目录改成易识别的名字。
+
+    默认叫"移动失败"，已存在则依次用"移动失败(2)"、"移动失败(3)"…，
+    避免覆盖之前失败留下的数据。
+    """
+    target = parent / MOVE_FAILED_DIR_NAME
+    number = 2
+    while target.exists():
+        target = parent / f"{MOVE_FAILED_DIR_NAME}({number})"
+        number += 1
+    try:
+        stage.rename(target)
+        return target
+    except OSError:
+        return stage
 
 
 def make_stage_dir(parent: Path) -> Optional[Path]:
@@ -972,7 +1088,7 @@ class Processor:
         self.last_extraction_failed = False
 
     # ---- 对外入口 ----
-    def process_one(self, path: Path) -> FileReport:
+    def process_one(self, path: Path, batch_paths=()) -> FileReport:
         path = Path(path)
         try:
             if not path.is_file():
@@ -982,20 +1098,37 @@ class Processor:
             size = _human_size(path.stat().st_size)
             self.log(f"■ {path.name}  ({size})")
 
+            # 1) 先找分卷组证据（同目录 + 本批拖拽文件）
+            group = find_volume_group(path, batch_paths)
+            if group:
+                first = group[0]
+                self.log(f"  · 识别为分卷组：{len(group)} 卷，首卷 {first.name}")
+                # 首卷文件头必须真是压缩格式：Bandizip 会把任意 .001 当裸流"成功"
+                if not header_is_archive(first):
+                    self.log("  · 首卷文件头不是压缩格式，不是有效分卷")
+                else:
+                    # 后缀被改的分卷（如 my.001.mp4/my.002.png）Bandizip 按错格式
+                    # 解析会失败。临时改成标准 .001/.002 后缀再解压，结束后还原。
+                    report = self._process_volume_group(group, display=path)
+                    if report.status == "success":
+                        return report
+                    self.log("  · 按分卷解压未成功，改按单个文件尝试")
+
+            # 2) 按单个文件尝试：先把 .z01 / .part1.rar 这类解析到主卷，
+            #    再按后缀/内容识别；不是无脑试压
             target = resolve_archive_path(path)
             if target != path:
-                self.log(f"  · 识别为分卷，使用首卷：{target.name}")
-
+                self.log(f"  · 解析到主卷：{target.name}")
             if is_probably_archive(target):
-                # 纯数字分卷必须文件头真是压缩格式；Bandizip 会把任意 xxx.001
-                # 当成 "Split" 裸流"成功"解出一个同名垃圾文件。
-                if is_split_volume(target) and not header_is_archive(target):
-                    self.log("  · 跳过：文件头不是压缩格式，不是有效分卷")
-                    return FileReport(path, "skipped", "不是有效的分卷压缩包")
-                return self._process_archive(target, display=path)
+                report = self._process_archive(target, display=path)
+                if report.status == "success":
+                    return report
+                if not self.settings.strong_mode:
+                    return report
 
+            # 3) 单文件也失败：才轮到强转 / 跳过
             if not self.settings.strong_mode:
-                self.log("  · 跳过：不是压缩文件（强转模式未开启）")
+                self.log("  · 跳过：不是可解压文件（强转模式未开启）")
                 return FileReport(path, "skipped", "非压缩文件，强转模式未开启")
 
             return self._process_strong(path)
@@ -1004,6 +1137,58 @@ class Processor:
             return FileReport(path, "failed", f"{type(exc).__name__}: {exc}")
 
     # ---- 普通压缩包 / 强转模式 ----
+    def _process_volume_group(self, group: List[Path], display: Path) -> FileReport:
+        """解压分卷组：临时改成标准 .001/.002 后缀，骗过 Bandizip 的格式识别。
+
+        后缀被改的分卷（如 my.001.mp4 / my.002.png）文件头是真的 7z/zip/rar，
+        但 Bandizip 按 .mp4/.png 解析会报"未知格式"。改成标准数字后缀后它就能
+        正确识别为分卷流。解压结束（成功会删掉分卷）后还原未删除的文件名。
+        """
+        if not group:
+            return FileReport(display, "failed", "空分卷组")
+
+        first_info = split_volume_info(group[0])
+        stem_text = first_info[0] if first_info else group[0].stem
+        folder = group[0].parent
+        # 统一保存 (改名后的路径, 原路径)，便于 finally 还原
+        renamed: List[Tuple[Path, Path]] = []
+        try:
+            # 先都改成临时名，避免改名过程中与同目录其它文件冲突
+            prepared: List[Tuple[Path, Path, str]] = []  # (临时路径, 原路径, 标准名)
+            for index, member in enumerate(group, start=1):
+                info = split_volume_info(member)
+                number = info[1] if info else f"{index:03d}"
+                width = len(number)
+                std_name = f"{stem_text}.{int(number):0{width}d}"
+                tmp_name = f"{std_name}.__tmp{next(_STAGE_COUNTER)}"
+                tmp_path = member.with_name(tmp_name)
+                os.rename(member, tmp_path)
+                renamed.append((tmp_path, member))
+                prepared.append((tmp_path, member, std_name))
+
+            # 再把临时名改成标准名（此时标准名已空出）
+            final_paths: List[Path] = []
+            for tmp_path, _original, std_name in prepared:
+                final = tmp_path.with_name(std_name)
+                os.rename(tmp_path, final)
+                final_paths.append(final)
+                # 更新映射：现在 final 才是需要还原的
+                renamed.remove((tmp_path, _original))
+                renamed.append((final, _original))
+
+            report = self._process_archive(final_paths[0], display=display)
+            return report
+        except OSError as exc:
+            return FileReport(display, "failed", f"分卷改名失败：{exc}")
+        finally:
+            # 还原仍存在的改名文件（成功解压后压缩包已被删除，自然不存在）
+            for renamed_path, original in reversed(renamed):
+                if renamed_path.exists() and not original.exists():
+                    try:
+                        os.rename(renamed_path, original)
+                    except OSError:
+                        pass
+
     def _process_archive(self, archive: Path, display: Path) -> FileReport:
         ok, _warning, detail = self._extract_and_finish(archive)
         if ok:
@@ -1012,7 +1197,7 @@ class Processor:
         return FileReport(display, "failed", detail)
 
     def _process_strong(self, path: Path) -> FileReport:
-        """强转模式：依次追加 .zip / .001 / .rar / .7z 后尝试解压。"""
+        """强转模式：依次追加 .zip / .rar / .7z 后尝试解压。"""
         for suffix in STRONG_SUFFIXES:
             if self._abort():
                 return FileReport(path, "cancelled", "已取消")
@@ -1027,21 +1212,15 @@ class Processor:
                 continue
 
             self.log(f"  · 按 {suffix} 解析（{candidate.name}）")
-            # 纯数字分卷（xxx.001）必须文件头确实是压缩格式，否则 Bandizip 会把
-            # 任意文件当成 "Split" 裸流"成功"解出一个同名垃圾文件。
-            if suffix == ".001" and is_split_volume(candidate) and not header_is_archive(candidate):
-                self.log("    - 文件头不是压缩格式，跳过该后缀")
-                try:
-                    os.rename(candidate, path)
-                except OSError as exc:
-                    self.log(f"  ! 无法还原文件名：{exc}")
-                    return FileReport(path, "failed", f"无法还原文件名：{exc}")
-                continue
 
             try:
                 ok, _warning, detail = self._extract_and_finish(candidate)
             except Exception as exc:  # noqa: BLE001
                 ok, detail = False, f"{type(exc).__name__}: {exc}"
+
+            # 解压本身成功、只是移动失败时，不要再试其它后缀：
+            # 否则同一个包会被解四次，生成多个"移动失败"目录
+            move_failed = detail.startswith("移动失败：")
 
             # 没被删除（失败 / 仅警告）就还原原文件名
             if candidate.exists():
@@ -1053,9 +1232,12 @@ class Processor:
 
             if ok:
                 return FileReport(path, "success", detail)
+            if move_failed:
+                self.log("  · 解压成功但移动失败，停止尝试其它后缀")
+                return FileReport(path, "failed", detail)
 
-        self.log("  · 四个后缀均尝试失败，已跳过（文件名已还原）")
-        return FileReport(path, "skipped", "四种后缀尝试均失败")
+        self.log("  · 三种后缀均尝试失败，已跳过（文件名已还原）")
+        return FileReport(path, "skipped", "三种后缀尝试均失败")
 
     # ---- 核心：试密码 + 解压 + 合并 + 删除 ----
     def _extract_and_finish(self, archive: Path) -> Tuple[bool, bool, str]:
@@ -1065,7 +1247,7 @@ class Processor:
             return False, False, f"无法在 {parent} 创建临时目录（可能无写权限）"
 
         candidates = build_candidates(self._passwords(), self.settings.known_passwords)
-        self.log(f"  · 候选密码 {len(candidates)} 个（首个为上次成功密码）")
+        self.log(f"  · 候选密码 {len(candidates)} 个（首个为空密码）")
 
         found = False
         warning = False
@@ -1087,8 +1269,14 @@ class Processor:
             message = msg
             reason_i = classify_failure(msg)
             reasons.append(reason_i)
-            self.log(f"    - 第 {index} 个密码（{mask_password(password)}）失败：{reason_i}")
+            self.log(f"    - 第 {index} 个密码（{display_password(password)}）失败：{reason_i}")
             clear_dir(stage)
+
+            # 结构性错误（未知格式/文件损坏/数据损坏）：换密码也没用，
+            # 立即停止后续密码尝试，避免 Bandizip 反复弹"未知文件格式"对话框
+            if is_structural_error(reason_i):
+                self.log("    - 结构性错误，停止尝试其余密码")
+                break
 
         if not found:
             shutil.rmtree(stage, ignore_errors=True)
@@ -1100,9 +1288,10 @@ class Processor:
                     break
             else:
                 reason = reasons[-1] if reasons else "所有候选密码均失败"
-            return False, False, f"{reason}（已尝试 {len(candidates)} 个密码）"
+            tried_count = index if reasons else 0
+            return False, False, f"{reason}（已尝试 {tried_count} 个密码）"
         if success_password:
-            self.log(f"  · 解压成功（密码：{mask_password(success_password)}）")
+            self.log(f"  · 解压成功（密码：{display_password(success_password)}）")
         else:
             self.log("  · 解压成功（无密码）")
         if success_password and self._on_password_success:
@@ -1110,8 +1299,10 @@ class Processor:
 
         error = merge_tree(stage, parent, self.settings.overwrite)
         if error:
+            failed_dir = rename_failed_stage(stage, parent)
             self.log(f"  ! 移动到目标文件夹失败：{error}")
-            return False, False, f"移动失败：{error}（内容保留在 {stage}）"
+            self.log(f"  · 解压出的内容已保留在：{failed_dir.name}")
+            return False, False, f"移动失败：{error}（内容保留在 {failed_dir.name}）"
         shutil.rmtree(stage, ignore_errors=True)
 
         if warning and self.settings.keep_on_warning:
@@ -1153,19 +1344,10 @@ class Processor:
         folder = archive.parent
         found: List[Path] = []
 
-        # 形式一：xxxx.001 / xxxx.002 ...
-        match = PART_RE.match(name)
-        if match and match.group("num") in ("001", "01", "1"):
-            stem = match.group("stem")
-            width = len(match.group("num"))
-            number = 2
-            while number < 10000:
-                sibling = folder / f"{stem}.{number:0{width}d}"
-                if sibling.is_file():
-                    found.append(sibling)
-                    number += 1
-                    continue
-                break
+        # 形式一：xxxx.001 / xxxx.002（含 xxxx.001删、asd.001.jpg/asd.002.MP3 变体）
+        group = find_volume_group(archive)
+        if group:
+            found.extend(item for item in group if item != archive)
             return found
 
         # 形式二：xxxx.zip + xxxx.z01 / xxxx.z02 ...（zip 分卷）
@@ -1222,6 +1404,9 @@ class SettingsPanel(ttk.Frame):
         self.var_clear_on_drop = tk.BooleanVar(
             value=bool(app.settings.data.get("auto_clear_on_drop", True))
         )
+        self.var_external_tool = tk.BooleanVar(
+            value=bool(app.settings.data.get("external_tool_enable", False))
+        )
 
         path_text = str(app.settings.password_file)
         ttk.Label(
@@ -1255,6 +1440,14 @@ class SettingsPanel(ttk.Frame):
         ttk.Checkbutton(options, text="拖入新文件时自动清除之前已完成的队列和日志（默认勾选）",
                         variable=self.var_clear_on_drop).pack(anchor="w")
 
+        # ---- 预留：外部工具辅助解包（解除伪装 / 特定加密压缩）----
+        ext_row = ttk.Frame(options)
+        ext_row.pack(fill="x", pady=(4, 0))
+        ttk.Checkbutton(ext_row, text="启用外部工具辅助解包（预留功能，默认关闭）",
+                        variable=self.var_external_tool).pack(side="left")
+        ttk.Button(ext_row, text="外部工具设置…",
+                   command=self._open_external_tool_config).pack(side="right")
+
         known = app.settings.known_passwords
         known_row = ttk.Frame(options)
         known_row.pack(fill="x", pady=(6, 0))
@@ -1284,6 +1477,21 @@ class SettingsPanel(ttk.Frame):
         self.app.settings.save()
         messagebox.showinfo("提示", "已清除记住的成功密码。", parent=self)
 
+    def _open_external_tool_config(self) -> None:
+        """预留：外部工具（解除伪装 / 特定软件加密压缩）的配置入口。
+
+        当前版本只提供设置项与提示，不执行任何外部程序；即使勾选启用也不会
+        改变现有解压流程。后续可在此填入具体工具路径与参数模板。
+        """
+        messagebox.showinfo(
+            "外部工具辅助解包（预留）",
+            "此功能为预留入口，当前版本暂不执行任何外部程序。\n\n"
+            "设计用途：当常规解压与强转都失败时，先把文件复制到独立文件夹，\n"
+            "再调用其它工具逐步解除伪装或处理特定软件生成的加密压缩包。\n\n"
+            "现在即使勾选「启用」也不会有任何实际操作，不影响现有功能。",
+            parent=self,
+        )
+
     def _save(self) -> None:
         content = self.text.get("1.0", "end-1c")
         lines = [line.rstrip() for line in content.splitlines()]
@@ -1301,6 +1509,7 @@ class SettingsPanel(ttk.Frame):
         self.app.settings.data["overwrite"] = bool(self.var_overwrite.get())
         self.app.settings.data["keep_on_warning"] = bool(self.var_keep_warn.get())
         self.app.settings.data["auto_clear_on_drop"] = bool(self.var_clear_on_drop.get())
+        self.app.settings.data["external_tool_enable"] = bool(self.var_external_tool.get())
         self.app.settings.save()
         self.app.log(f"密码组已保存（{len(load_password_file(self.app.settings.password_file))} 个密码）")
 
@@ -1314,7 +1523,7 @@ class App:
         self.logger = RunLogger(self.settings.dir)
         self.engine = build_engine(self.settings)
 
-        self.queue_q: "queue.Queue[Tuple[str, Path]]" = queue.Queue()
+        self.queue_q: "queue.Queue[Tuple[str, Path, List[Path]]]" = queue.Queue()
         self.ui_q: "queue.Queue[tuple]" = queue.Queue()
         self.stop_event = threading.Event()
         self.busy = False
@@ -1323,6 +1532,7 @@ class App:
         # 只记录"仍在队列中/正在处理"的文件，处理完成后即释放，
         # 这样用户改了强转模式或密码后重新拖入同一文件可以重试。
         self._active_paths: set = set()
+        self._volume_groups: dict = {}       # 同组分卷只入队一次：group key -> 已入队的文件名
 
         self._refresh_folders: set = set()   # 状态2：本批次待刷新的文件夹
         self._batch_had_success = False
@@ -1614,6 +1824,7 @@ class App:
         for iid in self.tree.get_children():
             self.tree.delete(iid)
         self._active_paths.clear()
+        self._volume_groups.clear()
         self.stats = {"success": 0, "skipped": 0, "failed": 0, "cancelled": 0}
         self._refresh_stats()
 
@@ -1739,6 +1950,8 @@ class App:
     def add_paths(self, paths: Iterable[str]) -> None:
         added = 0
         cleared = False
+        # 本批有效文件路径：作为分卷组判定的第二证据来源（同目录之外的队列文件）
+        batch: List[Path] = []
         for item in paths:
             path = Path(str(item).strip().strip('"'))
             if not path.exists():
@@ -1747,12 +1960,18 @@ class App:
             if path.is_dir():
                 self.log(f"忽略：暂不支持文件夹 -> {path}")
                 continue
+            batch.append(path)
             try:
                 key = str(path.resolve()).lower()
             except OSError:
                 key = str(path).lower()
             if key in self._active_paths:
                 self.log(f"忽略：重复文件（正在队列中）-> {path.name}")
+                continue
+            # 同一组分卷只入队一次（交给首卷解压），避免 1.001 / 1.002 被拆成两个任务
+            group = volume_group_key(path)
+            if group is not None and group in self._volume_groups:
+                self.log(f"忽略：同组分卷（已用 {self._volume_groups[group]}）-> {path.name}")
                 continue
             # 拖入新文件时，先清除之前已完成的队列行和日志（默认开启）
             if not cleared and bool(self.settings.data.get("auto_clear_on_drop", True)):
@@ -1761,11 +1980,13 @@ class App:
                     self.log(f"已自动清除之前完成的 {n} 条队列与日志")
                 cleared = True
             self._active_paths.add(key)
+            if group is not None:
+                self._volume_groups[group] = path.name
 
             self.counter += 1
             iid = f"row{self.counter}"
             self.tree.insert("", "end", iid=iid, values=(path.name, "排队中", ""))
-            self.queue_q.put((iid, path))
+            self.queue_q.put((iid, path, list(batch)))
             added += 1
 
         if added:
@@ -1784,7 +2005,7 @@ class App:
     def _worker_loop(self) -> None:
         while not self.stop_event.is_set():
             try:
-                iid, path = self.queue_q.get(timeout=0.2)
+                iid, path, batch_paths = self.queue_q.get(timeout=0.2)
             except queue.Empty:
                 continue
             if self.stop_event.is_set():
@@ -1792,7 +2013,7 @@ class App:
             self.ui_q.put(("status", iid, "处理中…", ""))
             self.ui_q.put(("busy", True))
             try:
-                report = self.processor.process_one(path)
+                report = self.processor.process_one(path, batch_paths)
             except Exception:  # noqa: BLE001
                 report = FileReport(path, "failed", "内部错误：" + traceback.format_exc(limit=3))
             self.ui_q.put(("done", iid, report))
@@ -1817,6 +2038,9 @@ class App:
                         self._active_paths.discard(str(report.path.resolve()).lower())
                     except OSError:
                         self._active_paths.discard(str(report.path).lower())
+                    group = volume_group_key(report.path)
+                    if group is not None:
+                        self._volume_groups.pop(group, None)
                     self.stats[report.status] = self.stats.get(report.status, 0) + 1
                     self._refresh_stats()
                     mode = self._auto_refresh_mode()
