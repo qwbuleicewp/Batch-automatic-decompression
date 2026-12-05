@@ -1,25 +1,37 @@
 # -*- coding: utf-8 -*-
-"""
+r"""
 自动解压软件 (Auto Unzip Tool)
 ================================
 
 功能概览
 --------
-1. 双击运行，弹出可切换置顶的窗口；把一个或多个压缩包拖进窗口即可批量处理。
-2. 解压模式固定为"解压到压缩包所在文件夹"（保留压缩包内部目录结构）。
-   例：E:\\1\\5\\2.RAR  ->  E:\\1\\5\\ 下面。
+1. 双击运行，弹出可切换置顶的窗口；把一个/多个压缩包、或者一个/多个文件夹
+   拖进窗口即可批量处理（拖文件夹时会自动找出里面所有压缩包，含子文件夹）。
+2. 解压结果落到哪一层，取决于你是怎么拖进来的（另有"去壳"整理）：
+   · 直接拖压缩包文件 → 生成一个与包同名的文件夹，内容放进去；
+   · 拖文件夹，里面只有 1 个包（或 1 组同组分卷）→ 内容直接摊进这个文件夹，
+     不再多包一层（示例：kb 里只有 kb1.001/kb1.002 → kb\1.txt、kb\2.txt）；
+   · 拖文件夹，里面有多个包 → 每个包的结果各占一个同名子文件夹
+     （示例：ka 里有 ka1.001/ka1.002 与 ka2.mp4 → ka\ka1\…、ka\ka2\…）；
+   · 强转模式开启时，拖文件夹里的非压缩文件也一并走强转（追加 .zip/.rar/.7z）。
+   去壳规则：顶层只有一个同名文件夹就直接搬它（避免 名字\名字）；一堆"每层只放
+   一个文件"的文件夹则把文件提到上一层，生成最简结构。
 3. 密码组保存在本地 txt（一行一个密码）。解压时先试空密码，
    再试"上一次成功的密码"，最后按 txt 里的顺序逐个尝试。
    这样无密码压缩包不会被误记成"用了上次成功的密码"。
 4. 遇到解压失败自动跳过该文件，继续处理队列里的下一个。
 5. 解压成功后删除压缩包（默认删除到回收站，可改为彻底删除）。
-6. 窗口顶部三个按钮（三等分占满一行）：
+6. 窗口顶部四个按钮（四等分占满一行）：
    - 密码组设置：展开/收起内嵌面板，编辑密码 txt 与删除/覆盖等开关
+   - 悬浮球模式：把窗口缩成一个像素悬浮球（可拖动、锁比例缩放、右键菜单）
    - 置顶开关：默认开启，可点击关闭/开启
    - 强转模式 开/关
      开启时，非压缩后缀的文件会被依次追加 .zip / .rar / .7z 再尝试；
      三次都失败则还原文件名并跳过。关闭时非压缩文件直接跳过。
 7. 日志区右上角两个按钮：清除成功日志和队列 / 清除全部日志和队列。
+8. 运行日志保存档位（设置面板里选，默认 0 档）：
+   0 = 不保存；1 = 只写"简易日志.txt"（时间 + 成功解压的文件）；2 = 完整日志。
+9. 过滤删除：开启后先记录文件哈希，解压出的文件若哈希命中就移到回收站。
 
 依赖
 ----
@@ -57,7 +69,7 @@ from tkinter.scrolledtext import ScrolledText
 
 APP_NAME = "自动解压软件"
 WINDOW_TITLE = "批量自动解压"   # 窗口显示名称（APP_NAME 仍用于配置目录等内部逻辑）
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.2.0"
 
 # ---------------------------------------------------------------- 常量
 
@@ -92,13 +104,32 @@ DEFAULT_SETTINGS = {
     "recycle_bin": True,           # 删除压缩包时放进回收站（False = 彻底删除）
     "overwrite": True,             # 目标文件夹已有同名文件时覆盖
     "keep_on_warning": True,       # 解压工具返回"警告"时保留压缩包不删除
+    "log_mode": 0,                 # 运行日志：0=不保存 1=简易保存 2=完整保存
+    "filter_delete": False,        # 过滤删除：哈希命中则移到回收站
+    "filter_hashes": [],           # 已记录的哈希 [{"h": 哈希, "n": 文件名}]
+    "ball_mode": False,            # 悬浮球模式
+    "ball_size": 64,               # 悬浮球边长（25~100）
+    "window_geometry": "",         # 正常模式窗口位置尺寸
     "known_passwords": [],         # 记住的成功密码（最近成功在前）
     "password_file": "passwords.txt",
     "engine_bandizip": "",         # 自定义 bz.exe 路径（留空自动查找）
     "engine_7z": "",               # 自定义 7z.exe 路径
 }
 
-LOG_FILE_NAME = "运行日志.txt"
+LOG_FILE_NAME = "运行日志.txt"      # 2 档：完整日志
+SIMPLE_LOG_NAME = "简易日志.txt"    # 1 档：只记时间 + 成功解压的文件
+
+#: 日志档位显示文字（下拉框与设置项共用，索引即档位）
+LOG_MODE_LABELS = ("0 档 - 不保存", "1 档 - 简易保存", "2 档 - 完整保存")
+
+
+def clamp_log_mode(value) -> int:
+    try:
+        mode = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return mode if mode in (0, 1, 2) else 0
+
 
 
 # ---------------------------------------------------------------- 路径 / 配置
@@ -160,6 +191,20 @@ class SettingsStore:
             pass
         if not isinstance(self.data.get("known_passwords"), list):
             self.data["known_passwords"] = []
+        if not isinstance(self.data.get("filter_hashes"), list):
+            self.data["filter_hashes"] = []
+        # 按哈希值去重（老版本可能存过重复项，重复时"删一条"看起来像没生效）
+        seen: set = set()
+        cleaned: list = []
+        for item in self.data["filter_hashes"]:
+            digest = (str(item.get("h") or "") if isinstance(item, dict) else str(item or ""))
+            digest = digest.strip().lower()
+            if not digest or digest in seen:
+                continue
+            seen.add(digest)
+            cleaned.append(item if isinstance(item, dict) else {"h": digest, "n": ""})
+        self.data["filter_hashes"] = cleaned
+        self.data["log_mode"] = clamp_log_mode(self.data.get("log_mode", 0))
 
     # -- 写 --
     def save(self) -> None:
@@ -192,6 +237,44 @@ class SettingsStore:
         return bool(self.data.get("keep_on_warning", True))
 
     @property
+    def log_mode(self) -> int:
+        return clamp_log_mode(self.data.get("log_mode", 0))
+
+    @property
+    def filter_delete(self) -> bool:
+        return bool(self.data.get("filter_delete", False))
+
+    @property
+    def filter_hashes(self) -> List[str]:
+        """只取哈希值（小写），供解压后快速比对。"""
+        values = self.data.get("filter_hashes") or []
+        result: List[str] = []
+        for item in values:
+            if isinstance(item, dict):
+                text = str(item.get("h") or "").strip().lower()
+            else:
+                text = str(item or "").strip().lower()
+            if text:
+                result.append(text)
+        return result
+
+    def add_filter_hash(self, digest: str, name: str = "") -> bool:
+        """记录一个哈希，已存在则返回 False。"""
+        digest = (digest or "").strip().lower()
+        if not digest:
+            return False
+        values = self.data.get("filter_hashes")
+        if not isinstance(values, list):
+            values = []
+        for item in values:
+            if isinstance(item, dict) and str(item.get("h") or "").lower() == digest:
+                return False
+        values.insert(0, {"h": digest, "n": str(name or "")})
+        self.data["filter_hashes"] = values[:1000]
+        self.save()
+        return True
+
+    @property
     def known_passwords(self) -> List[str]:
         value = self.data.get("known_passwords") or []
         return [str(x) for x in value if isinstance(x, str) and x]
@@ -214,35 +297,75 @@ class SettingsStore:
 # ---------------------------------------------------------------- 日志
 
 class RunLogger:
-    """简单文本日志，写不了就静默忽略。"""
+    """磁盘日志，按档位决定写什么（写不了就静默忽略）。
+
+    0 档：什么都不写（界面日志照常显示）；
+    1 档：只写"简易日志.txt"，一行 = 时间 + 成功解压出来的文件；
+    2 档：写完整"运行日志.txt"，内容与旧版一致。
+    """
 
     MAX_BYTES = 5 * 1024 * 1024
 
-    def __init__(self, directory: Path):
-        self.path = directory / LOG_FILE_NAME
+    def __init__(self, directory: Path, mode: int = 0):
+        self.dir = Path(directory)
+        self.full_path = self.dir / LOG_FILE_NAME
+        self.simple_path = self.dir / SIMPLE_LOG_NAME
+        self.mode = clamp_log_mode(mode)
         self._lock = threading.Lock()
+        self._trim(self.full_path)
+        self._trim(self.simple_path)
+
+    # -- 内部 --
+    @staticmethod
+    def _trim(path: Path) -> None:
         try:
-            if self.path.is_file() and self.path.stat().st_size > self.MAX_BYTES:
-                self.path.write_text("", encoding="utf-8")
+            if path.is_file() and path.stat().st_size > RunLogger.MAX_BYTES:
+                path.write_text("", encoding="utf-8")
         except OSError:
             pass
 
+    @staticmethod
+    def _append(path: Path, line: str) -> None:
+        try:
+            with open(path, "a", encoding="utf-8", errors="replace") as fp:
+                fp.write(line)
+        except OSError:
+            pass
+
+    # -- 对外 --
+    @property
+    def mode_text(self) -> str:
+        return ("不保存", "简易保存", "完整保存")[self.mode]
+
+    def set_mode(self, mode: int) -> None:
+        with self._lock:
+            self.mode = clamp_log_mode(mode)
+
     def write(self, text: str) -> None:
+        """完整日志（仅 2 档）。"""
+        if self.mode != 2:
+            return
         line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {text}\n"
         with self._lock:
-            try:
-                with open(self.path, "a", encoding="utf-8", errors="replace") as fp:
-                    fp.write(line)
-            except OSError:
-                pass
+            self._append(self.full_path, line)
+
+    def write_success(self, name: str) -> None:
+        """简易日志（仅 1 档）：一行 = 时间 + 成功解压的文件。"""
+        if self.mode != 1:
+            return
+        line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {name}\n"
+        with self._lock:
+            self._append(self.simple_path, line)
 
     def clear(self) -> None:
-        """清空磁盘日志文件。"""
+        """清空磁盘日志文件（两个都清）。"""
         with self._lock:
-            try:
-                self.path.write_text("", encoding="utf-8")
-            except OSError:
-                pass
+            for path in (self.full_path, self.simple_path):
+                try:
+                    if path.is_file():
+                        path.write_text("", encoding="utf-8")
+                except OSError:
+                    pass
 
 
 # ---------------------------------------------------------------- 文件类型判断
@@ -968,6 +1091,195 @@ def merge_tree(src: Path, dst: Path, overwrite: bool) -> Optional[str]:
     return None
 
 
+# ---------------------------------------------------------------- 解压结果整理（去壳）
+
+def list_entries(directory: Path) -> List[Path]:
+    """列出目录下的直接子项（失败返回空列表）。"""
+    try:
+        return list(directory.iterdir())
+    except OSError:
+        return []
+
+
+def is_single_file_dir(path: Path) -> bool:
+    """目录里"只有一个文件"（没有子目录、没有第二个文件）。"""
+    if not path.is_dir():
+        return False
+    entries = list_entries(path)
+    return len(entries) == 1 and entries[0].is_file()
+
+
+def unique_target(folder: Path, name: str) -> Path:
+    """在 folder 下得到一个不冲突的名字：a.txt → a(2).txt → a(3).txt …"""
+    target = folder / name
+    if not target.exists():
+        return target
+    stem, suffix = os.path.splitext(name)
+    index = 2
+    while index < 10000:
+        candidate = folder / f"{stem}({index}){suffix}"
+        if not candidate.exists():
+            return candidate
+        index += 1
+    return folder / f"{stem}_{time.time_ns()}{suffix}"
+
+
+def move_into(entry: Path, folder: Path, overwrite: bool) -> Optional[str]:
+    """把 entry 移到 folder 下（同名时按 overwrite 决定覆盖 / 改名）。
+
+    返回错误描述，成功为 None。
+    """
+    target = folder / entry.name
+    try:
+        if target.exists():
+            if not overwrite:
+                target = unique_target(folder, entry.name)
+            elif target.is_dir() and entry.is_dir():
+                error = merge_tree(entry, target, overwrite)
+                if error:
+                    return error
+                try:
+                    entry.rmdir()
+                except OSError:
+                    pass
+                return None
+            else:
+                if target.is_dir():
+                    shutil.rmtree(target, ignore_errors=True)
+                else:
+                    target.unlink()
+        shutil.move(str(entry), str(target))
+    except OSError as exc:
+        return str(exc)
+    return None
+
+
+def move_dir_as(src: Path, dst: Path, overwrite: bool) -> Optional[str]:
+    """把目录 src 整个搬到 dst（dst 可指定新名字）；dst 已存在则合并进去。"""
+    try:
+        if dst.exists() and not dst.is_dir():
+            # 目标同名但是个文件：按覆盖策略决定删掉还是改名
+            if overwrite:
+                dst.unlink()
+            else:
+                dst = unique_target(dst.parent, dst.name)
+        if not dst.exists():
+            try:
+                os.replace(src, dst)          # 同盘是纯改名，瞬间完成
+            except OSError:
+                shutil.move(str(src), str(dst))
+            return None
+    except OSError as exc:
+        return str(exc)
+
+    error = merge_tree(src, dst, overwrite)
+    if error:
+        return error
+    try:
+        src.rmdir()
+    except OSError as exc:
+        return str(exc)
+    return None
+
+
+def hoist_single_file_children(container: Path) -> int:
+    """把"每个子文件夹里都只有一个文件"的文件提到 container 里。
+
+    例：xxx/{a/1.txt, b/2.txt} -> xxx/{1.txt, 2.txt}。
+    只有所有子项都是文件夹、且每个文件夹里恰好一个文件时才动手。
+    名字有重复时"都改成所在文件夹的名字"，再冲突才加 (2)。
+    """
+    entries = list_entries(container)
+    if not entries:
+        return 0
+    if any(not item.is_dir() for item in entries):
+        return 0
+    if any(not is_single_file_dir(item) for item in entries):
+        return 0
+
+    # 先统计重名：重名的"全部"改用文件夹名，避免谁先谁后导致结果不一致
+    counts: dict = {}
+    for folder in entries:
+        inner = list_entries(folder)
+        if inner:
+            counts[inner[0].name.lower()] = counts.get(inner[0].name.lower(), 0) + 1
+
+    moved = 0
+    for folder in entries:
+        inner = list_entries(folder)
+        if not inner:
+            continue
+        source = inner[0]
+        duplicated = counts.get(source.name.lower(), 0) > 1
+        if duplicated or (container / source.name).exists():
+            # 改成"所在文件夹名字"，保留原扩展名
+            suffix = source.suffix
+            base = folder.name or source.stem
+            target = unique_target(container, base + suffix if suffix else base)
+        else:
+            target = container / source.name
+        try:
+            shutil.move(str(source), str(target))
+            moved += 1
+        except OSError:
+            continue
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
+    return moved
+
+
+def collapse_single_chain(container: Path) -> int:
+    """省略套娃：只要 container 里"只有一个文件夹"，就把它的内容提到 container。
+
+    判定依据是"子文件夹是否直接有文件"，一层层提到最简形态为止。
+    返回提升的层数。
+    """
+    layers = 0
+    while True:
+        entries = list_entries(container)
+        if len(entries) != 1 or not entries[0].is_dir():
+            return layers
+        inner = entries[0]
+        children = list_entries(inner)
+        if not children:
+            # 空文件夹留着没有意义，删掉再继续判断
+            try:
+                inner.rmdir()
+            except OSError:
+                return layers
+            layers += 1
+            continue
+        error = merge_tree(inner, container, True)
+        if error:
+            return layers
+        try:
+            inner.rmdir()
+        except OSError:
+            return layers
+        layers += 1
+
+
+def archive_stem(path: Path) -> str:
+    """压缩包名去掉分卷号与压缩后缀，用作解压出来的文件夹名。"""
+    name = path.name
+    info = split_volume_info(path)
+    if info is not None:
+        name = info[0]
+    exts = sorted(ARCHIVE_EXTS, key=len, reverse=True)
+    for _ in range(3):
+        low = name.lower()
+        for ext in exts:
+            if low.endswith(ext) and len(name) > len(ext):
+                name = name[: -len(ext)]
+                break
+        else:
+            break
+    return name.strip() or path.stem
+
+
+
 # -- 回收站（不额外依赖 winshell）--
 FO_DELETE = 3
 FOF_SILENT = 0x0004
@@ -1048,6 +1360,146 @@ def delete_file(path: Path, recycle: bool) -> str:
         return str(exc)
 
 
+# ---------------------------------------------------------------- 哈希过滤
+
+def file_sha256(path: Path, chunk: int = 1024 * 1024) -> str:
+    """计算文件 SHA-256（失败返回空字符串）。"""
+    import hashlib
+
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as fp:
+            while True:
+                block = fp.read(chunk)
+                if not block:
+                    break
+                digest.update(block)
+    except OSError:
+        return ""
+    return digest.hexdigest()
+
+
+def clean_path_text(text: str) -> str:
+    """把用户给的路径洗干净：去空白、去首尾引号（Win10 复制地址带引号）。
+
+    中英文引号都处理，例如 "D:\\a.txt" / “D:\\a.txt” / 'D:\\a.txt'。
+    """
+    pairs = {'"': '"', "'": "'", "“": "”", "‘": "’", "「": "」", "『": "』"}
+    value = str(text or "").strip()
+    changed = True
+    while changed and len(value) >= 2:
+        changed = False
+        if value[0] in pairs and value[-1] == pairs[value[0]]:
+            value = value[1:-1].strip()
+            changed = True
+    return value
+
+
+def iter_files(root: Path, limit: int = 20000) -> Iterable[Path]:
+    """递归列出文件（跟随不了的目录静默跳过）。"""
+    count = 0
+    for base, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if not d.startswith(STAGE_PREFIX)]
+        for name in files:
+            if count >= limit:
+                return
+            count += 1
+            yield Path(base) / name
+
+
+def collect_archives(folder: Path, limit: int = 20000) -> List[Path]:
+    """在一个文件夹里（含子文件夹）找出所有压缩包。
+
+    判定比拖单个文件时更严一点：标准后缀直接收；"名字带编号"的文件
+    必须是同目录里存在同组伙伴、且文件头像压缩包，才当作分卷收进来，
+    避免把 photo.2024.jpg 这类误当成分卷。
+    """
+    found: List[Path] = []
+    for base, dirs, files in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(STAGE_PREFIX))
+        # 同目录里的"编号同名"统计，用于判断是否真是分卷
+        stem_counts: dict = {}
+        for name in files:
+            info = split_volume_info(Path(name))
+            if info is not None:
+                stem_counts[info[0].lower()] = stem_counts.get(info[0].lower(), 0) + 1
+
+        for name in sorted(files):
+            path = Path(base) / name
+            if path.suffix.lower() in ARCHIVE_EXTS:
+                found.append(path)
+            else:
+                info = split_volume_info(path)
+                if info is not None and stem_counts.get(info[0].lower(), 0) >= 2:
+                    if header_is_archive(path):
+                        found.append(path)
+            if len(found) >= limit:
+                return found
+    return found
+
+
+def collect_folder_jobs(folder: Path, include_others: bool = False,
+                        limit: int = 20000) -> List[Path]:
+    """列出拖入文件夹里"要处理"的文件（含子文件夹）。
+
+    · 标准压缩后缀：直接收；
+    · 名字带编号：同目录有同组伙伴且文件头是压缩格式才算分卷；
+    · include_others=True（强转模式开启）：除压缩包外的其它文件也一并收进来，
+      交给强转逻辑依次尝试 .zip / .rar / .7z（伪装后缀的包靠这一步才能解）。
+    """
+    found: List[Path] = []
+    for base, dirs, files in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(STAGE_PREFIX))
+        # 同目录里的"编号同名"统计，用于判断是否真是分卷
+        stem_counts: dict = {}
+        for name in files:
+            info = split_volume_info(Path(name))
+            if info is not None:
+                stem_counts[info[0].lower()] = stem_counts.get(info[0].lower(), 0) + 1
+
+        for name in sorted(files):
+            path = Path(base) / name
+            if path.suffix.lower() in ARCHIVE_EXTS:
+                found.append(path)
+            else:
+                info = split_volume_info(path)
+                is_volume = (
+                    info is not None
+                    and stem_counts.get(info[0].lower(), 0) >= 2
+                    and header_is_archive(path)
+                )
+                if is_volume:
+                    found.append(path)
+                elif include_others:
+                    found.append(path)
+            if len(found) >= limit:
+                return found
+    return found
+
+
+def pick_first_volumes(paths: Sequence[Path]) -> List[Path]:
+    """同一组分卷只保留编号最小的那一卷（其余卷解压时会自动连带）。
+
+    只有"同目录同干编号 ≥2 个且其中至少一个是真压缩格式"才判定为分卷，
+    避免把 photo.2024.jpg / photo.2025.jpg 这类普通文件当成一组拆掉。
+    """
+    buckets: dict = {}
+    for path in paths:
+        key = volume_group_key(path)
+        if key is not None:
+            buckets.setdefault(key, []).append(path)
+
+    drop: set = set()
+    for members in buckets.values():
+        if len(members) < 2:
+            continue
+        if not any(header_is_archive(member) for member in members):
+            continue
+        members.sort(key=lambda p: (split_volume_info(p)[1], p.name.lower()))
+        drop.update(members[1:])
+    return [path for path in paths if path not in drop]
+
+
 # ---------------------------------------------------------------- 处理核心
 
 @dataclass
@@ -1088,7 +1540,14 @@ class Processor:
         self.last_extraction_failed = False
 
     # ---- 对外入口 ----
-    def process_one(self, path: Path, batch_paths=()) -> FileReport:
+    def process_one(self, path: Path, batch_paths=(), place_mode: str = "archive") -> FileReport:
+        """处理一个文件。
+
+        place_mode 决定解压结果落在哪一层（见 _place_extracted）：
+        · archive     直接拖的压缩包 → 生成与包同名的文件夹
+        · into_parent 拖的文件夹里只有这一个包 → 内容直接摊进该文件夹
+        · wrap        拖的文件夹里有多个包 → 每个包各占一个同名字文件夹
+        """
         path = Path(path)
         try:
             if not path.is_file():
@@ -1109,7 +1568,8 @@ class Processor:
                 else:
                     # 后缀被改的分卷（如 my.001.mp4/my.002.png）Bandizip 按错格式
                     # 解析会失败。临时改成标准 .001/.002 后缀再解压，结束后还原。
-                    report = self._process_volume_group(group, display=path)
+                    report = self._process_volume_group(group, display=path,
+                                                        place_mode=place_mode)
                     if report.status == "success":
                         return report
                     self.log("  · 按分卷解压未成功，改按单个文件尝试")
@@ -1120,7 +1580,7 @@ class Processor:
             if target != path:
                 self.log(f"  · 解析到主卷：{target.name}")
             if is_probably_archive(target):
-                report = self._process_archive(target, display=path)
+                report = self._process_archive(target, display=path, place_mode=place_mode)
                 if report.status == "success":
                     return report
                 if not self.settings.strong_mode:
@@ -1131,13 +1591,14 @@ class Processor:
                 self.log("  · 跳过：不是可解压文件（强转模式未开启）")
                 return FileReport(path, "skipped", "非压缩文件，强转模式未开启")
 
-            return self._process_strong(path)
+            return self._process_strong(path, place_mode=place_mode)
         except Exception as exc:  # noqa: BLE001
             self.log("  ! 处理异常：\n" + traceback.format_exc(limit=4))
             return FileReport(path, "failed", f"{type(exc).__name__}: {exc}")
 
     # ---- 普通压缩包 / 强转模式 ----
-    def _process_volume_group(self, group: List[Path], display: Path) -> FileReport:
+    def _process_volume_group(self, group: List[Path], display: Path,
+                              place_mode: str = "archive") -> FileReport:
         """解压分卷组：临时改成标准 .001/.002 后缀，骗过 Bandizip 的格式识别。
 
         后缀被改的分卷（如 my.001.mp4 / my.002.png）文件头是真的 7z/zip/rar，
@@ -1176,7 +1637,8 @@ class Processor:
                 renamed.remove((tmp_path, _original))
                 renamed.append((final, _original))
 
-            report = self._process_archive(final_paths[0], display=display)
+            report = self._process_archive(final_paths[0], display=display,
+                                           place_mode=place_mode)
             return report
         except OSError as exc:
             return FileReport(display, "failed", f"分卷改名失败：{exc}")
@@ -1189,14 +1651,15 @@ class Processor:
                     except OSError:
                         pass
 
-    def _process_archive(self, archive: Path, display: Path) -> FileReport:
-        ok, _warning, detail = self._extract_and_finish(archive)
+    def _process_archive(self, archive: Path, display: Path,
+                         place_mode: str = "archive") -> FileReport:
+        ok, _warning, detail = self._extract_and_finish(archive, place_mode=place_mode)
         if ok:
             return FileReport(display, "success", detail)
         self.log(f"  · 跳过该文件：{detail}")
         return FileReport(display, "failed", detail)
 
-    def _process_strong(self, path: Path) -> FileReport:
+    def _process_strong(self, path: Path, place_mode: str = "archive") -> FileReport:
         """强转模式：依次追加 .zip / .rar / .7z 后尝试解压。"""
         for suffix in STRONG_SUFFIXES:
             if self._abort():
@@ -1214,7 +1677,9 @@ class Processor:
             self.log(f"  · 按 {suffix} 解析（{candidate.name}）")
 
             try:
-                ok, _warning, detail = self._extract_and_finish(candidate)
+                ok, _warning, detail = self._extract_and_finish(
+                    candidate, stem_hint=path.stem, place_mode=place_mode
+                )
             except Exception as exc:  # noqa: BLE001
                 ok, detail = False, f"{type(exc).__name__}: {exc}"
 
@@ -1240,7 +1705,9 @@ class Processor:
         return FileReport(path, "skipped", "三种后缀尝试均失败")
 
     # ---- 核心：试密码 + 解压 + 合并 + 删除 ----
-    def _extract_and_finish(self, archive: Path) -> Tuple[bool, bool, str]:
+    def _extract_and_finish(self, archive: Path,
+                            stem_hint: str = "",
+                            place_mode: str = "archive") -> Tuple[bool, bool, str]:
         parent = archive.parent
         stage = make_stage_dir(parent)
         if stage is None:
@@ -1297,13 +1764,16 @@ class Processor:
         if success_password and self._on_password_success:
             self._on_password_success(success_password)
 
-        error = merge_tree(stage, parent, self.settings.overwrite)
-        if error:
+        # 过滤删除：先把哈希命中的文件挪走（只进回收站），再做"去壳"整理
+        if self.settings.filter_delete:
+            self._filter_by_hash(stage)
+
+        placed, detail = self._place_extracted(stage, archive, stem_hint, place_mode)
+        if not placed:
             failed_dir = rename_failed_stage(stage, parent)
-            self.log(f"  ! 移动到目标文件夹失败：{error}")
+            self.log(f"  ! 整理/移动到目标文件夹失败：{detail}")
             self.log(f"  · 解压出的内容已保留在：{failed_dir.name}")
-            return False, False, f"移动失败：{error}（内容保留在 {failed_dir.name}）"
-        shutil.rmtree(stage, ignore_errors=True)
+            return False, False, f"移动失败：{detail}（内容保留在 {failed_dir.name}）"
 
         if warning and self.settings.keep_on_warning:
             self.log("  · 解压工具报告警告，压缩包已保留")
@@ -1316,6 +1786,103 @@ class Processor:
 
         self.log("  · 已删除压缩包")
         return True, False, "解压完成，已删除压缩包"
+
+    # ---- 去壳整理：决定解压出来的东西最终放在哪 ----
+    def _place_extracted(self, stage: Path, archive: Path,
+                         stem_hint: str = "",
+                         place_mode: str = "archive") -> Tuple[bool, str]:
+        """把临时目录里的解压结果整理成最终形态。
+
+        place_mode 决定"最终落在哪一层"：
+        · into_parent：拖入的文件夹里只有这一个包 → 内容直接摊进该文件夹，
+          文件夹本身就是容器，不再多包一层；
+        · wrap：拖入的文件夹里有多个包 → 每个包的结果各占一个与包同名的子文件夹；
+        · archive：直接拖的是压缩包文件 → 生成与包同名的文件夹。
+
+        三种模式共用同一套"去壳"规则：
+        · 顶层只有一个同名文件夹 → 直接搬它，避免 名字/名字 套娃；
+        · 顶层全是"每夹只有一个文件"的文件夹 → 文件提到上一层；
+        · 其余（散文件 / 混合 / 多个文件夹）→ 整体放进目标文件夹。
+        """
+        parent = archive.parent
+        items = list_entries(stage)
+
+        # 空压缩包：没什么可整理的
+        if not items:
+            shutil.rmtree(stage, ignore_errors=True)
+            self.log("  · 压缩包里没有文件，未生成文件夹")
+            return True, ""
+
+        stem = (stem_hint or archive_stem(archive) or "解压结果").strip()
+
+        # ---- 单包直铺：内容直接进拖入的那个文件夹 ----
+        if place_mode == "into_parent":
+            hoisted = hoist_single_file_children(stage)
+            if hoisted:
+                self.log(f"  · 省套娃：把 {hoisted} 个文件夹里的文件提到上层")
+            error = self._dump_into(stage, parent)
+            if error:
+                return False, error
+            self.log(f"  · 解压结果已摊入文件夹：{parent.name}")
+            return True, ""
+
+        # ---- 只有一个顶层文件夹、且名字就是目标名：直接搬它（避免 名字/名字）----
+        if len(items) == 1 and items[0].is_dir() and items[0].name == stem:
+            top = items[0]
+            hoisted = hoist_single_file_children(top)
+            if hoisted:
+                self.log(f"  · 省套娃：从 {hoisted} 个子文件夹里提出文件")
+            collapsed = collapse_single_chain(top)
+            if collapsed:
+                self.log(f"  · 省套娃：向上合并 {collapsed} 层目录")
+            if (parent / top.name).exists():
+                self.log(f"  · 目标已存在同名文件夹，合并进：{top.name}")
+            error = move_into(top, parent, self.settings.overwrite)
+            if error:
+                return False, error
+            shutil.rmtree(stage, ignore_errors=True)
+            self.log(f"  · 已放到：{top.name}")
+            return True, ""
+
+        # ---- 其余情况：整体放进"与包同名"的文件夹 ----
+        hoisted = hoist_single_file_children(stage)
+        if hoisted:
+            self.log(f"  · 省套娃：把 {hoisted} 个文件夹里的文件提到上层")
+        target = parent / stem
+        if target.exists():
+            self.log(f"  · 目标已存在同名文件夹，合并进：{stem}")
+        error = move_dir_as(stage, target, self.settings.overwrite)
+        if error:
+            return False, error
+        self.log(f"  · 解压结果已整理为文件夹：{stem}")
+        return True, ""
+
+    def _dump_into(self, stage: Path, target_dir: Path) -> Optional[str]:
+        """把 stage 下的每一项直接移动到 target_dir（同名按覆盖策略处理）。"""
+        for entry in list_entries(stage):
+            error = move_into(entry, target_dir, self.settings.overwrite)
+            if error:
+                return error
+        shutil.rmtree(stage, ignore_errors=True)
+        return None
+
+    # ---- 过滤删除：哈希命中就丢回收站 ----
+    def _filter_by_hash(self, stage: Path) -> int:
+        known = set(self.settings.filter_hashes)
+        if not known:
+            return 0
+        removed = 0
+        for item in list(iter_files(stage)):
+            digest = file_sha256(item)
+            if not digest or digest not in known:
+                continue
+            error = recycle_paths([str(item)])
+            if error is not None:
+                self.log(f"    - 哈希命中但回收站删除失败：{item.name}（{error}）")
+                continue
+            removed += 1
+            self.log(f"    - 哈希命中，已移到回收站：{item.name}")
+        return removed
 
     # ---- 删除压缩包（含分卷）----
     def _delete_archive(self, archive: Path) -> str:
@@ -1387,14 +1954,35 @@ class Processor:
 FONT_UI = ("Microsoft YaHei UI", 9)
 FONT_TITLE = ("Microsoft YaHei UI", 10, "bold")
 FONT_DROP = ("Microsoft YaHei UI", 10)
+FONT_HEADER = ("Microsoft YaHei UI", 13, "bold")
 DROP_BG = "#f2f6f9"
+
+# ---- 悬浮球配色（浅底 + 鲜艳图案）----
+BALL_BG_FACE = "#eef3f8"
+BALL_FG_FACE = "#2b3a48"
+BALL_BG_OK = "#d6f5dc"
+BALL_FG_OK = "#12b34a"
+BALL_BG_BAD = "#fbdcdc"
+BALL_FG_BAD = "#e11d1d"
+BALL_BG_WARN = "#fdf1c7"
+BALL_FG_WARN = "#f08a00"
+BALL_SPIN = "#2f6fd0"
+BALL_MIN_SIZE = 25
+BALL_MAX_SIZE = 100
+BALL_DEFAULT_SIZE = 64
 
 
 class SettingsPanel(ttk.Frame):
-    """密码组设置面板（可内嵌到主窗口，内容与原先的弹窗完全一致）。"""
+    """密码组设置面板（可内嵌到主窗口）。
+
+    布局要点：
+    · 上方一行是"运行日志保存档位"下拉；
+    · 中间左右各占一半：左边密码组编辑器，右边过滤删除（哈希）；
+      过滤删除关闭时右边整块隐藏，左边恢复占满整行。
+    """
 
     def __init__(self, master, app: "App", on_close=None):  # noqa: ANN001
-        super().__init__(master, padding=12)
+        super().__init__(master, padding=10)
         self.app = app
         self.on_close = on_close
 
@@ -1407,42 +1995,128 @@ class SettingsPanel(ttk.Frame):
         self.var_external_tool = tk.BooleanVar(
             value=bool(app.settings.data.get("external_tool_enable", False))
         )
+        self.var_filter = tk.BooleanVar(value=app.settings.filter_delete)
 
-        path_text = str(app.settings.password_file)
+        # ---- 第 1 行：运行日志档位 ----
+        log_row = ttk.Frame(self)
+        log_row.pack(fill="x")
+        ttk.Label(log_row, text="运行日志保存：", font=FONT_UI).pack(side="left")
+        self.cmb_log_mode = ttk.Combobox(
+            log_row, values=LOG_MODE_LABELS, state="readonly", width=16,
+        )
+        self.cmb_log_mode.current(app.settings.log_mode)
+        self.cmb_log_mode.pack(side="left")
+        self.cmb_log_mode.bind("<<ComboboxSelected>>", self._on_log_mode_changed)
         ttk.Label(
-            self,
-            text=f"密码文件：{path_text}",
+            log_row,
+            text="0 档不写文件 ｜ 1 档只记时间+成功文件 ｜ 2 档完整日志",
+            foreground="#666666",
             font=FONT_UI,
-            wraplength=820,
+        ).pack(side="left", padx=(10, 0))
+
+        # ---- 第 2 行：过滤删除开关 ----
+        self.chk_filter = ttk.Checkbutton(
+            self,
+            text="开启过滤删除（解压出的文件哈希命中记录时，把它移到回收站）",
+            variable=self.var_filter,
+            command=self._on_filter_toggled,
+        )
+        self.chk_filter.pack(anchor="w", pady=(6, 2))
+
+        # ---- 第 3 段：左右对半 ----
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True, pady=(4, 0))
+        body.columnconfigure(0, weight=1, uniform="half")
+        body.columnconfigure(1, weight=1, uniform="half")
+        body.rowconfigure(0, weight=1)
+        self.body = body
+
+        left = ttk.LabelFrame(body, text=" 密码组 ", padding=6)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        ttk.Label(
+            left,
+            text=f"密码文件：{app.settings.password_file}",
+            font=FONT_UI,
+            wraplength=380,
             justify="left",
         ).pack(anchor="w")
         ttk.Label(
-            self,
-            text="一行一个密码；空行与 # 开头的行会被忽略；文件自动兼容 UTF-8 / GBK。",
+            left,
+            text="一行一个密码；空行与 # 开头的行会被忽略；自动兼容 UTF-8 / GBK。",
             foreground="#666666",
             font=FONT_UI,
-        ).pack(anchor="w", pady=(2, 6))
-
-        editor_frame = ttk.Frame(self)
-        editor_frame.pack(fill="both", expand=True)
-        self.text = ScrolledText(editor_frame, height=5, font=("Consolas", 10), wrap="none")
+            wraplength=380,
+            justify="left",
+        ).pack(anchor="w", pady=(2, 4))
+        self.text = ScrolledText(left, height=6, font=("Consolas", 10), wrap="none")
         self.text.pack(fill="both", expand=True)
         self._reload_text()
 
+        right = ttk.LabelFrame(body, text=" 过滤删除（按哈希） ", padding=6)
+        right.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        self.filter_frame = right
+        ttk.Label(
+            right,
+            text="拖文件到这里，或粘贴文件/文件夹路径后按回车：记录它的哈希。",
+            foreground="#666666",
+            font=FONT_UI,
+            wraplength=380,
+            justify="left",
+        ).pack(anchor="w")
+
+        entry_row = ttk.Frame(right)
+        entry_row.pack(fill="x", pady=(4, 4))
+        self.entry_hash = ttk.Entry(entry_row, font=FONT_UI)
+        self.entry_hash.pack(side="left", fill="x", expand=True)
+        self.entry_hash.bind("<Return>", self._on_add_hash_path)
+        ttk.Button(entry_row, text="添加…", width=6,
+                   command=self._pick_hash_files).pack(side="left", padx=(4, 0))
+
+        list_row = ttk.Frame(right)
+        list_row.pack(fill="both", expand=True)
+        self.hash_list = tk.Listbox(
+            list_row, height=5, font=("Consolas", 9), activestyle="none",
+            selectmode="extended", exportselection=False,
+        )
+        hash_scroll = ttk.Scrollbar(list_row, orient="vertical",
+                                    command=self.hash_list.yview)
+        self.hash_list.configure(yscrollcommand=hash_scroll.set)
+        self.hash_list.pack(side="left", fill="both", expand=True)
+        hash_scroll.pack(side="right", fill="y")
+        # 多两条删除途径：Delete 键、右键菜单（防止"点了没反应"的困惑）
+        self.hash_list.bind("<Delete>", self._on_hash_delete_key)
+        self.hash_list.bind("<Button-3>", self._hash_menu)
+
+        hash_buttons = ttk.Frame(right)
+        hash_buttons.pack(fill="x", pady=(4, 0))
+        self.lbl_hash_count = ttk.Label(hash_buttons, text="", foreground="#666666",
+                                        font=FONT_UI)
+        self.lbl_hash_count.pack(side="left")
+        ttk.Button(hash_buttons, text="删除选中", width=9,
+                   command=self._remove_selected_hashes).pack(side="right")
+        ttk.Button(hash_buttons, text="清空记录", width=9,
+                   command=self._clear_hashes).pack(side="right", padx=(0, 4))
+
+        self._refresh_hash_list()
+        self._apply_filter_visibility()
+
+        # ---- 其它选项（两列排布，省高度）----
         options = ttk.LabelFrame(self, text=" 其它选项 ", padding=6)
         options.pack(fill="x", pady=(8, 0))
+        options.columnconfigure(0, weight=1, uniform="optcol")
+        options.columnconfigure(1, weight=1, uniform="optcol")
         ttk.Checkbutton(options, text="删除压缩包时放进回收站（取消勾选 = 彻底删除）",
-                        variable=self.var_recycle).pack(anchor="w")
+                        variable=self.var_recycle).grid(row=0, column=0, sticky="w")
         ttk.Checkbutton(options, text="目标文件夹已有同名文件时覆盖（取消勾选 = 跳过同名）",
-                        variable=self.var_overwrite).pack(anchor="w")
-        ttk.Checkbutton(options, text="解压工具报告警告时保留压缩包（更安全，建议勾选）",
-                        variable=self.var_keep_warn).pack(anchor="w")
-        ttk.Checkbutton(options, text="拖入新文件时自动清除之前已完成的队列和日志（默认勾选）",
-                        variable=self.var_clear_on_drop).pack(anchor="w")
+                        variable=self.var_overwrite).grid(row=0, column=1, sticky="w")
+        ttk.Checkbutton(options, text="解压工具报告警告时保留压缩包（更安全）",
+                        variable=self.var_keep_warn).grid(row=1, column=0, sticky="w")
+        ttk.Checkbutton(options, text="拖入新文件时自动清除之前完成的队列和日志",
+                        variable=self.var_clear_on_drop).grid(row=1, column=1, sticky="w")
 
         # ---- 预留：外部工具辅助解包（解除伪装 / 特定加密压缩）----
         ext_row = ttk.Frame(options)
-        ext_row.pack(fill="x", pady=(4, 0))
+        ext_row.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         ttk.Checkbutton(ext_row, text="启用外部工具辅助解包（预留功能，默认关闭）",
                         variable=self.var_external_tool).pack(side="left")
         ttk.Button(ext_row, text="外部工具设置…",
@@ -1450,7 +2124,7 @@ class SettingsPanel(ttk.Frame):
 
         known = app.settings.known_passwords
         known_row = ttk.Frame(options)
-        known_row.pack(fill="x", pady=(6, 0))
+        known_row.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         ttk.Label(
             known_row,
             text=f"已记住的成功密码：{len(known)} 个",
@@ -1465,6 +2139,144 @@ class SettingsPanel(ttk.Frame):
             ttk.Button(buttons, text="收起", command=self.on_close).pack(side="right")
         ttk.Button(buttons, text="保存", command=self._save).pack(side="right", padx=(0, 8))
 
+    # ---- 日志档位 ----
+    def _on_log_mode_changed(self, event=None) -> None:  # noqa: ANN001
+        mode = clamp_log_mode(self.cmb_log_mode.current())
+        self.app.apply_log_mode(mode)
+
+    # ---- 过滤删除 ----
+    def _on_filter_toggled(self) -> None:
+        enabled = bool(self.var_filter.get())
+        self.app.settings.data["filter_delete"] = enabled
+        self.app.settings.save()
+        self._apply_filter_visibility()
+        self.app.log(f"过滤删除已{'开启' if enabled else '关闭'}")
+
+    def _apply_filter_visibility(self) -> None:
+        enabled = bool(self.var_filter.get())
+        if enabled:
+            self.body.columnconfigure(1, weight=1, uniform="half")
+            self.filter_frame.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        else:
+            self.filter_frame.grid_remove()
+            self.body.columnconfigure(1, weight=0, uniform="")
+
+    def _refresh_hash_list(self) -> None:
+        self.hash_list.delete(0, "end")
+        values = self.app.settings.data.get("filter_hashes") or []
+        for item in values:
+            if isinstance(item, dict):
+                name = str(item.get("n") or "") or "(未命名)"
+                digest = str(item.get("h") or "")
+            else:
+                name, digest = "(未命名)", str(item or "")
+            self.hash_list.insert("end", f"{digest[:16]}…  {name}")
+        self.lbl_hash_count.configure(text=f"已记录 {len(values)} 个")
+
+    def _record_hashes(self, paths: Iterable[str]) -> int:
+        added = 0
+        for raw in paths:
+            target = Path(clean_path_text(str(raw)))
+            try:
+                if target.is_file():
+                    items = [target]
+                elif target.is_dir():
+                    items = list(iter_files(target, 200))
+                else:
+                    self.app.log(f"过滤删除：路径无效 -> {target}")
+                    continue
+            except OSError:
+                continue
+            for item in items:
+                digest = file_sha256(item)
+                if not digest:
+                    continue
+                if self.app.settings.add_filter_hash(digest, item.name):
+                    added += 1
+        self._refresh_hash_list()
+        if added:
+            self.app.log(f"过滤删除：已记录 {added} 个文件的哈希")
+        return added
+
+    def record_paths(self, paths: Iterable[str]) -> int:
+        """供主窗口拖拽回调调用：把拖进来的文件记成哈希。"""
+        return self._record_hashes(paths)
+
+    def _on_add_hash_path(self, event=None) -> None:  # noqa: ANN001
+        text = self.entry_hash.get()
+        if not text.strip():
+            return
+        self._record_hashes([text])
+        self.entry_hash.delete(0, "end")
+
+    def _pick_hash_files(self) -> None:
+        from tkinter import filedialog
+        paths = filedialog.askopenfilenames(parent=self, title="选择要记录哈希的文件")
+        if paths:
+            self._record_hashes(paths)
+
+    def _remove_selected_hashes(self) -> None:
+        """删除列表里选中的哈希记录（按哈希值删除，不依赖行号）。
+
+        按值删除的好处：列表刷新/重复项/排序都不会删错行；
+        删空了会明确提示，不再"点了没反应"。
+        """
+        selection = list(self.hash_list.curselection())
+        if not selection:
+            self.app.log("过滤删除：请先在列表里选中要删除的记录（也支持按 Delete 键 / 右键菜单）")
+            return
+
+        victims: set = set()
+        values = list(self.app.settings.data.get("filter_hashes") or [])
+        for index in selection:
+            if 0 <= index < len(values):
+                item = values[index]
+                if isinstance(item, dict):
+                    victims.add(str(item.get("h") or "").strip().lower())
+                else:
+                    victims.add(str(item or "").strip().lower())
+        victims.discard("")
+
+        kept = []
+        for item in values:
+            digest = (str(item.get("h") or "") if isinstance(item, dict) else str(item or ""))
+            if digest.strip().lower() in victims:
+                continue
+            kept.append(item)
+
+        removed = len(values) - len(kept)
+        self.app.settings.data["filter_hashes"] = kept
+        self.app.settings.save()
+        self._refresh_hash_list()
+        self.app.log(f"过滤删除：已删除 {removed} 条哈希记录（剩余 {len(kept)} 条）")
+
+    def _on_hash_delete_key(self, event=None) -> str:  # noqa: ANN001
+        self._remove_selected_hashes()
+        return "break"
+
+    def _hash_menu(self, event) -> str:  # noqa: ANN001
+        """哈希列表右键菜单。"""
+        index = self.hash_list.nearest(event.y)
+        if index >= 0:
+            self.hash_list.selection_clear(0, "end")
+            self.hash_list.selection_set(index)
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="删除选中", command=self._remove_selected_hashes)
+        menu.add_command(label="清空记录", command=self._clear_hashes)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def _clear_hashes(self) -> None:
+        if not messagebox.askyesno("确认", "清空所有已记录的哈希？", parent=self):
+            return
+        self.app.settings.data["filter_hashes"] = []
+        self.app.settings.save()
+        self._refresh_hash_list()
+
+    # ---- 其它 ----
     def _reload_text(self) -> None:
         self.text.delete("1.0", "end")
         try:
@@ -1510,7 +2322,10 @@ class SettingsPanel(ttk.Frame):
         self.app.settings.data["keep_on_warning"] = bool(self.var_keep_warn.get())
         self.app.settings.data["auto_clear_on_drop"] = bool(self.var_clear_on_drop.get())
         self.app.settings.data["external_tool_enable"] = bool(self.var_external_tool.get())
+        self.app.settings.data["filter_delete"] = bool(self.var_filter.get())
+        self.app.settings.data["log_mode"] = clamp_log_mode(self.cmb_log_mode.current())
         self.app.settings.save()
+        self.app.logger.set_mode(self.app.settings.log_mode)
         self.app.log(f"密码组已保存（{len(load_password_file(self.app.settings.password_file))} 个密码）")
 
 
@@ -1520,10 +2335,10 @@ class App:
         self.dnd_ready = dnd_ready
 
         self.settings = settings if settings is not None else SettingsStore()
-        self.logger = RunLogger(self.settings.dir)
+        self.logger = RunLogger(self.settings.dir, self.settings.log_mode)
         self.engine = build_engine(self.settings)
 
-        self.queue_q: "queue.Queue[Tuple[str, Path, List[Path]]]" = queue.Queue()
+        self.queue_q: "queue.Queue[Tuple[str, Path, List[Path], str]]" = queue.Queue()
         self.ui_q: "queue.Queue[tuple]" = queue.Queue()
         self.stop_event = threading.Event()
         self.busy = False
@@ -1533,9 +2348,20 @@ class App:
         # 这样用户改了强转模式或密码后重新拖入同一文件可以重试。
         self._active_paths: set = set()
         self._volume_groups: dict = {}       # 同组分卷只入队一次：group key -> 已入队的文件名
+        self._pending = 0                    # 已入队但还没处理完的任务数（判断"这一批"结束）
 
         self._refresh_folders: set = set()   # 状态2：本批次待刷新的文件夹
         self._batch_had_success = False
+        self._batch_counts = {"success": 0, "skipped": 0, "failed": 0, "cancelled": 0}
+
+        # 悬浮球状态
+        self._ball_mode = False
+        self._ball_state = "face"            # face / busy / success / failed / mixed
+        self._ball_spin_job = None
+        self._ball_spin_angle = 0
+        self._saved_geometry = ""
+        self._flash_job = None
+
         self.processor = Processor(
             engine=self.engine,
             settings=self.settings,
@@ -1555,8 +2381,9 @@ class App:
         self.root.after(80, self._pump_ui)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
+        self.log(f"{WINDOW_TITLE} v{APP_VERSION}")
         if self.dnd_ok:
-            self.log("拖拽已就绪：把压缩包直接拖进窗口即可。")
+            self.log("拖拽已就绪：把压缩包 / 文件夹直接拖进窗口即可。")
         else:
             self.log("提示：系统拖拽注册失败，请用下方「添加文件…」按钮。")
         self.log(f"引擎：{getattr(self.engine, 'name', '未知')}"
@@ -1564,13 +2391,19 @@ class App:
         if getattr(self.engine, "name", "") not in ("Bandizip", "7-Zip"):
             self.log("警告：未检测到 Bandizip(bz.exe)，已退回内置引擎；"
                      "RAR / 加密 7z / 分卷可能无法解压。")
+        self.log(f"运行日志：{self.logger.mode_text}")
+
 
     # ---------------- UI ----------------
     def _build_ui(self) -> None:
         root = self.root
         root.title(f"{WINDOW_TITLE} v{APP_VERSION}")
-        root.geometry("860x600")
-        root.minsize(680, 480)
+        saved = str(self.settings.data.get("window_geometry") or "").strip()
+        scale = self.ui_scale()
+        screen_w = root.winfo_screenwidth()
+        screen_h = root.winfo_screenheight()
+        root.geometry(saved if saved else self._default_geometry())
+        self._min_size = (int(700 * scale), int(360 * scale))
         root.attributes("-topmost", bool(self.settings.data.get("always_on_top", True)))
         try:
             style = ttk.Style()
@@ -1579,40 +2412,69 @@ class App:
         except tk.TclError:
             pass
 
-        # ---- 顶部按钮行：三个按钮自适应三等分占满一行 ----
-        top = ttk.Frame(root, padding=(10, 10, 10, 4))
+        # ---- 正常模式的所有控件都挂在这个容器里，方便整体切换成悬浮球 ----
+        self.main_container = ttk.Frame(root)
+        self.main_container.pack(fill="both", expand=True)
+
+        # ---- 可滚动容器：窗口缩小时上下滑动，左右始终铺满（不出现横向滚动）----
+        self.vbar = ttk.Scrollbar(self.main_container, orient="vertical")
+        self.canvas = tk.Canvas(
+            self.main_container, highlightthickness=0, bd=0,
+            bg=self._theme_bg(), yscrollcommand=self._on_scrollbar_set,
+        )
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.vbar.configure(command=self.canvas.yview)
+        self._scrollbar_visible = False
+
+        holder = ttk.Frame(self.canvas)
+        self.content = holder
+        self._holder_id = self.canvas.create_window((0, 0), window=holder, anchor="nw")
+        holder.bind("<Configure>", self._on_content_configure)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+        # 鼠标滚轮只在指针位于内容区时接管，避免抢走日志/列表自己的滚动
+        self.canvas.bind("<Enter>", lambda e: self._bind_wheel(True))
+        self.canvas.bind("<Leave>", lambda e: self._bind_wheel(False))
+
+        # ---- 顶部按钮行：四个按钮自适应四等分占满一行 ----
+        top = ttk.Frame(holder, padding=(10, 6, 10, 4))
         top.pack(fill="x")
-        for col in range(3):
+        for col in range(4):
             top.columnconfigure(col, weight=1, uniform="topbtns")
-        # 三个按钮统一用 tk.Button + 相同字体/边框，保证宽高一致
+        # 四个按钮统一用 tk.Button + 相同字体/边框，保证宽高一致
         btn_kw = dict(font=FONT_TITLE, relief="groove", borderwidth=2)
         self.btn_settings = tk.Button(top, text="⚙ 密码组设置", command=self.toggle_settings_panel, **btn_kw)
         self.btn_settings.grid(row=0, column=0, sticky="ew", padx=3, ipady=4)
+        self.btn_ball = tk.Button(top, text="◉ 悬浮球模式", command=self.toggle_ball_mode, **btn_kw)
+        self.btn_ball.grid(row=0, column=1, sticky="ew", padx=3, ipady=4)
         self.btn_topmost = tk.Button(top, command=self.toggle_topmost, **btn_kw)
-        self.btn_topmost.grid(row=0, column=1, sticky="ew", padx=3, ipady=4)
+        self.btn_topmost.grid(row=0, column=2, sticky="ew", padx=3, ipady=4)
         self.btn_strong = tk.Button(top, command=self.toggle_strong, **btn_kw)
-        self.btn_strong.grid(row=0, column=2, sticky="ew", padx=3, ipady=4)
+        self.btn_strong.grid(row=0, column=3, sticky="ew", padx=3, ipady=4)
         self._refresh_strong_button()
         self._refresh_topmost_button()
         self.btn_settings.configure(
             bg="#dfe7ee", fg="#1f3a5f", activebackground="#cddbe8",
             activeforeground="#1f3a5f",
         )
+        self.btn_ball.configure(
+            bg="#dfe7ee", fg="#1f3a5f", activebackground="#cddbe8",
+            activeforeground="#1f3a5f",
+        )
 
         # ---- 密码组设置面板（默认收起，点击按钮展开） ----
-        self.settings_panel_holder = ttk.Frame(root)
+        self.settings_panel_holder = ttk.Frame(holder)
         self.settings_panel = None  # 懒加载
         self._settings_panel_visible = False
 
         # ---- 中间：拖拽区 + 队列 ----
-        mid = ttk.LabelFrame(root, text=" 拖拽 / 队列 ", padding=6)
+        mid = ttk.LabelFrame(holder, text=" 拖拽 / 队列 ", padding=6)
         mid.pack(fill="both", expand=True, padx=10, pady=(4, 6))
         self.mid_frame = mid  # 供密码面板定位（插在它前面）
 
         # 专门的拖拽提示条（tkdnd 注册在这里，而不是 Treeview 上）
         self.drop_area = tk.Label(
             mid,
-            text="⬇  把压缩包拖到本窗口任意位置（可一次拖多个）  ⬇",
+            text="⬇  把压缩包 / 文件夹拖到本窗口任意位置（可一次拖多个）  ⬇",
             font=FONT_DROP,
             bg=DROP_BG,
             fg="#555555",
@@ -1642,7 +2504,7 @@ class App:
         self.tree.tag_configure("bad", foreground="#c62828")
 
         # ---- 日志 ----
-        log_frame = ttk.LabelFrame(root, text=" 运行日志 ", padding=4)
+        log_frame = ttk.LabelFrame(holder, text=" 运行日志 ", padding=4)
         log_frame.pack(fill="both", expand=True, padx=10, pady=(0, 6))
         log_tools = ttk.Frame(log_frame)
         log_tools.pack(fill="x", pady=(0, 3))
@@ -1668,7 +2530,7 @@ class App:
         self.log_view.pack(fill="both", expand=True)
 
         # ---- 底部 ----
-        bottom = ttk.Frame(root, padding=(10, 0, 10, 10))
+        bottom = ttk.Frame(holder, padding=(10, 0, 10, 10))
         bottom.pack(fill="x")
         self.progress = ttk.Progressbar(bottom, mode="indeterminate", length=180)
         self.progress.pack(side="left")
@@ -1677,6 +2539,126 @@ class App:
         ttk.Button(bottom, text="清空列表", command=self.clear_list).pack(side="right")
         ttk.Button(bottom, text="添加文件…", command=self.pick_files).pack(side="right", padx=(0, 8))
         self._refresh_stats()
+
+        # ---- 悬浮球容器（默认不显示）----
+        self.ball_frame = tk.Frame(root, bg=BALL_BG_FACE, bd=0, highlightthickness=0)
+        self.ball_canvas = tk.Canvas(
+            self.ball_frame, bg=BALL_BG_FACE, bd=0, highlightthickness=0,
+        )
+        self.ball_canvas.pack(fill="both", expand=True)
+        self.ball_canvas.bind("<Button-1>", self._ball_press)
+        self.ball_canvas.bind("<B1-Motion>", self._ball_motion)
+        self.ball_canvas.bind("<ButtonRelease-1>", self._ball_release)
+        self.ball_canvas.bind("<Button-3>", self._ball_menu)
+        self.ball_canvas.bind("<Configure>", lambda e: self._render_ball())
+        self._ball_menu_obj = None
+
+        # ---- 最小尺寸：宽度按内容实际需要，保证左右不被切掉；高度可缩，靠竖向滑条 ----
+        self.root.update_idletasks()
+        try:
+            need_w = self.content.winfo_reqwidth()
+        except tk.TclError:
+            need_w = 0
+        min_w = min(max(self._min_size[0], need_w), max(600, screen_w - 40))
+        min_h = min(self._min_size[1], max(300, screen_h - 200))
+        self._min_size = (min_w, min_h)
+        self.root.minsize(min_w, min_h)
+        self._sync_scrollbar()
+
+    # ---------------- 自适应布局 / 滚动 ----------------
+    def ui_scale(self) -> float:
+        """当前显示缩放比例（96 dpi = 1.0，125% = 1.25 …）。"""
+        try:
+            return max(0.75, min(2.5, float(self.root.winfo_fpixels("1i")) / 96.0))
+        except (tk.TclError, ValueError):
+            return 1.0
+
+    def _default_geometry(self) -> str:
+        """默认窗口尺寸：按 DPI 放大，但不超过屏幕。"""
+        scale = self.ui_scale()
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        win_w = min(int(900 * scale), max(640, screen_w - 60))
+        win_h = min(int(700 * scale), max(420, screen_h - 100))
+        return f"{win_w}x{win_h}"
+
+    @staticmethod
+    def _theme_bg() -> str:
+        try:
+            return ttk.Style().lookup("TFrame", "background") or "#f0f0f0"
+        except tk.TclError:
+            return "#f0f0f0"
+
+    def _bind_wheel(self, on: bool) -> None:
+        """鼠标在内容区时才接管滚轮，避免抢走日志 / 队列 / 哈希列表自己的滚动。"""
+        try:
+            if on:
+                self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+            else:
+                self.canvas.unbind_all("<MouseWheel>")
+        except tk.TclError:
+            pass
+
+    def _on_mousewheel(self, event) -> str:  # noqa: ANN001
+        widget = None
+        try:
+            widget = self.root.winfo_containing(event.x_root, event.y_root)
+        except tk.TclError:
+            pass
+        probe = widget
+        while probe is not None:
+            if probe.winfo_class() in ("Text", "Listbox", "Treeview", "TCombobox"):
+                return "break"
+            if probe is self.canvas:
+                break
+            probe = getattr(probe, "master", None)
+        if self._scrollbar_visible:
+            step = int(-event.delta / 120) or (-1 if event.delta > 0 else 1)
+            self.canvas.yview_scroll(step, "units")
+        return "break"
+
+    def _on_content_configure(self, event=None) -> None:  # noqa: ANN001
+        self._sync_scroll_region()
+
+    def _on_canvas_configure(self, event) -> None:  # noqa: ANN001
+        # 宽度跟随窗口（左右不留白、也不横向滚动）；高度不够时按内容撑开并可上下滚
+        need_h = max(event.height, self.content.winfo_reqheight())
+        try:
+            self.canvas.itemconfigure(self._holder_id, width=event.width, height=need_h)
+            self.canvas.configure(scrollregion=(0, 0, event.width, need_h))
+        except tk.TclError:
+            pass
+        self._sync_scrollbar()
+
+    def _on_scrollbar_set(self, first: str, last: str) -> None:
+        self.vbar.set(first, last)
+        self._sync_scrollbar()
+
+    def _sync_scroll_region(self) -> None:
+        try:
+            bbox = self.canvas.bbox("all")
+            if bbox:
+                self.canvas.configure(scrollregion=bbox)
+        except tk.TclError:
+            pass
+        self._sync_scrollbar()
+
+    def _sync_scrollbar(self) -> None:
+        """内容比窗口高才显示竖向滑条。"""
+        try:
+            overflow = self.content.winfo_reqheight() > self.canvas.winfo_height() + 1
+        except tk.TclError:
+            return
+        if overflow and not self._scrollbar_visible:
+            self.vbar.pack(side="right", fill="y")
+            self._scrollbar_visible = True
+        elif not overflow and self._scrollbar_visible:
+            self.vbar.pack_forget()
+            self._scrollbar_visible = False
+            try:
+                self.canvas.yview_moveto(0)
+            except tk.TclError:
+                pass
 
     def _bind_dnd(self) -> None:
         """tkinterdnd2 的注册逻辑已不再使用。
@@ -1725,15 +2707,86 @@ class App:
         self.busy = busy
         if busy:
             self.progress.start(12)
+            if self._ball_mode:
+                self._set_ball_state("busy")
         else:
             self.progress.stop()
-            # 队列真正结束（无待处理项）时，状态2统一刷新
-            if self.queue_q.empty() and self._batch_had_success:
-                if self._auto_refresh_mode() == 2:
-                    for folder in list(self._refresh_folders):
-                        self._do_refresh(folder)
-                self._refresh_folders.clear()
-                self._batch_had_success = False
+            # 队列真正结束（本批任务全部处理完）时，状态2统一刷新。
+            # 不能用 queue_q.empty() 判断：worker 可能已经把下一项取走了，
+            # 队列瞬间为空会让"这一批"被提前判定结束（曾导致成功+失败却闪红叉）。
+            if self._pending <= 0:
+                if self._batch_had_success:
+                    if self._auto_refresh_mode() == 2:
+                        for folder in list(self._refresh_folders):
+                            self._do_refresh(folder)
+                    self._refresh_folders.clear()
+                    self._batch_had_success = False
+                self._finish_batch()
+
+    # ---------------- 队列结束：整批结果反馈 ----------------
+    def _finish_batch(self) -> None:
+        """一批处理完：正常模式闪标题，悬浮球模式换图标。
+
+        口径：成功 + 任何"没成功"（失败或跳过）→ 混合（黄）；全成功 → 绿；
+        一个都没成功 → 红。
+        """
+        counts = self._batch_counts
+        total = sum(counts.values())
+        self._batch_counts = {"success": 0, "skipped": 0, "failed": 0, "cancelled": 0}
+        if total <= 0:
+            return
+        success = counts["success"]
+        # 跳过也算"没成功"，这样"有成功的也有跳过的"同样闪黄/黄叹号
+        not_success = counts["failed"] + counts["skipped"]
+        if success and not not_success:
+            result = "success"
+        elif not success:
+            if counts["cancelled"] and not not_success:
+                return
+            result = "failed"
+        else:
+            result = "mixed"
+
+        if self._ball_mode:
+            self._set_ball_state(result)
+            return
+        # 只闪系统标题栏（"批量自动解压 v1.2.0" + 最小化/最大化/关闭 那一条），
+        # 不再额外占一行控件
+        self._flash_titlebar({"success": "#86e39a", "failed": "#f4a1a1",
+                              "mixed": "#f7dc84"}[result])
+
+    def _flash_titlebar(self, color: str, times: int = 3, interval: int = 260) -> None:
+        """队列结束时让窗口标题栏闪几次（浅绿 / 浅红 / 浅黄）。
+
+        Win11 上直接给标题栏上色（DWM），其它系统至少闪任务栏；
+        闪完立刻恢复系统默认颜色，不会永久改掉外观。
+        """
+        if self._flash_job is not None:
+            try:
+                self.root.after_cancel(self._flash_job)
+            except (tk.TclError, ValueError):
+                pass
+            self._flash_job = None
+
+        hwnd = _window_handle(self.root)
+        if hwnd:
+            _flash_taskbar(hwnd, times)
+
+        steps: List[Optional[str]] = []
+        for _ in range(times):
+            steps.extend([color, None])
+
+        def _step(index: int = 0) -> None:
+            if index >= len(steps):
+                if hwnd:
+                    _set_titlebar_color(hwnd, None)
+                self._flash_job = None
+                return
+            if hwnd:
+                _set_titlebar_color(hwnd, steps[index])
+            self._flash_job = self.root.after(interval, lambda: _step(index + 1))
+
+        _step(0)
 
     def _do_refresh(self, folder: Optional[Path]) -> None:
         """执行一次资源管理器刷新并写日志。"""
@@ -1770,6 +2823,14 @@ class App:
             return int(self.settings.data.get("auto_refresh", 1))
         except (TypeError, ValueError):
             return 1
+
+    def apply_log_mode(self, mode: int) -> None:
+        """切换磁盘日志档位（0 不保存 / 1 简易 / 2 完整）。"""
+        mode = clamp_log_mode(mode)
+        self.settings.data["log_mode"] = mode
+        self.settings.save()
+        self.logger.set_mode(mode)
+        self.log(f"运行日志已改为：{self.logger.mode_text}")
 
     def toggle_strong(self) -> None:
         self.settings.data["strong_mode"] = not self.settings.strong_mode
@@ -1825,6 +2886,8 @@ class App:
             self.tree.delete(iid)
         self._active_paths.clear()
         self._volume_groups.clear()
+        self._pending = 0
+        self._batch_counts = {"success": 0, "skipped": 0, "failed": 0, "cancelled": 0}
         self.stats = {"success": 0, "skipped": 0, "failed": 0, "cancelled": 0}
         self._refresh_stats()
 
@@ -1946,20 +3009,84 @@ class App:
         """WindowsFileDrop 的回调，运行在窗口过程里，转到 UI 线程处理。"""
         self.ui_q.put(("dnd", list(paths)))
 
+    def _drop_over_filter_panel(self) -> bool:
+        """判断这次拖放是不是落在"过滤删除"的输入框区域。"""
+        if not self._settings_panel_visible or self.settings_panel is None:
+            return False
+        if not self.settings.filter_delete:
+            return False
+        try:
+            px, py = self.root.winfo_pointerxy()
+            widget = self.settings_panel.filter_frame
+            if not widget.winfo_ismapped():
+                return False
+            left = widget.winfo_rootx()
+            top = widget.winfo_rooty()
+            right = left + widget.winfo_width()
+            bottom = top + widget.winfo_height()
+            return left <= px <= right and top <= py <= bottom
+        except tk.TclError:
+            return False
+
+    def _handle_drop(self, paths: List[str]) -> None:
+        """拖放总入口：落在哈希输入区就记哈希，否则照常排队解压。"""
+        if not paths:
+            return
+        if self._drop_over_filter_panel():
+            self.settings_panel.record_paths(paths)
+            return
+        self.add_paths(paths)
+
     # ---------------- 队列 ----------------
+    def _expand_dropped(self, paths: Iterable[str]) -> List[Tuple[Path, str]]:
+        """把"拖进来的东西"展开成 (待处理文件, 落点模式) 列表。
+
+        · 拖的是文件 → ("archive")，解压结果放进与包同名的文件夹；
+        · 拖的是文件夹 → 递归收里面的包；强转模式开启时，非压缩文件也一起收进来
+          交给强转尝试（伪装后缀的包靠这一步才能解）。同一层里只有 1 个包时
+          结果直接摊进这个文件夹（into_parent），有多个包时每个包各占一个
+          同名子文件夹（wrap）。
+        """
+        result: List[Tuple[Path, str]] = []
+        strong = self.settings.strong_mode
+        for item in paths:
+            path = Path(clean_path_text(str(item)))
+            if not path.exists():
+                self.log(f"忽略：路径不存在 -> {path}")
+                continue
+            if not path.is_dir():
+                result.append((path, "archive"))
+                continue
+
+            found = collect_folder_jobs(path, include_others=strong)
+            if not found:
+                self.log(f"文件夹里没有找到压缩包 -> {path.name}")
+                continue
+            picked = pick_first_volumes(found)
+            # "几个包"只数真包（文件头是压缩格式）：说明.txt 这类杂物即使被
+            # 强转模式收进来，也不该让本来只有一个包的文件夹变成"多包分包"。
+            by_dir: dict = {}
+            for member in picked:
+                by_dir.setdefault(member.parent, []).append(member)
+            modes: dict = {}
+            for members in by_dir.values():
+                real = [m for m in members if header_is_archive(m)]
+                if len(real) == 1:
+                    modes[real[0]] = "into_parent"
+                for member in members:
+                    modes.setdefault(member, "wrap")
+            tail = "（强转模式：非压缩文件也一并尝试）" if strong else ""
+            self.log(f"展开文件夹：{path.name} → {len(picked)} 个待处理文件{tail}")
+            for member in picked:
+                result.append((member, modes[member]))
+        return result
+
     def add_paths(self, paths: Iterable[str]) -> None:
         added = 0
         cleared = False
         # 本批有效文件路径：作为分卷组判定的第二证据来源（同目录之外的队列文件）
         batch: List[Path] = []
-        for item in paths:
-            path = Path(str(item).strip().strip('"'))
-            if not path.exists():
-                self.log(f"忽略：路径不存在 -> {path}")
-                continue
-            if path.is_dir():
-                self.log(f"忽略：暂不支持文件夹 -> {path}")
-                continue
+        for path, mode in self._expand_dropped(paths):
             batch.append(path)
             try:
                 key = str(path.resolve()).lower()
@@ -1968,8 +3095,14 @@ class App:
             if key in self._active_paths:
                 self.log(f"忽略：重复文件（正在队列中）-> {path.name}")
                 continue
-            # 同一组分卷只入队一次（交给首卷解压），避免 1.001 / 1.002 被拆成两个任务
+            # 同一组分卷只入队一次（交给首卷解压），避免 1.001 / 1.002 被拆成两个任务。
+            # 只有"真分卷"（同编号 ≥2 个且文件头是压缩格式）才算组，
+            # 免得把 photo.2024.jpg / photo.2025.jpg 这类普通文件整组吃掉。
             group = volume_group_key(path)
+            if group is not None:
+                peers = find_volume_group(path, batch)
+                if len(peers) < 2 or not header_is_archive(peers[0]):
+                    group = None
             if group is not None and group in self._volume_groups:
                 self.log(f"忽略：同组分卷（已用 {self._volume_groups[group]}）-> {path.name}")
                 continue
@@ -1986,7 +3119,8 @@ class App:
             self.counter += 1
             iid = f"row{self.counter}"
             self.tree.insert("", "end", iid=iid, values=(path.name, "排队中", ""))
-            self.queue_q.put((iid, path, list(batch)))
+            self._pending += 1
+            self.queue_q.put((iid, path, list(batch), mode))
             added += 1
 
         if added:
@@ -2005,7 +3139,7 @@ class App:
     def _worker_loop(self) -> None:
         while not self.stop_event.is_set():
             try:
-                iid, path, batch_paths = self.queue_q.get(timeout=0.2)
+                iid, path, batch_paths, mode = self.queue_q.get(timeout=0.2)
             except queue.Empty:
                 continue
             if self.stop_event.is_set():
@@ -2013,7 +3147,7 @@ class App:
             self.ui_q.put(("status", iid, "处理中…", ""))
             self.ui_q.put(("busy", True))
             try:
-                report = self.processor.process_one(path, batch_paths)
+                report = self.processor.process_one(path, batch_paths, place_mode=mode)
             except Exception:  # noqa: BLE001
                 report = FileReport(path, "failed", "内部错误：" + traceback.format_exc(limit=3))
             self.ui_q.put(("done", iid, report))
@@ -2033,6 +3167,7 @@ class App:
                         self.tree.item(iid, values=(self.tree.item(iid, "values")[0], text, detail))
                 elif kind == "done":
                     _, iid, report = message
+                    self._pending = max(0, self._pending - 1)
                     # 处理结束即释放去重标记，允许改设置后重新拖入重试
                     try:
                         self._active_paths.discard(str(report.path.resolve()).lower())
@@ -2042,10 +3177,13 @@ class App:
                     if group is not None:
                         self._volume_groups.pop(group, None)
                     self.stats[report.status] = self.stats.get(report.status, 0) + 1
+                    self._batch_counts[report.status] = self._batch_counts.get(report.status, 0) + 1
                     self._refresh_stats()
                     mode = self._auto_refresh_mode()
                     if report.status == "success":
                         self._batch_had_success = True
+                        # 简易日志：一行 = 时间 + 成功解压的文件
+                        self.logger.write_success(report.path.name)
                         # 记录文件夹供状态2（队列结束）统一刷新
                         self._refresh_folders.add(report.path.parent)
                         # 状态1：每成功一个就刷新其所在文件夹
@@ -2059,7 +3197,7 @@ class App:
                 elif kind == "busy":
                     self._set_busy(bool(message[1]))
                 elif kind == "dnd":
-                    self.add_paths(message[1] or [])
+                    self._handle_drop(message[1] or [])
         except queue.Empty:
             pass
         except Exception:  # noqa: BLE001
@@ -2067,11 +3205,357 @@ class App:
         finally:
             self.root.after(80, self._pump_ui)
 
+    # ---------------- 悬浮球模式 ----------------
+    def toggle_ball_mode(self) -> None:
+        self._set_ball_mode(not self._ball_mode)
+
+    def _refresh_ball_button(self) -> None:
+        if self._ball_mode:
+            self.btn_ball.configure(text="◉ 悬浮球：开", bg="#cfe8d5", fg="#1a7f37",
+                                    activebackground="#bfdfc7", activeforeground="#1a7f37")
+        else:
+            self.btn_ball.configure(text="◉ 悬浮球模式", bg="#dfe7ee", fg="#1f3a5f",
+                                    activebackground="#cddbe8", activeforeground="#1f3a5f")
+
+    def _set_ball_mode(self, on: bool) -> None:
+        """进入 / 退出悬浮球模式。"""
+        on = bool(on)
+        if on == self._ball_mode:
+            return
+        self._ball_mode = on
+        if on:
+            try:
+                self._saved_geometry = self.root.geometry()
+            except tk.TclError:
+                self._saved_geometry = ""
+            self.main_container.pack_forget()
+            self.ball_frame.pack(fill="both", expand=True)
+            try:
+                self.root.overrideredirect(True)
+            except tk.TclError:
+                pass
+            size = int(self.settings.data.get("ball_size", BALL_DEFAULT_SIZE)
+                       or BALL_DEFAULT_SIZE)
+            size = max(BALL_MIN_SIZE, min(BALL_MAX_SIZE, size))
+            x = self.root.winfo_x() + 160
+            y = self.root.winfo_y() + 120
+            try:
+                self.root.minsize(BALL_MIN_SIZE, BALL_MIN_SIZE)
+                self.root.maxsize(BALL_MAX_SIZE, BALL_MAX_SIZE)
+            except tk.TclError:
+                pass
+            self.root.geometry(f"{size}x{size}+{x}+{y}")
+            self.root.attributes("-topmost", True)
+            self.root.update_idletasks()
+            if self._ball_state == "busy":
+                self._start_ball_spin()
+            self._render_ball()
+            self.log("已进入悬浮球模式（左键点图标可操作，右键出菜单）")
+        else:
+            self._stop_ball_spin()
+            self.ball_frame.pack_forget()
+            self.main_container.pack(fill="both", expand=True)
+            try:
+                self.root.overrideredirect(False)
+            except tk.TclError:
+                pass
+            try:
+                self.root.maxsize(self.root.winfo_screenwidth(),
+                                  self.root.winfo_screenheight())
+                self.root.minsize(*self._min_size)
+            except tk.TclError:
+                pass
+            self.root.geometry(self._saved_geometry or self._default_geometry())
+            self.root.attributes("-topmost", bool(self.settings.data.get("always_on_top", True)))
+            try:
+                self.root.deiconify()
+                self.root.lift()
+            except tk.TclError:
+                pass
+            self.log("已退出悬浮球模式")
+
+        self.settings.data["ball_mode"] = on
+        self.settings.save()
+        self._refresh_ball_button()
+        # 切换窗口样式后（HWND 会换一个）立刻重挂拖放，稍后再补一次更稳
+        self._reinstall_drop()
+        self.root.after(120, self._reinstall_drop)
+
+    def _reinstall_drop(self) -> None:
+        try:
+            self.filedrop.refresh()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _set_ball_state(self, state: str) -> None:
+        """face / busy / success / failed / mixed"""
+        self._ball_state = state
+        if state == "busy":
+            self._start_ball_spin()
+        else:
+            self._stop_ball_spin()
+        if self._ball_mode:
+            self._render_ball()
+
+    # ---- 像素图案 ----
+    _GLYPHS = {
+        "(": [".##", "#..", "#..", "#..", "#..", "#..", ".##"],
+        ")": ["##.", "..#", "..#", "..#", "..#", "..#", "##."],
+        "∧": ["...", "...", ".#.", "#.#", "...", "...", "..."],
+        "_": ["...", "...", "...", "...", "...", "###", "..."],
+    }
+
+    @classmethod
+    def _compose(cls, *keys: str) -> List[str]:
+        rows = []
+        for y in range(max(len(cls._GLYPHS[k]) for k in keys)):
+            rows.append("".join(cls._GLYPHS[k][y] for k in keys))
+        return rows
+
+    _PATTERN_FACE = None    # 延迟构造（类属性里用 cls 不方便）
+    _PATTERN_CHECK = [
+        "........",
+        "......##",
+        ".....##.",
+        "....##..",
+        "##..##..",
+        ".####...",
+        "..###...",
+    ]
+    _PATTERN_CROSS = [
+        "##...##",
+        "###.###",
+        ".#####.",
+        "..###..",
+        ".#####.",
+        "###.###",
+        "##...##",
+    ]
+    _PATTERN_BANG = [
+        ".###.",
+        ".###.",
+        ".###.",
+        ".###.",
+        ".###.",
+        ".....",
+        ".###.",
+        ".###.",
+    ]
+
+    @classmethod
+    def _face_pattern(cls) -> List[str]:
+        if App._PATTERN_FACE is None:
+            App._PATTERN_FACE = cls._compose("(", "∧", "_", "∧", ")")
+        return App._PATTERN_FACE
+
+    @staticmethod
+    def _mix_color(color_a: str, color_b: str, ratio: float) -> str:
+        ratio = max(0.0, min(1.0, ratio))
+        a = tuple(int(color_a[i:i + 2], 16) for i in (1, 3, 5))
+        b = tuple(int(color_b[i:i + 2], 16) for i in (1, 3, 5))
+        mixed = tuple(int(a[i] + (b[i] - a[i]) * ratio) for i in range(3))
+        return "#%02x%02x%02x" % mixed
+
+    def _draw_pixels(self, pattern: List[str], color: str, size: int,
+                     margin: int = 4) -> None:
+        """把字符网格按像素块画出来（"#" 为实心）。"""
+        canvas = self.ball_canvas
+        canvas.delete("art")
+        rows = len(pattern)
+        cols = max((len(row) for row in pattern), default=1)
+        usable = max(size - margin * 2, 1)
+        cell = max(1, min(usable // max(cols, 1), usable // max(rows, 1)))
+        width = cell * cols
+        height = cell * rows
+        x0 = max((size - width) // 2, 0)
+        y0 = max((size - height) // 2, 0)
+        for ry, row in enumerate(pattern):
+            for cx, char in enumerate(row):
+                if char != "#":
+                    continue
+                left = x0 + cx * cell
+                top = y0 + ry * cell
+                canvas.create_rectangle(
+                    left, top, left + cell, top + cell,
+                    fill=color, outline="", tags="art",
+                )
+
+    def _render_ball(self) -> None:
+        if not self._ball_mode:
+            return
+        canvas = self.ball_canvas
+        size = min(canvas.winfo_width(), canvas.winfo_height())
+        if size < 5:
+            return
+        bg, fg = {
+            "success": (BALL_BG_OK, BALL_FG_OK),
+            "failed": (BALL_BG_BAD, BALL_FG_BAD),
+            "mixed": (BALL_BG_WARN, BALL_FG_WARN),
+        }.get(self._ball_state, (BALL_BG_FACE, BALL_FG_FACE))
+        try:
+            self.ball_frame.configure(bg=bg)
+            canvas.configure(bg=bg)
+        except tk.TclError:
+            return
+
+        if self._ball_state == "busy":
+            self._draw_spinner(size)
+            return
+
+        pattern = {
+            "success": self._PATTERN_CHECK,
+            "failed": self._PATTERN_CROSS,
+            "mixed": self._PATTERN_BANG,
+        }.get(self._ball_state, self._face_pattern())
+        self._draw_pixels(pattern, fg, size, margin=max(3, size // 12))
+        # 细边框，让浅色底在小尺寸时也能看清
+        try:
+            canvas.create_rectangle(
+                0, 0, size - 1, size - 1,
+                outline=self._mix_color(fg, bg, 0.55), width=1, tags="art",
+            )
+        except tk.TclError:
+            pass
+
+    def _draw_spinner(self, size: int) -> None:
+        """一个圆：从某点开始逆时针，颜色逐渐变浅（像素方块拼的环）。"""
+        import math
+
+        canvas = self.ball_canvas
+        canvas.delete("art")
+        center = size / 2.0
+        radius = size * 0.33
+        blocks = 12
+        side = max(2.0, size * 0.11)
+        for index in range(blocks):
+            # 逆时针排列 + 从起点开始逐渐变浅
+            theta = math.radians(self._ball_spin_angle + index * (360.0 / blocks))
+            x = center + radius * math.cos(theta)
+            y = center - radius * math.sin(theta)
+            color = self._mix_color(BALL_SPIN, BALL_BG_FACE, index / float(blocks))
+            canvas.create_rectangle(
+                x - side / 2, y - side / 2, x + side / 2, y + side / 2,
+                fill=color, outline="", tags="art",
+            )
+
+    def _start_ball_spin(self) -> None:
+        if self._ball_spin_job is None:
+            self._ball_spin_angle = 0
+            self._spin_tick()
+
+    def _stop_ball_spin(self) -> None:
+        if self._ball_spin_job is not None:
+            try:
+                self.root.after_cancel(self._ball_spin_job)
+            except (tk.TclError, ValueError):
+                pass
+            self._ball_spin_job = None
+
+    def _spin_tick(self) -> None:
+        if not self._ball_mode or self._ball_state != "busy":
+            self._ball_spin_job = None
+            return
+        self._ball_spin_angle = (self._ball_spin_angle + 24) % 360
+        self._render_ball()
+        self._ball_spin_job = self.root.after(90, self._spin_tick)
+
+    # ---- 鼠标交互 ----
+    def _ball_press(self, event) -> None:  # noqa: ANN001
+        self._ball_press_xy = (event.x_root, event.y_root)
+        self._ball_origin = (self.root.winfo_x(), self.root.winfo_y())
+        self._ball_size0 = max(self.root.winfo_width(), 1)
+        edge = 7 if self._ball_size0 >= 40 else 4
+        self._ball_resizing = (
+            event.x <= edge or event.y <= edge
+            or event.x >= self._ball_size0 - edge
+            or event.y >= self._ball_size0 - edge
+        )
+        self._ball_moved = False
+
+    def _ball_motion(self, event) -> None:  # noqa: ANN001
+        if not hasattr(self, "_ball_press_xy"):
+            return
+        dx = event.x_root - self._ball_press_xy[0]
+        dy = event.y_root - self._ball_press_xy[1]
+        if abs(dx) > 3 or abs(dy) > 3:
+            self._ball_moved = True
+        if self._ball_resizing:
+            size = int(self._ball_size0 + max(dx, dy))
+            size = max(BALL_MIN_SIZE, min(BALL_MAX_SIZE, size))
+            self.root.geometry(f"{size}x{size}+{self._ball_origin[0]}+{self._ball_origin[1]}")
+        else:
+            self.root.geometry(f"+{self._ball_origin[0] + dx}+{self._ball_origin[1] + dy}")
+
+    def _ball_release(self, event) -> None:  # noqa: ANN001
+        if getattr(self, "_ball_resizing", False) and getattr(self, "_ball_moved", False):
+            size = max(BALL_MIN_SIZE, min(BALL_MAX_SIZE, self.root.winfo_width()))
+            self.settings.data["ball_size"] = size
+            self.settings.save()
+        if not getattr(self, "_ball_moved", False):
+            self._ball_left_click()
+
+    def _ball_left_click(self) -> None:
+        """左键：普通头像无反应；绿勾回到头像；红叉/黄感叹号退出悬浮球。"""
+        state = self._ball_state
+        if state in ("face", "busy"):
+            return
+        if state == "success":
+            self._set_ball_state("face")
+        else:
+            self._set_ball_mode(False)
+
+    def _ball_menu(self, event) -> str:  # noqa: ANN001
+        menu = tk.Menu(self.root, tearoff=0)
+        self._ball_menu_obj = menu
+        var_ball = tk.BooleanVar(value=self._ball_mode)
+        menu.add_checkbutton(label="悬浮球模式", variable=var_ball,
+                             command=lambda: self._set_ball_mode(bool(var_ball.get())))
+        menu.add_command(label="设置界面", command=self._ball_open_settings)
+        var_strong = tk.BooleanVar(value=self.settings.strong_mode)
+        menu.add_checkbutton(label="强转模式", variable=var_strong,
+                             command=lambda: self._menu_set_strong(bool(var_strong.get())))
+        menu.add_separator()
+        menu.add_command(label="最小化", command=self._ball_minimize)
+        menu.add_command(label="关闭", command=self._on_close)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def _menu_set_strong(self, value: bool) -> None:
+        self.settings.data["strong_mode"] = bool(value)
+        self.settings.save()
+        self._refresh_strong_button()
+        self.log(f"强转模式已{'开启' if value else '关闭'}")
+
+    def _ball_open_settings(self) -> None:
+        self._set_ball_mode(False)
+        if not self._settings_panel_visible:
+            self.toggle_settings_panel()
+        try:
+            self.root.lift()
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    def _ball_minimize(self) -> None:
+        self._set_ball_mode(False)
+        try:
+            self.root.iconify()
+        except tk.TclError:
+            pass
+
     # ---------------- 关闭 ----------------
     def _on_close(self) -> None:
         if self.busy:
             if not messagebox.askyesno("确认退出", "正在解压，确定要中断并退出吗？", parent=self.root):
                 return
+        if not self._ball_mode:
+            try:
+                self.settings.data["window_geometry"] = self.root.geometry()
+            except tk.TclError:
+                pass
         self.stop_event.set()
         try:
             self.engine.cancel()
@@ -2098,6 +3582,7 @@ class WindowsFileDrop:
     WM_DROPFILES = 0x0233
     GWLP_WNDPROC = -4
     GWL_STYLE = -16
+    GWL_EXSTYLE = -20
     WS_EX_ACCEPTFILES = 0x00000010
 
     def __init__(self, on_drop: Callable[[List[str]], None]):
@@ -2105,12 +3590,35 @@ class WindowsFileDrop:
         self._hwnd = 0
         self._old_proc = 0
         self._callback = None
+        self._callbacks: List[object] = []
+        self._libs = None
         self._active = False
+        self._widget = None
 
-    def install(self, tk_widget: tk.Misc) -> bool:
-        if os.name != "nt":
+    def refresh(self) -> bool:
+        """窗口样式变化（例如进入/退出悬浮球）后重新挂一次拖放。
+
+        Tk 改 overrideredirect 会重设窗口样式，WS_EX_ACCEPTFILES 有可能被清掉。
+        HWND 没变时只补样式（不重复子类化，避免窗口过程被套多层）。
+        """
+        if self._widget is None:
             return False
+        if not self._active:
+            return self.install(self._widget)
         try:
+            hwnd = self._resolve_hwnd()
+            if not hwnd:
+                return False
+            if hwnd != self._hwnd:
+                return self.install(self._widget)
+            self._apply_style(hwnd)
+            return True
+        except Exception:  # noqa: BLE001
+            return self.install(self._widget)
+
+    # ---- Win32 准备 ----
+    def _nt(self):
+        if self._libs is None:
             import ctypes
             from ctypes import wintypes
 
@@ -2134,17 +3642,35 @@ class WindowsFileDrop:
             ]
             shell32.DragQueryFileW.restype = wintypes.UINT
             shell32.DragFinish.argtypes = [ctypes.c_void_p]
+            self._libs = (ctypes, wintypes, user32, shell32)
+        return self._libs
 
-            tk_widget.update_idletasks()
-            hwnd = user32.GetParent(tk_widget.winfo_id()) or tk_widget.winfo_id()
+    def _resolve_hwnd(self) -> int:
+        _ctypes, _wintypes, user32, _shell32 = self._nt()
+        self._widget.update_idletasks()
+        hwnd = user32.GetParent(self._widget.winfo_id()) or self._widget.winfo_id()
+        return int(hwnd) if hwnd else 0
+
+    def _apply_style(self, hwnd: int) -> None:
+        _ctypes, _wintypes, user32, shell32 = self._nt()
+        # WS_EX_ACCEPTFILES 属于"扩展样式"，要用 GWL_EXSTYLE(-20)
+        style = user32.GetWindowLongPtrW(hwnd, self.GWL_EXSTYLE) or 0
+        user32.SetWindowLongPtrW(hwnd, self.GWL_EXSTYLE,
+                                 style | self.WS_EX_ACCEPTFILES)
+        shell32.DragAcceptFiles(hwnd, True)
+
+    def install(self, tk_widget: tk.Misc) -> bool:
+        if os.name != "nt":
+            return False
+        self._widget = tk_widget
+        try:
+            ctypes, wintypes, user32, shell32 = self._nt()
+
+            hwnd = self._resolve_hwnd()
             if not hwnd:
                 return False
-            self._hwnd = int(hwnd)
-
-            # Tk 窗口默认不接受文件拖放，必须补上 WS_EX_ACCEPTFILES
-            style = user32.GetWindowLongPtrW(hwnd, self.GWL_STYLE) or 0
-            user32.SetWindowLongPtrW(hwnd, self.GWL_STYLE, style | self.WS_EX_ACCEPTFILES)
-            shell32.DragAcceptFiles(hwnd, True)
+            self._hwnd = hwnd
+            self._apply_style(hwnd)
 
             WNDPROC = ctypes.WINFUNCTYPE(
                 ctypes.c_void_p, wintypes.HWND, wintypes.UINT,
@@ -2176,9 +3702,12 @@ class WindowsFileDrop:
                     self._old_proc, hwnd_, msg, wparam, lparam
                 )
 
-            self._callback = WNDPROC(_proc)
+            callback = WNDPROC(_proc)
+            # 关键：回调对象必须一直活着，否则 Windows 拿到的函数指针会失效
+            self._callbacks.append(callback)
+            self._callback = callback
             self._old_proc = user32.SetWindowLongPtrW(
-                hwnd, self.GWLP_WNDPROC, self._callback
+                hwnd, self.GWLP_WNDPROC, callback
             )
             self._active = True
             return True
@@ -2191,6 +3720,95 @@ class WindowsFileDrop:
 
 
 # ---------------------------------------------------------------- 入口
+
+def _window_handle(root: tk.Tk) -> int:
+    """取 Tk 顶层窗口的真实 HWND（失败返回 0）。"""
+    if os.name != "nt":
+        return 0
+    try:
+        import ctypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetParent.restype = ctypes.c_void_p
+        user32.GetParent.argtypes = [ctypes.c_void_p]
+        hwnd = user32.GetParent(ctypes.c_void_p(root.winfo_id()))
+        return int(hwnd or root.winfo_id() or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _set_titlebar_color(hwnd: int, color: Optional[str]) -> bool:
+    """给系统标题栏上色（Win11 22H2+）；color=None 恢复默认。
+
+    DWMWA_CAPTION_COLOR = 35，COLORREF 是 0x00BBGGRR（注意不是 RGB）。
+    老系统上调用会失败，返回 False，此时只有任务栏闪烁可用。
+    """
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        import ctypes
+
+        dwm = ctypes.WinDLL("dwmapi")
+        if color:
+            text = color.lstrip("#")
+            if len(text) != 6:
+                return False
+            r, g, b = int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16)
+            value = ctypes.c_uint(r | (g << 8) | (b << 16))
+        else:
+            value = ctypes.c_uint(0xFFFFFFFF)      # DWMWA_COLOR_DEFAULT
+        ret = dwm.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd), 35, ctypes.byref(value), ctypes.sizeof(value)
+        )
+        return ret == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _flash_taskbar(hwnd: int, times: int = 3) -> bool:
+    """闪烁任务栏 / 标题栏（所有 Windows 版本都支持）。"""
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class FLASHWINFO(ctypes.Structure):
+            _fields_ = (
+                ("cbSize", wintypes.UINT),
+                ("hwnd", ctypes.c_void_p),
+                ("dwFlags", wintypes.UINT),
+                ("uCount", wintypes.UINT),
+                ("dwTimeout", wintypes.UINT),
+            )
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.FlashWindowEx.argtypes = [ctypes.POINTER(FLASHWINFO)]
+        user32.FlashWindowEx.restype = wintypes.BOOL
+        FLASHW_CAPTION = 0x00000001
+        FLASHW_TRAY = 0x00000002
+        info = FLASHWINFO(
+            ctypes.sizeof(FLASHWINFO), hwnd,
+            FLASHW_CAPTION | FLASHW_TRAY, max(1, times) * 2, 0,
+        )
+        return bool(user32.FlashWindowEx(ctypes.byref(info)))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _apply_tk_scaling(root: tk.Tk) -> None:
+    """按系统 DPI 设置 Tk 缩放，让 125%/150%/200% 下字号与控件跟着变大。"""
+    try:
+        dpi = float(root.winfo_fpixels("1i"))
+    except (tk.TclError, ValueError):
+        return
+    if dpi <= 0:
+        return
+    try:
+        root.tk.call("tk", "scaling", max(1.0, dpi / 72.0))
+    except tk.TclError:
+        pass
+
 
 def refresh_explorer(folder: Optional[Path] = None) -> bool:
     """通知 Windows Shell 刷新资源管理器窗口。
@@ -2352,9 +3970,13 @@ def main() -> int:
     _enable_local_libs()
     _enable_dpi_awareness()
     root, dnd_ready = _create_root()
+    _apply_tk_scaling(root)          # 跟随 Windows 125% / 150% / 200% 缩放
     app = App(root, dnd_ready)
     _ensure_default_password_file(app.settings)
     _force_show_window(root)
+    # 上次退出时停在悬浮球上就恢复悬浮球
+    if bool(app.settings.data.get("ball_mode", False)):
+        root.after(260, app.toggle_ball_mode)
     root.mainloop()
     return 0
 
