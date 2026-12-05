@@ -14,8 +14,10 @@ r"""
    · 拖文件夹，里面有多个包 → 每个包的结果各占一个同名子文件夹
      （示例：ka 里有 ka1.001/ka1.002 与 ka2.mp4 → ka\ka1\…、ka\ka2\…）；
    · 强转模式开启时，拖文件夹里的非压缩文件也一并走强转（追加 .zip/.rar/.7z）。
-   去壳规则：顶层只有一个同名文件夹就直接搬它（避免 名字\名字）；一堆"每层只放
-   一个文件"的文件夹则把文件提到上一层，生成最简结构。
+   去壳规则：**包里只有一个文件 → 不建文件夹，直接改名成"包名 + 原后缀"放回包旁边**；
+   顶层只有一个同名文件夹就直接搬它（避免 名字\名字）；一堆"每层只放一个文件"的文件夹则把
+   文件提到上一层，生成最简结构。
+   收尾顺序：**先删压缩包（按设置进回收站/彻底删），再把临时目录里的内容搬出去**。
 3. 密码组保存在本地 txt（一行一个密码）。解压时先试空密码，
    再试"上一次成功的密码"，最后按 txt 里的顺序逐个尝试。
    这样无密码压缩包不会被误记成"用了上次成功的密码"。
@@ -69,7 +71,7 @@ from tkinter.scrolledtext import ScrolledText
 
 APP_NAME = "自动解压软件"
 WINDOW_TITLE = "批量自动解压"   # 窗口显示名称（APP_NAME 仍用于配置目录等内部逻辑）
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 
 # ---------------------------------------------------------------- 常量
 
@@ -1109,6 +1111,26 @@ def is_single_file_dir(path: Path) -> bool:
     return len(entries) == 1 and entries[0].is_file()
 
 
+def single_file_payload(stage: Path, max_depth: int = 8) -> Optional[Path]:
+    """解压结果里"只有一个文件"时返回这个文件，否则返回 None。
+
+    允许文件被套在若干层"只有一个文件夹"的目录里：
+    stage/a/b/唯一文件.txt 也算只有一个文件。
+    """
+    current = stage
+    for _ in range(max_depth):
+        entries = list_entries(current)
+        if len(entries) != 1:
+            return None
+        only = entries[0]
+        if only.is_file():
+            return only
+        if not only.is_dir():
+            return None
+        current = only
+    return None
+
+
 def unique_target(folder: Path, name: str) -> Path:
     """在 folder 下得到一个不冲突的名字：a.txt → a(2).txt → a(3).txt …"""
     target = folder / name
@@ -1653,7 +1675,9 @@ class Processor:
 
     def _process_archive(self, archive: Path, display: Path,
                          place_mode: str = "archive") -> FileReport:
-        ok, _warning, detail = self._extract_and_finish(archive, place_mode=place_mode)
+        ok, _warning, detail = self._extract_and_finish(
+            archive, place_mode=place_mode, avoid_name=display.name
+        )
         if ok:
             return FileReport(display, "success", detail)
         self.log(f"  · 跳过该文件：{detail}")
@@ -1678,7 +1702,8 @@ class Processor:
 
             try:
                 ok, _warning, detail = self._extract_and_finish(
-                    candidate, stem_hint=path.stem, place_mode=place_mode
+                    candidate, stem_hint=path.stem, place_mode=place_mode,
+                    avoid_name=path.name,
                 )
             except Exception as exc:  # noqa: BLE001
                 ok, detail = False, f"{type(exc).__name__}: {exc}"
@@ -1707,7 +1732,8 @@ class Processor:
     # ---- 核心：试密码 + 解压 + 合并 + 删除 ----
     def _extract_and_finish(self, archive: Path,
                             stem_hint: str = "",
-                            place_mode: str = "archive") -> Tuple[bool, bool, str]:
+                            place_mode: str = "archive",
+                            avoid_name: str = "") -> Tuple[bool, bool, str]:
         parent = archive.parent
         stage = make_stage_dir(parent)
         if stage is None:
@@ -1768,29 +1794,37 @@ class Processor:
         if self.settings.filter_delete:
             self._filter_by_hash(stage)
 
-        placed, detail = self._place_extracted(stage, archive, stem_hint, place_mode)
+        # 先删压缩包（按设置：回收站 / 彻底删除），再把临时目录里的内容搬出去。
+        # 顺序是需求要求的：先删包、后移动。移动若失败，内容仍会保留在「移动失败」目录里。
+        delete_error = ""
+        keep_archive = bool(warning and self.settings.keep_on_warning)
+        if keep_archive:
+            self.log("  · 解压工具报告警告，压缩包已保留")
+        else:
+            delete_error = self._delete_archive(archive)
+            if delete_error:
+                self.log(f"  ! 删除压缩包失败：{delete_error}")
+            else:
+                self.log("  · 已删除压缩包")
+
+        placed, detail = self._place_extracted(stage, archive, stem_hint, place_mode, avoid_name)
         if not placed:
             failed_dir = rename_failed_stage(stage, parent)
             self.log(f"  ! 整理/移动到目标文件夹失败：{detail}")
             self.log(f"  · 解压出的内容已保留在：{failed_dir.name}")
             return False, False, f"移动失败：{detail}（内容保留在 {failed_dir.name}）"
 
-        if warning and self.settings.keep_on_warning:
-            self.log("  · 解压工具报告警告，压缩包已保留")
+        if delete_error:
+            return True, False, f"解压完成，但删除压缩包失败：{delete_error}"
+        if keep_archive:
             return True, True, "解压完成（有警告，压缩包保留）"
-
-        error_text = self._delete_archive(archive)
-        if error_text:
-            self.log(f"  ! 删除压缩包失败：{error_text}")
-            return True, False, f"解压完成，但删除压缩包失败：{error_text}"
-
-        self.log("  · 已删除压缩包")
         return True, False, "解压完成，已删除压缩包"
 
     # ---- 去壳整理：决定解压出来的东西最终放在哪 ----
     def _place_extracted(self, stage: Path, archive: Path,
                          stem_hint: str = "",
-                         place_mode: str = "archive") -> Tuple[bool, str]:
+                         place_mode: str = "archive",
+                         avoid_name: str = "") -> Tuple[bool, str]:
         """把临时目录里的解压结果整理成最终形态。
 
         place_mode 决定"最终落在哪一层"：
@@ -1800,6 +1834,7 @@ class Processor:
         · archive：直接拖的是压缩包文件 → 生成与包同名的文件夹。
 
         三种模式共用同一套"去壳"规则：
+        · 解压结果只有一个文件 → 不建文件夹，直接把文件改名为"包名 + 原后缀"放到包旁边；
         · 顶层只有一个同名文件夹 → 直接搬它，避免 名字/名字 套娃；
         · 顶层全是"每夹只有一个文件"的文件夹 → 文件提到上一层；
         · 其余（散文件 / 混合 / 多个文件夹）→ 整体放进目标文件夹。
@@ -1814,6 +1849,31 @@ class Processor:
             return True, ""
 
         stem = (stem_hint or archive_stem(archive) or "解压结果").strip()
+
+        # ---- 只有一个文件：不建文件夹，改名成"包名 + 原后缀"放回包所在目录 ----
+        only_file = single_file_payload(stage)
+        if only_file is not None:
+            new_name = f"{stem}{only_file.suffix}" if only_file.suffix else stem
+            blocked = {(avoid_name or archive.name).lower(), archive.name.lower()}
+            if new_name.lower() in blocked:
+                # 改出来的名字正好等于压缩包自己（如 伪装.txt 里只有一个 txt），
+                # 保留原文件名，别把解出来的文件顶替成压缩包的名字
+                new_name = only_file.name
+            source = only_file
+            if only_file.name != new_name:
+                try:
+                    renamed = only_file.with_name(new_name)
+                    os.replace(only_file, renamed)
+                    source = renamed
+                except OSError as exc:
+                    self.log(f"  · 单文件改名失败（保留原名）：{exc}")
+                    source = only_file
+            error = move_into(source, parent, self.settings.overwrite)
+            if error:
+                return False, error
+            shutil.rmtree(stage, ignore_errors=True)
+            self.log(f"  · 压缩包里只有一个文件，直接改名为：{source.name}")
+            return True, ""
 
         # ---- 单包直铺：内容直接进拖入的那个文件夹 ----
         if place_mode == "into_parent":
