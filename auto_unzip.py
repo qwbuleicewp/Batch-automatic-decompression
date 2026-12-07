@@ -34,6 +34,12 @@ r"""
 8. 运行日志保存档位（设置面板里选，默认 0 档）：
    0 = 不保存；1 = 只写"简易日志.txt"（时间 + 成功解压的文件）；2 = 完整日志。
 9. 过滤删除：开启后先记录文件哈希，解压出的文件若哈希命中就移到回收站。
+10. 坏包报告：解压失败的包**不会被删除**，并在其旁边生成「包名结果.txt」，
+    记录压缩包名、失败原因、尝试过的密码与最终匹配上的密码（默认开启，可在设置里关）。
+11. 长名字规则：包名（或"只含一个包的文件夹名"）与解压出的套娃文件夹名相似时
+    （相似度 >= 0.5 或互相包含，忽略大小写），默认改用**较长的那个名字**做容器。
+    例：ASDFG.zip 解出 80-ASDFGHJKL/ → 结果是 80-ASDFGHJKL/{...}。
+    设置里可关闭（关闭后回到"按包名建夹"的旧规则）。
 
 依赖
 ----
@@ -50,6 +56,7 @@ r"""
 from __future__ import annotations
 
 import itertools
+import difflib
 import json
 import os
 import queue
@@ -71,11 +78,18 @@ from tkinter.scrolledtext import ScrolledText
 
 APP_NAME = "自动解压软件"
 WINDOW_TITLE = "批量自动解压"   # 窗口显示名称（APP_NAME 仍用于配置目录等内部逻辑）
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.4.2"
 
 # ---------------------------------------------------------------- 常量
 
 #: 视为"压缩包"的后缀（强转模式关闭时，只有这些后缀才会走解压流程）
+#: 默认不解压的"安装包 / 驱动"类后缀：强转模式会把 .apk 这种其实是 zip 的文件也当压缩包，
+#: 这里单列一份默认跳过名单，设置里可放开。
+SKIP_BY_DEFAULT_EXTS = {
+    ".apk", ".xapk", ".apks", ".aab", ".apkm", ".apkx",
+    ".cab", ".msi", ".msix", ".appx", ".msixbundle", ".appxbundle",
+}
+
 ARCHIVE_EXTS = {
     ".zip", ".rar", ".7z", ".001", ".002", ".003", ".004", ".005",
     ".tar", ".gz", ".tgz", ".bz2", ".tbz", ".tbz2", ".xz", ".txz",
@@ -85,6 +99,9 @@ ARCHIVE_EXTS = {
 #: 强转模式依次追加的后缀（顺序即尝试顺序，按需求固定为这 3 个）
 #: 不试 .001：Bandizip 会把任意文件当 Split 裸流"成功"解出垃圾文件
 STRONG_SUFFIXES = (".zip", ".rar", ".7z")
+
+#: 文件头识别出的真实格式 → 强转时优先试的后缀
+KIND_SUFFIX = {"zip": ".zip", "rar": ".rar", "7z": ".7z"}
 
 #: 带编号的文件名：stem.NNN+任意尾巴（NNN 为 2~4 位数字）
 #: 覆盖 xxxx.001 / xxxx.001删 / asd.001.jpg / asd.002.MP3
@@ -106,6 +123,10 @@ DEFAULT_SETTINGS = {
     "recycle_bin": True,           # 删除压缩包时放进回收站（False = 彻底删除）
     "overwrite": True,             # 目标文件夹已有同名文件时覆盖
     "keep_on_warning": True,       # 解压工具返回"警告"时保留压缩包不删除
+    "bad_report": True,            # 坏包（解压失败）时在包旁边生成「包名结果.txt」
+    "long_name_rule": True,        # 包名/文件夹名与解压出的套娃文件夹名相似时，用长名字做容器
+    "keep_shell": False,           # 摊平后保留被摊空的文件夹（默认不保留）
+    "extract_android": False,    # 也解压安卓安装包/驱动（默认跳过）
     "log_mode": 0,                 # 运行日志：0=不保存 1=简易保存 2=完整保存
     "filter_delete": False,        # 过滤删除：哈希命中则移到回收站
     "filter_hashes": [],           # 已记录的哈希 [{"h": 哈希, "n": 文件名}]
@@ -237,6 +258,26 @@ class SettingsStore:
     @property
     def keep_on_warning(self) -> bool:
         return bool(self.data.get("keep_on_warning", True))
+
+    @property
+    def extract_android(self) -> bool:
+        """是否也解压 .apk/.xapk/.cab/.msi 这类安装包（默认跳过）。"""
+        return bool(self.data.get("extract_android", False))
+
+    @property
+    def keep_shell(self) -> bool:
+        """解压结果摊平后，是否保留被摊空的那个文件夹（默认不保留）。"""
+        return bool(self.data.get("keep_shell", False))
+
+    @property
+    def bad_report(self) -> bool:
+        """坏包（解压失败）时是否在压缩包旁边生成「包名结果.txt」。"""
+        return bool(self.data.get("bad_report", True))
+
+    @property
+    def long_name_rule(self) -> bool:
+        """包名/文件夹名与解压出的套娃文件夹名相似时，是否改用长名字做容器。"""
+        return bool(self.data.get("long_name_rule", True))
 
     @property
     def log_mode(self) -> int:
@@ -397,6 +438,27 @@ def sniff_kind(path: Path) -> str:
         return "zstd"
     if len(head) >= 262 and head[257:262] == b"ustar":
         return "tar"
+    return ""
+
+
+def sniff_kind_deep(path: Path) -> str:
+    """识别"双格式"文件：文件头是视频/图片，尾部还挂着 zip 目录。
+
+    典型是 1.mp4 既能播放、又能被解压工具打开。只看头部会漏，所以再扫一遍尾部：
+    正常 zip 的中央目录结束标记（PK\x05\x06）一定在文件末尾 64KB 内。
+    """
+    kind = sniff_kind(path)
+    if kind:
+        return kind
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as fp:
+            fp.seek(max(0, size - 262144))
+            tail = fp.read()
+    except OSError:
+        return ""
+    if b"PK\x05\x06" in tail or b"PK\x03\x04" in tail or b"PK\x07\x08" in tail:
+        return "zip"
     return ""
 
 
@@ -1283,6 +1345,106 @@ def collapse_single_chain(container: Path) -> int:
         layers += 1
 
 
+def merge_up_safe(inner: Path, parent: Path) -> int:
+    """把 inner 里的内容合并进 parent，同名不覆盖（冲突时改名成 xx(2)）。
+
+    返回成功搬动的条目数。这里刻意不复用 merge_tree：套娃里的同名文件
+    可能是"不同内容"，宁可留两份也不要悄悄覆盖掉。
+    """
+    moved = 0
+    for entry in list_entries(inner):
+        target = parent / entry.name
+        if target.exists():
+            if entry.is_dir() and target.is_dir():
+                # 同名文件夹 → 递归合并进去
+                merge_up_safe(entry, target)
+                try:
+                    entry.rmdir()
+                except OSError:
+                    pass
+                continue
+            target = unique_target(parent, entry.name)
+        try:
+            shutil.move(str(entry), str(target))
+            moved += 1
+        except OSError:
+            continue
+    return moved
+
+
+def flatten_same_name_nesting(root: Path, max_depth: int = 16) -> int:
+    """省略"同名套娃"：任何目录里若还有一个跟自己同名的子目录，就把子目录内容合并上来。
+
+    例：k1/{ka1.mp4, ka2.mp4, k1/{kb1.mp4}} -> k1/{ka1.mp4, ka2.mp4, kb1.mp4}
+    层级不限（k1/k1/k1/… 会一层层合并），深度上限 max_depth 防病态目录。
+    返回合并掉的层数。
+    """
+    layers = 0
+
+    def walk(folder: Path, depth: int) -> None:
+        nonlocal layers
+        if depth > max_depth:
+            return
+        # 先处理更深层，保证从小到大合并
+        for child in list_entries(folder):
+            if child.is_dir():
+                walk(child, depth + 1)
+
+        for _ in range(max_depth):
+            same = [
+                item for item in list_entries(folder)
+                if item.is_dir() and item.name.casefold() == folder.name.casefold()
+            ]
+            if not same:
+                return
+            progressed = False
+            for inner in same:
+                walk(inner, depth + 1)
+                merge_up_safe(inner, folder)
+                try:
+                    inner.rmdir()
+                except OSError:
+                    continue
+                layers += 1
+                progressed = True
+            if not progressed:
+                return
+
+    walk(root, 0)
+    return layers
+
+
+def flatten_files_into(source: Path, target: Path) -> Tuple[int, Optional[str]]:
+    """把 source 下**所有**文件（不管多深）摊到 target 根，目录只留空骨架。
+
+    同名一律改名成 xx(2)，不覆盖任何已有文件——摊平的场景里两份同名文件
+    很可能内容不同，宁可留两份。
+    返回 (移动的文件数, 错误描述)。
+    """
+    moved = 0
+    for item in list(iter_files(source)):
+        destination = target / item.name
+        if destination.exists() or destination.is_dir():
+            destination = unique_target(target, item.name)
+        try:
+            shutil.move(str(item), str(destination))
+            moved += 1
+        except OSError as exc:
+            return moved, str(exc)
+    return moved, None
+
+
+def prune_empty_dirs(root: Path) -> None:
+    """删掉 root 内部所有空目录（root 自己保留）。"""
+    for base, dirs, _files in os.walk(root, topdown=False):
+        for name in dirs:
+            path = Path(base) / name
+            try:
+                path.rmdir()
+            except OSError:
+                pass
+
+
 def archive_stem(path: Path) -> str:
     """压缩包名去掉分卷号与压缩后缀，用作解压出来的文件夹名。"""
     name = path.name
@@ -1300,6 +1462,49 @@ def archive_stem(path: Path) -> str:
             break
     return name.strip() or path.stem
 
+
+# ---------------------------------------------------------------- 名字相似度（长名字规则）
+
+#: 判定"两个名字说的是同一个东西"的相似度阈值（0~1）
+#: 0.5 是刻意放低的：ASDFG ↔ 80-ASDFGHJKL 实测只有 0.588，
+#: 阈值再高就触发不了。包含关系只是"充分条件"，不是必要条件。
+NAME_SIMILAR_THRESHOLD = 0.50
+
+
+def _norm_name(text: str) -> str:
+    """比较用：去首尾空白 + 忽略大小写。"""
+    return str(text or "").strip().casefold()
+
+
+def names_are_similar(a: str, b: str,
+                      threshold: float = NAME_SIMILAR_THRESHOLD) -> bool:
+    """两个名字是否"说的是同一个东西"（忽略大小写）。
+
+    满足任一条件即算相似：
+    · 完全相同；
+    · 序列相似度 >= threshold（difflib.SequenceMatcher，默认 0.50）；
+    · 存在包含关系（一个是另一个的子串）—— 这是**充分条件，不是必要条件**，
+      即"相似度不够但明显是包含关系"时也判相似。
+
+    注意：包含关系不必要，但一旦成立仍会判相似。所以 `ke` ↔ `ke1` 这类
+    短名字的包含关系同样会命中——需要旧命名规则时把设置 long_name_rule 关掉。
+    """
+    left, right = _norm_name(a), _norm_name(b)
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    if left in right or right in left:
+        return True
+    try:
+        return difflib.SequenceMatcher(None, left, right).ratio() >= threshold
+    except Exception:  # noqa: BLE001 - 兜底，别因名字怪异而中断队列
+        return False
+
+
+def pick_longer_name(a: str, b: str) -> str:
+    """返回较长的那个名字（保留原始大小写）；等长时返回 a。"""
+    return a if len(str(a)) >= len(str(b)) else b
 
 
 # -- 回收站（不额外依赖 winshell）--
@@ -1461,7 +1666,8 @@ def collect_archives(folder: Path, limit: int = 20000) -> List[Path]:
 
 
 def collect_folder_jobs(folder: Path, include_others: bool = False,
-                        limit: int = 20000) -> List[Path]:
+                        limit: int = 20000,
+                        skip_exts: Sequence[str] = ()) -> List[Path]:
     """列出拖入文件夹里"要处理"的文件（含子文件夹）。
 
     · 标准压缩后缀：直接收；
@@ -1481,6 +1687,8 @@ def collect_folder_jobs(folder: Path, include_others: bool = False,
 
         for name in sorted(files):
             path = Path(base) / name
+            if skip_exts and path.suffix.lower() in skip_exts:
+                continue
             if path.suffix.lower() in ARCHIVE_EXTS:
                 found.append(path)
             else:
@@ -1560,21 +1768,60 @@ class Processor:
         self._passwords = password_provider
         self._on_password_success = on_password_success
         self.last_extraction_failed = False
+        # 最近一次解压尝试的记录，供「坏包结果.txt」使用
+        self._last_tried: List[str] = []
+        self._last_matched: str = ""
+        self._last_reason: str = ""
 
     # ---- 对外入口 ----
     def process_one(self, path: Path, batch_paths=(), place_mode: str = "archive") -> FileReport:
-        """处理一个文件。
+        """处理一个文件（对外入口）。
 
         place_mode 决定解压结果落在哪一层（见 _place_extracted）：
         · archive     直接拖的压缩包 → 生成与包同名的文件夹
         · into_parent 拖的文件夹里只有这一个包 → 内容直接摊进该文件夹
         · wrap        拖的文件夹里有多个包 → 每个包各占一个同名字文件夹
+
+        解压失败（坏包）时，按设置在压缩包旁边生成「包名结果.txt」，
+        记录失败原因与尝试/匹配上的密码；坏包本身不会被删除。
         """
+        path = Path(path)
+        # 每次都重置，避免上一个文件的密码记录串到这一个
+        self._last_tried = []
+        self._last_matched = ""
+        self._last_reason = ""
+        report = self._process_one_impl(path, batch_paths, place_mode)
+        if self._is_bad_package(report):
+            self._write_bad_report(path, report.detail)
+        return report
+
+    @staticmethod
+    def _is_bad_package(report: FileReport) -> bool:
+        """是否算"坏包"（需要写结果文件）。
+
+        · failed          —— 解压确实失败了（密码全错 / 结构损坏 / 移动失败…）
+        · skipped 但 detail 是「各后缀尝试均失败」—— 强转模式下文件头像压缩包、
+          但三个后缀都没解出来，同样属于坏包。
+        其余 skipped（不是压缩包 / 安装包默认跳过 / 文件不存在）与成功、已取消都不写。
+        """
+        if report.status == "failed":
+            return True
+        return report.status == "skipped" and "各后缀尝试均失败" in (report.detail or "")
+
+    def _process_one_impl(self, path: Path, batch_paths=(), place_mode: str = "archive") -> FileReport:
         path = Path(path)
         try:
             if not path.is_file():
                 self.log(f"  · 跳过：文件不存在 -> {path}")
                 return FileReport(path, "skipped", "文件不存在")
+
+            suffix = path.suffix.lower()
+            if suffix in SKIP_BY_DEFAULT_EXTS and not self.settings.extract_android:
+                # .apk/.xapk/.cab/.msi 这些"其实也是 zip"的安装包，默认不当压缩包解
+                self.log(f"■ {path.name}")
+                self.log(f"  · 安卓安装包 / 驱动（{suffix}），默认跳过"
+                         "（设置里勾选「也解压安装包」可放开）")
+                return FileReport(path, "skipped", "安卓安装包/驱动（默认跳过）")
 
             size = _human_size(path.stat().st_size)
             self.log(f"■ {path.name}  ({size})")
@@ -1684,8 +1931,22 @@ class Processor:
         return FileReport(display, "failed", detail)
 
     def _process_strong(self, path: Path, place_mode: str = "archive") -> FileReport:
-        """强转模式：依次追加 .zip / .rar / .7z 后尝试解压。"""
-        for suffix in STRONG_SUFFIXES:
+        """强转模式：先按文件头确认真的是压缩包，再追加后缀尝试。
+
+        关键：文件头不是任何压缩格式时直接跳过——既不改名、也不逐个试后缀、
+        更不会把密码组整个试一遍（这是之前"普通文件也磨半天"的原因）。
+        """
+        kind = sniff_kind_deep(path)
+        if not kind:
+            self.log("  · 文件头和尾部都没有压缩格式特征，强转模式跳过（不试后缀和密码）")
+            return FileReport(path, "skipped", "不是压缩包（文件头不匹配）")
+        self.log(f"  · 识别为 {kind}（按文件头 / 尾部特征）")
+
+        order = [KIND_SUFFIX.get(kind, ""), *STRONG_SUFFIXES]
+        order = [item for index, item in enumerate(order)
+                 if item and item not in order[:index]]
+
+        for suffix in order:
             if self._abort():
                 return FileReport(path, "cancelled", "已取消")
             candidate = path.with_name(path.name + suffix)
@@ -1722,12 +1983,15 @@ class Processor:
 
             if ok:
                 return FileReport(path, "success", detail)
+            if "密码" in detail:
+                self.log("  · 密码不对，换后缀同样打不开，停止尝试其它后缀")
+                return FileReport(path, "failed", detail)
             if move_failed:
                 self.log("  · 解压成功但移动失败，停止尝试其它后缀")
                 return FileReport(path, "failed", detail)
 
-        self.log("  · 三种后缀均尝试失败，已跳过（文件名已还原）")
-        return FileReport(path, "skipped", "三种后缀尝试均失败")
+        self.log("  · 各后缀均尝试失败，已跳过（文件名已还原）")
+        return FileReport(path, "skipped", "各后缀尝试均失败")
 
     # ---- 核心：试密码 + 解压 + 合并 + 删除 ----
     def _extract_and_finish(self, archive: Path,
@@ -1741,6 +2005,9 @@ class Processor:
 
         candidates = build_candidates(self._passwords(), self.settings.known_passwords)
         self.log(f"  · 候选密码 {len(candidates)} 个（首个为空密码）")
+        self._last_tried = list(candidates)
+        self._last_matched = ""
+        self._last_reason = ""
 
         found = False
         warning = False
@@ -1782,11 +2049,13 @@ class Processor:
             else:
                 reason = reasons[-1] if reasons else "所有候选密码均失败"
             tried_count = index if reasons else 0
+            self._last_reason = reason
             return False, False, f"{reason}（已尝试 {tried_count} 个密码）"
         if success_password:
             self.log(f"  · 解压成功（密码：{display_password(success_password)}）")
         else:
             self.log("  · 解压成功（无密码）")
+        self._last_matched = success_password
         if success_password and self._on_password_success:
             self._on_password_success(success_password)
 
@@ -1821,6 +2090,24 @@ class Processor:
         return True, False, "解压完成，已删除压缩包"
 
     # ---- 去壳整理：决定解压出来的东西最终放在哪 ----
+    def _resolve_container_name(self, reference: str, top_name: str) -> str:
+        """决定用哪个名字做容器（长名字规则）。
+
+        long_name_rule 开启、且两个名字"说的是同一个东西"时（忽略大小写：
+        完全相同 / 相似度 >= 0.50 / 互相包含），返回**较长的那个名字**；
+        否则返回 reference（保持原有行为）。
+
+        例：包名 ASDFG、解压出 80-ASDFGHJKL/ → 相似度 0.588 → 用 80-ASDFGHJKL。
+        """
+        if not self.settings.long_name_rule:
+            return reference
+        if not names_are_similar(reference, top_name):
+            return reference
+        longer = pick_longer_name(reference, top_name)
+        if longer.casefold() != reference.casefold():
+            self.log(f"  · 名字相似（{reference} ↔ {top_name}），改用长名字：{longer}")
+        return longer
+
     def _place_extracted(self, stage: Path, archive: Path,
                          stem_hint: str = "",
                          place_mode: str = "archive",
@@ -1840,6 +2127,12 @@ class Processor:
         · 其余（散文件 / 混合 / 多个文件夹）→ 整体放进目标文件夹。
         """
         parent = archive.parent
+
+        # 先省略同名套娃（k1/k1/x → k1/x），后面所有判断都基于整理后的形态
+        flattened = flatten_same_name_nesting(stage)
+        if flattened:
+            self.log(f"  · 省略套娃：合并同名文件夹 {flattened} 层")
+
         items = list_entries(stage)
 
         # 空压缩包：没什么可整理的
@@ -1850,8 +2143,67 @@ class Processor:
 
         stem = (stem_hint or archive_stem(archive) or "解压结果").strip()
 
+        # ---- 单包直铺：内容直接进拖入的那个文件夹（into_root 还要处理"只剩一个文件"）----
+        if place_mode in ("into_parent", "into_root"):
+            containers = [e for e in items
+                          if e.is_dir() and e.name.casefold() == stem.casefold()]
+            if containers:
+                moved, error = self._merge_containers_into(stage, parent, containers)
+                if error:
+                    return False, error
+                note = f"，保留空壳 {containers[0].name}" if self.settings.keep_shell else ""
+                self.log(f"  · 内容已摊入：{parent.name}（{moved} 个文件{note}）")
+            else:
+                top = items[0] if len(items) == 1 and items[0].is_dir() else None
+                if top is not None and top.name.casefold() != parent.name.casefold():
+                    # 长名字规则：拖入的文件夹名 vs 解压出的套娃文件夹名
+                    container = self._resolve_container_name(parent.name, top.name)
+                    if container.casefold() == top.name.casefold():
+                        # 长名字就是套娃文件夹本身 → 整个搬进来，保留其内部结构
+                        hoisted = hoist_single_file_children(top)
+                        if hoisted:
+                            self.log(f"  · 省套娃：从 {hoisted} 个子文件夹里提出文件")
+                        collapsed = collapse_single_chain(top)
+                        if collapsed:
+                            self.log(f"  · 省套娃：向上合并 {collapsed} 层目录")
+                        error = move_into(top, parent, self.settings.overwrite)
+                        if error:
+                            return False, error
+                        shutil.rmtree(stage, ignore_errors=True)
+                        self.log(f"  · 已放到：{parent.name}\\{top.name}")
+                    else:
+                        moved, error = self._flatten_top_into(top, parent)
+                        if error:
+                            return False, error
+                        shutil.rmtree(stage, ignore_errors=True)
+                        note = f"，保留空壳 {top.name}" if self.settings.keep_shell else ""
+                        self.log(f"  · 内容已摊入：{parent.name}（{moved} 个文件{note}）")
+                else:
+                    hoisted = hoist_single_file_children(stage)
+                    if hoisted:
+                        self.log(f"  · 省套娃：把 {hoisted} 个文件夹里的文件提到上层")
+                    error = self._dump_into(stage, parent)
+                    if error:
+                        return False, error
+                    self.log(f"  · 解压结果已摊入文件夹：{parent.name}")
+
+            # 拖入的文件夹里只有一个包，且摊平后只剩一个文件：
+            # 改名成"文件夹名 + 原后缀"挪到上一层，然后直接把这一层删掉
+            if place_mode == "into_root" and self._hoist_single_file_out(parent):
+                return True, ""
+            return True, ""
+
         # ---- 只有一个文件：不建文件夹，改名成"包名 + 原后缀"放回包所在目录 ----
         only_file = single_file_payload(stage)
+        if (
+            only_file is not None
+            and len(items) == 1 and items[0].is_dir()
+            and items[0].name == stem
+            and (parent / stem).is_dir()
+        ):
+            # 例外：本身自带同名文件夹、而这个文件夹已经存在 → 并进去，
+            # 不要在旁边另生成一个"包名.后缀"，否则同一份内容会被拆成两处。
+            only_file = None
         if only_file is not None:
             new_name = f"{stem}{only_file.suffix}" if only_file.suffix else stem
             blocked = {(avoid_name or archive.name).lower(), archive.name.lower()}
@@ -1875,19 +2227,9 @@ class Processor:
             self.log(f"  · 压缩包里只有一个文件，直接改名为：{source.name}")
             return True, ""
 
-        # ---- 单包直铺：内容直接进拖入的那个文件夹 ----
-        if place_mode == "into_parent":
-            hoisted = hoist_single_file_children(stage)
-            if hoisted:
-                self.log(f"  · 省套娃：把 {hoisted} 个文件夹里的文件提到上层")
-            error = self._dump_into(stage, parent)
-            if error:
-                return False, error
-            self.log(f"  · 解压结果已摊入文件夹：{parent.name}")
-            return True, ""
-
         # ---- 只有一个顶层文件夹、且名字就是目标名：直接搬它（避免 名字/名字）----
-        if len(items) == 1 and items[0].is_dir() and items[0].name == stem:
+        if len(items) == 1 and items[0].is_dir() \
+                and items[0].name.casefold() == stem.casefold():
             top = items[0]
             hoisted = hoist_single_file_children(top)
             if hoisted:
@@ -1904,6 +2246,49 @@ class Processor:
             self.log(f"  · 已放到：{top.name}")
             return True, ""
 
+        # ---- 只有一个顶层文件夹、但名字与包名不同 ----
+        if len(items) == 1 and items[0].is_dir() \
+                and items[0].name.casefold() != stem.casefold():
+            top = items[0]
+            # 长名字规则：包名 vs 解压出的套娃文件夹名
+            container = self._resolve_container_name(stem, top.name)
+            if container.casefold() == top.name.casefold():
+                # 长名字就是套娃文件夹本身 → 整个搬出去，保留其内部结构
+                hoisted = hoist_single_file_children(top)
+                if hoisted:
+                    self.log(f"  · 省套娃：从 {hoisted} 个子文件夹里提出文件")
+                collapsed = collapse_single_chain(top)
+                if collapsed:
+                    self.log(f"  · 省套娃：向上合并 {collapsed} 层目录")
+                if (parent / top.name).exists():
+                    self.log(f"  · 目标已存在同名文件夹，合并进：{top.name}")
+                error = move_into(top, parent, self.settings.overwrite)
+                if error:
+                    return False, error
+                shutil.rmtree(stage, ignore_errors=True)
+                self.log(f"  · 已放到：{top.name}")
+                return True, ""
+            # 否则按（可能是长名字的）容器名建夹，把里面的文件全部摊到这一层
+            moved, error = self._flatten_top_into(top, parent / container)
+            if error:
+                return False, error
+            shutil.rmtree(stage, ignore_errors=True)
+            note = f"，保留空壳 {top.name}" if self.settings.keep_shell else ""
+            self.log(f"  · 内容已摊入：{container}（{moved} 个文件{note}）")
+            return True, ""
+
+        # ---- 顶层是"同名文件夹 + 其它文件/文件夹"：
+        #      同名文件夹当容器摊平，其余顶层项原样搬进包名夹 ----
+        containers = [e for e in items
+                      if e.is_dir() and e.name.casefold() == stem.casefold()]
+        if containers:
+            moved, error = self._merge_containers_into(stage, parent / stem, containers)
+            if error:
+                return False, error
+            note = f"，保留空壳 {containers[0].name}" if self.settings.keep_shell else ""
+            self.log(f"  · 内容已摊入：{stem}（{moved} 个文件{note}）")
+            return True, ""
+
         # ---- 其余情况：整体放进"与包同名"的文件夹 ----
         hoisted = hoist_single_file_children(stage)
         if hoisted:
@@ -1917,6 +2302,87 @@ class Processor:
         self.log(f"  · 解压结果已整理为文件夹：{stem}")
         return True, ""
 
+    def _hoist_single_file_out(self, folder: Path) -> bool:
+        """文件夹里只剩一个文件：改名成"文件夹名+后缀"移到上一层，再直接删掉这个文件夹。
+
+        只在"拖入的就是这个文件夹"时调用（into_root），避免误删用户的子目录。
+        删除走 rmtree（不进回收站）。
+        """
+        remaining = list(iter_files(folder))
+        if len(remaining) != 1:
+            return False
+        source = remaining[0]
+        name = f"{folder.name}{source.suffix}" if source.suffix else folder.name
+        try:
+            destination = unique_target(folder.parent, name)
+            shutil.move(str(source), str(destination))
+        except OSError as exc:
+            self.log(f"  · 单文件外移失败（留在原文件夹）：{exc}")
+            return False
+        try:
+            shutil.rmtree(folder)
+            gone = "，已删除该文件夹"
+        except OSError as exc:
+            gone = f"，但文件夹删不掉（{exc}）"
+        self.log(f"  · 只剩一个文件，已改名为 {destination.name} 放到上一层{gone}")
+        return True
+
+    def _merge_containers_into(self, stage: Path, target: Path,
+                               folders: List[Path]) -> Tuple[int, str]:
+        """把指定容器文件夹里的文件摊进 target，stage 里剩下的顶层项也原样搬进 target。
+
+        空掉的容器文件夹按设置决定保留（只留最外层这一层）还是删掉。
+        返回 (摊出去的文件数, 错误描述)。
+        """
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return 0, str(exc)
+
+        moved = 0
+        for folder in folders:
+            count, error = flatten_files_into(folder, target)
+            moved += count
+            if error:
+                return moved, error
+            prune_empty_dirs(folder)
+            # 目标自己也叫这个名字时不能往里搬，否则就是 target/target 套娃
+            if self.settings.keep_shell and folder.name.casefold() != target.name.casefold():
+                error = move_into(folder, target, self.settings.overwrite)
+                if error:
+                    return moved, error
+            else:
+                shutil.rmtree(folder, ignore_errors=True)
+
+        for entry in list_entries(stage):
+            error = move_into(entry, target, self.settings.overwrite)
+            if error:
+                return moved, error
+        shutil.rmtree(stage, ignore_errors=True)
+        return moved, ""
+
+    def _flatten_top_into(self, top: Path, target: Path) -> Tuple[int, str]:
+        """把 top 里的文件全部摊到 target 根，top 自己作为空文件夹留在 target 里。
+
+        返回 (摊出去的文件数, 错误描述)；没有错误时错误描述为 ""。
+        """
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return 0, str(exc)
+        moved, error = flatten_files_into(top, target)
+        if error:
+            return moved, error
+        prune_empty_dirs(top)
+        if self.settings.keep_shell:
+            # 需要保留空壳：把摊空的文件夹本身也搬进目标
+            error = move_into(top, target, self.settings.overwrite)
+            if error:
+                return moved, error
+        else:
+            shutil.rmtree(top, ignore_errors=True)
+        return moved, ""
+
     def _dump_into(self, stage: Path, target_dir: Path) -> Optional[str]:
         """把 stage 下的每一项直接移动到 target_dir（同名按覆盖策略处理）。"""
         for entry in list_entries(stage):
@@ -1925,6 +2391,42 @@ class Processor:
                 return error
         shutil.rmtree(stage, ignore_errors=True)
         return None
+
+    # ---- 坏包结果报告 ----
+    def _write_bad_report(self, archive: Path, detail: str) -> None:
+        """坏包（解压失败）时，在压缩包旁边生成「包名结果.txt」。
+
+        记录：压缩包名、失败原因、试过的密码、最终匹配上的密码（失败时为"无"）。
+        受设置 bad_report 控制（默认开启）。坏包本身**不会**被删除。
+        """
+        if not self.settings.bad_report:
+            return
+        if not detail or detail.startswith("已取消"):
+            return
+        stem = archive_stem(archive)
+        target = archive.parent / f"{stem}结果.txt"
+        tried = self._last_tried or []
+        matched = self._last_matched or ""
+        lines = [
+            f"压缩包：{archive.name}",
+            f"完整路径：{archive}",
+            f"时间：{time.strftime('%Y-%m-%d %H:%M:%S')}",
+            f"结果：解压失败",
+            f"失败原因：{self._last_reason or detail}",
+            "",
+            f"尝试过的密码（{len(tried)} 个）：",
+        ]
+        for index, item in enumerate(tried, start=1):
+            lines.append(f"  {index}. {display_password(item)}")
+        lines.append("")
+        lines.append(f"匹配的密码：{display_password(matched) if matched else '无（全部失败）'}")
+        payload = "\n".join(lines) + "\n"
+        try:
+            target.write_text(payload, encoding="utf-8")
+        except OSError as exc:
+            self.log(f"  ! 无法写入结果文件：{exc}")
+            return
+        self.log(f"  · 已生成结果文件：{target.name}")
 
     # ---- 过滤删除：哈希命中就丢回收站 ----
     def _filter_by_hash(self, stage: Path) -> int:
@@ -2055,6 +2557,10 @@ class SettingsPanel(ttk.Frame):
         self.var_external_tool = tk.BooleanVar(
             value=bool(app.settings.data.get("external_tool_enable", False))
         )
+        self.var_keep_shell = tk.BooleanVar(value=app.settings.keep_shell)
+        self.var_bad_report = tk.BooleanVar(value=app.settings.bad_report)
+        self.var_long_name = tk.BooleanVar(value=app.settings.long_name_rule)
+        self.var_extract_android = tk.BooleanVar(value=app.settings.extract_android)
         self.var_filter = tk.BooleanVar(value=app.settings.filter_delete)
 
         # ---- 第 1 行：运行日志档位 ----
@@ -2108,7 +2614,8 @@ class SettingsPanel(ttk.Frame):
             wraplength=380,
             justify="left",
         ).pack(anchor="w", pady=(2, 4))
-        self.text = ScrolledText(left, height=6, font=("Consolas", 10), wrap="none")
+        self.text = ScrolledText(left, height=6, width=40,
+                                   font=("Consolas", 10), wrap="none")
         self.text.pack(fill="both", expand=True)
         self._reload_text()
 
@@ -2165,18 +2672,34 @@ class SettingsPanel(ttk.Frame):
         options.pack(fill="x", pady=(8, 0))
         options.columnconfigure(0, weight=1, uniform="optcol")
         options.columnconfigure(1, weight=1, uniform="optcol")
-        ttk.Checkbutton(options, text="删除压缩包时放进回收站（取消勾选 = 彻底删除）",
+        ttk.Checkbutton(options, text="删除压缩包时放进回收站（取消 = 彻底删除）",
                         variable=self.var_recycle).grid(row=0, column=0, sticky="w")
-        ttk.Checkbutton(options, text="目标文件夹已有同名文件时覆盖（取消勾选 = 跳过同名）",
+        ttk.Checkbutton(options, text="同名文件时覆盖（取消 = 跳过同名）",
                         variable=self.var_overwrite).grid(row=0, column=1, sticky="w")
-        ttk.Checkbutton(options, text="解压工具报告警告时保留压缩包（更安全）",
+        ttk.Checkbutton(options, text="工具报警告时保留压缩包（更安全）",
                         variable=self.var_keep_warn).grid(row=1, column=0, sticky="w")
-        ttk.Checkbutton(options, text="拖入新文件时自动清除之前完成的队列和日志",
+        ttk.Checkbutton(options, text="拖入新文件时清除旧队列和日志",
                         variable=self.var_clear_on_drop).grid(row=1, column=1, sticky="w")
+
+        ttk.Checkbutton(options, text="摊平后保留被摊空的文件夹（默认不保留）",
+                        variable=self.var_keep_shell).grid(
+            row=2, column=0, sticky="w", pady=(2, 0))
+        ttk.Checkbutton(options, text="也解压安装包：.apk .xapk .apks .cab .msi 等（默认跳过）",
+                        variable=self.var_extract_android).grid(
+            row=2, column=1, sticky="w", pady=(2, 0))
+
+        ttk.Checkbutton(options, text="坏包（解压失败）时生成「包名结果.txt」记录原因与密码",
+                        variable=self.var_bad_report).grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(2, 0))
+
+        ttk.Checkbutton(options,
+                        text="名字相似时用长名字做容器（相似度≥50% 或互相包含，忽略大小写）",
+                        variable=self.var_long_name).grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
         # ---- 预留：外部工具辅助解包（解除伪装 / 特定加密压缩）----
         ext_row = ttk.Frame(options)
-        ext_row.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        ext_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         ttk.Checkbutton(ext_row, text="启用外部工具辅助解包（预留功能，默认关闭）",
                         variable=self.var_external_tool).pack(side="left")
         ttk.Button(ext_row, text="外部工具设置…",
@@ -2184,7 +2707,7 @@ class SettingsPanel(ttk.Frame):
 
         known = app.settings.known_passwords
         known_row = ttk.Frame(options)
-        known_row.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        known_row.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(6, 0))
         ttk.Label(
             known_row,
             text=f"已记住的成功密码：{len(known)} 个",
@@ -2378,6 +2901,10 @@ class SettingsPanel(ttk.Frame):
             return
 
         self.app.settings.data["recycle_bin"] = bool(self.var_recycle.get())
+        self.app.settings.data["keep_shell"] = bool(self.var_keep_shell.get())
+        self.app.settings.data["bad_report"] = bool(self.var_bad_report.get())
+        self.app.settings.data["long_name_rule"] = bool(self.var_long_name.get())
+        self.app.settings.data["extract_android"] = bool(self.var_extract_android.get())
         self.app.settings.data["overwrite"] = bool(self.var_overwrite.get())
         self.app.settings.data["keep_on_warning"] = bool(self.var_keep_warn.get())
         self.app.settings.data["auto_clear_on_drop"] = bool(self.var_clear_on_drop.get())
@@ -2400,7 +2927,11 @@ class App:
 
         self.queue_q: "queue.Queue[Tuple[str, Path, List[Path], str]]" = queue.Queue()
         self.ui_q: "queue.Queue[tuple]" = queue.Queue()
-        self.stop_event = threading.Event()
+        self.stop_event = threading.Event()      # 终止当前任务 + 丢弃队列
+        self.pause_event = threading.Event()     # 暂停：当前包处理完就停下等恢复
+        self._shutdown = threading.Event()       # 真正退出程序
+        self._stop_pending = False               # 已点终止，等当前任务收尾后清 stop_event
+        self._held = None                        # 已出队但被暂停卡住的任务
         self.busy = False
         self.counter = 0
         self.stats = {"success": 0, "skipped": 0, "failed": 0, "cancelled": 0}
@@ -2432,7 +2963,7 @@ class App:
         )
 
         self._build_ui()
-        self.filedrop = WindowsFileDrop(self._on_files_dropped)
+        self.filedrop = WindowsFileDrop(self._on_files_dropped, self._on_empty_drop)
         self.dnd_ok = self.filedrop.install(self.root)
         self._bind_dnd()
 
@@ -2547,6 +3078,12 @@ class App:
         self.drop_area.bind("<Leave>", self._on_drop_leave)
         self.drop_hint = self.drop_area
 
+        queue_tools = ttk.Frame(mid)
+        queue_tools.pack(fill="x", pady=(0, 4))
+        ttk.Button(queue_tools, text="清空列表", command=self.clear_list).pack(side="right")
+        ttk.Button(queue_tools, text="添加文件…",
+                   command=self.pick_files).pack(side="right", padx=(0, 6))
+
         columns = ("name", "status", "detail")
         self.tree = ttk.Treeview(mid, columns=columns, show="headings", height=8)
         self.tree.heading("name", text="文件")
@@ -2596,8 +3133,10 @@ class App:
         self.progress.pack(side="left")
         self.lbl_stats = ttk.Label(bottom, text="", font=FONT_UI)
         self.lbl_stats.pack(side="left", padx=12)
-        ttk.Button(bottom, text="清空列表", command=self.clear_list).pack(side="right")
-        ttk.Button(bottom, text="添加文件…", command=self.pick_files).pack(side="right", padx=(0, 8))
+        self.btn_stop = ttk.Button(bottom, text="⏹ 终止", command=self.stop_all)
+        self.btn_stop.pack(side="right")
+        self.btn_pause = ttk.Button(bottom, text="⏸ 暂停", command=self.toggle_pause)
+        self.btn_pause.pack(side="right", padx=(0, 8))
         self._refresh_stats()
 
         # ---- 悬浮球容器（默认不显示）----
@@ -2771,6 +3310,10 @@ class App:
                 self._set_ball_state("busy")
         else:
             self.progress.stop()
+            if self._stop_pending:
+                # 终止时的当前任务已经收尾，放开 stop_event，下一批还能正常跑
+                self._stop_pending = False
+                self.stop_event.clear()
             # 队列真正结束（本批任务全部处理完）时，状态2统一刷新。
             # 不能用 queue_q.empty() 判断：worker 可能已经把下一项取走了，
             # 队列瞬间为空会让"这一批"被提前判定结束（曾导致成功+失败却闪红叉）。
@@ -2938,6 +3481,72 @@ class App:
         self._settings_panel_visible = True
         self.btn_settings.configure(text="⚙ 密码组设置（收起）")
 
+    # ---------------- 暂停 / 终止 ----------------
+    def toggle_pause(self) -> None:
+        """暂停 / 继续：暂停后当前这个文件处理完就不再取新任务。"""
+        if self.pause_event.is_set():
+            self.pause_event.clear()
+            self.log("已继续处理")
+        else:
+            self.pause_event.set()
+            if self.busy:
+                self.log("已暂停：当前文件处理完就停下（点「▶ 继续」恢复）")
+            else:
+                self.log("已暂停：队列暂时不走（点「▶ 继续」恢复）")
+        self._refresh_pause_button()
+
+    def _refresh_pause_button(self) -> None:
+        paused = self.pause_event.is_set()
+        try:
+            self.btn_pause.configure(text="▶ 继续" if paused else "⏸ 暂停")
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _release_path(self, path: Path) -> None:
+        """释放去重标记，允许之后重新拖入同一个文件重试。"""
+        try:
+            self._active_paths.discard(str(path.resolve()).lower())
+        except OSError:
+            self._active_paths.discard(str(path).lower())
+        group = volume_group_key(path)
+        if group is not None:
+            self._volume_groups.pop(group, None)
+
+    def stop_all(self) -> None:
+        """终止：立刻中断当前解压，并丢弃队列里还没轮到的任务。"""
+        dropped = 0
+        while True:
+            try:
+                iid, path, _batch, _mode = self.queue_q.get_nowait()
+            except queue.Empty:
+                break
+            dropped += 1
+            self._pending = max(0, self._pending - 1)
+            self._batch_counts["cancelled"] = self._batch_counts.get("cancelled", 0) + 1
+            self.stats["cancelled"] = self.stats.get("cancelled", 0) + 1
+            self._release_path(path)
+            if self.tree.exists(iid):
+                name = self.tree.item(iid, "values")[0]
+                self.tree.item(iid, values=(name, "已取消", "已终止"), tags=("skip",))
+
+        self.pause_event.clear()
+        self._refresh_pause_button()
+
+        if self.busy:
+            self.stop_event.set()
+            self._stop_pending = True
+            try:
+                self.engine.cancel()
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"  ! 中断当前解压失败：{exc}")
+            self.log(f"已终止：中断当前解压，队列清除 {dropped} 个")
+        else:
+            if dropped:
+                self.log(f"已终止：队列清除 {dropped} 个")
+            else:
+                self.log("已终止：当前没有任务")
+            self._refresh_stats()
+
     def clear_list(self) -> None:
         if self.busy:
             messagebox.showinfo("提示", "正在解压，请等当前文件处理完再清空。", parent=self.root)
@@ -3065,6 +3674,11 @@ class App:
             raw = str(event.data).split()
         self.add_paths(raw)
 
+    def _on_empty_drop(self) -> None:
+        """收到了 WM_DROPFILES 却解析不出路径——常见于拖拽源和本程序的权限不同。"""
+        self.ui_q.put(("log", "！收到拖放，但没解析出文件路径"
+                             "（如果是从管理员权限的资源管理器拖过来的，请用普通权限运行本程序）"))
+
     def _on_files_dropped(self, paths: List[str]) -> None:
         """WindowsFileDrop 的回调，运行在窗口过程里，转到 UI 线程处理。"""
         self.ui_q.put(("dnd", list(paths)))
@@ -3118,7 +3732,9 @@ class App:
                 result.append((path, "archive"))
                 continue
 
-            found = collect_folder_jobs(path, include_others=strong)
+            skip_exts = () if self.settings.extract_android else SKIP_BY_DEFAULT_EXTS
+            found = collect_folder_jobs(path, include_others=strong,
+                                        skip_exts=skip_exts)
             if not found:
                 self.log(f"文件夹里没有找到压缩包 -> {path.name}")
                 continue
@@ -3130,9 +3746,14 @@ class App:
                 by_dir.setdefault(member.parent, []).append(member)
             modes: dict = {}
             for members in by_dir.values():
-                real = [m for m in members if header_is_archive(m)]
+                # "几个包"要按"会被当压缩包处理"来数：
+                # 坏包（后缀是 .zip 但文件头坏了）也算一个，否则旁边的好包
+                # 会被误判成"独占文件夹"，内容直接摊进用户的文件夹里。
+                real = [m for m in members
+                        if is_probably_archive(m) or header_is_archive(m)]
                 if len(real) == 1:
-                    modes[real[0]] = "into_parent"
+                    # 包就直接躺在拖入的那个文件夹里 → into_root：允许"单文件上移 + 删掉这个文件夹"
+                    modes[real[0]] = "into_root" if real[0].parent == path else "into_parent"
                 for member in members:
                     modes.setdefault(member, "wrap")
             tail = "（强转模式：非压缩文件也一并尝试）" if strong else ""
@@ -3197,13 +3818,35 @@ class App:
         self.settings.remember_password(password)
 
     def _worker_loop(self) -> None:
-        while not self.stop_event.is_set():
-            try:
-                iid, path, batch_paths, mode = self.queue_q.get(timeout=0.2)
-            except queue.Empty:
-                continue
-            if self.stop_event.is_set():
+        while not self._shutdown.is_set():
+            if self._held is None:
+                # 暂停状态：不取新任务，原地等（终止 / 退出都能立刻打断）
+                if self.pause_event.is_set() and not self.stop_event.is_set():
+                    time.sleep(0.1)
+                    continue
+                try:
+                    item = self.queue_q.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+            else:
+                # 上一次在"出队后才按暂停"的瞬间攥住的那一项
+                item = self._held
+
+            iid, path, batch_paths, mode = item
+
+            if self._shutdown.is_set():
                 return
+            if self.pause_event.is_set() and not self.stop_event.is_set():
+                # 已经取出来了但用户正好按了暂停：先攥着，别开始解压
+                self._held = item
+                time.sleep(0.05)
+                continue
+            self._held = None
+
+            if self.stop_event.is_set():
+                # 点终止时队列里还没轮到的，直接标为已取消
+                self.ui_q.put(("cancelled", iid))
+                continue
             self.ui_q.put(("status", iid, "处理中…", ""))
             self.ui_q.put(("busy", True))
             try:
@@ -3229,13 +3872,7 @@ class App:
                     _, iid, report = message
                     self._pending = max(0, self._pending - 1)
                     # 处理结束即释放去重标记，允许改设置后重新拖入重试
-                    try:
-                        self._active_paths.discard(str(report.path.resolve()).lower())
-                    except OSError:
-                        self._active_paths.discard(str(report.path).lower())
-                    group = volume_group_key(report.path)
-                    if group is not None:
-                        self._volume_groups.pop(group, None)
+                    self._release_path(report.path)
                     self.stats[report.status] = self.stats.get(report.status, 0) + 1
                     self._batch_counts[report.status] = self._batch_counts.get(report.status, 0) + 1
                     self._refresh_stats()
@@ -3254,6 +3891,16 @@ class App:
                         name = self.tree.item(iid, "values")[0]
                         self.tree.item(iid, values=(name, report.status_text,
                                                     report.detail[:120]), tags=(tag,) if tag else ())
+                elif kind == "cancelled":
+                    _, iid = message
+                    self._pending = max(0, self._pending - 1)
+                    self.stats["cancelled"] = self.stats.get("cancelled", 0) + 1
+                    self._batch_counts["cancelled"] = \
+                        self._batch_counts.get("cancelled", 0) + 1
+                    if self.tree.exists(iid):
+                        name = self.tree.item(iid, "values")[0]
+                        self.tree.item(iid, values=(name, "已取消", "已终止"), tags=("skip",))
+                    self._refresh_stats()
                 elif kind == "busy":
                     self._set_busy(bool(message[1]))
                 elif kind == "dnd":
@@ -3616,6 +4263,8 @@ class App:
                 self.settings.data["window_geometry"] = self.root.geometry()
             except tk.TclError:
                 pass
+        self._shutdown.set()
+        self.pause_event.clear()
         self.stop_event.set()
         try:
             self.engine.cancel()
@@ -3645,8 +4294,10 @@ class WindowsFileDrop:
     GWL_EXSTYLE = -20
     WS_EX_ACCEPTFILES = 0x00000010
 
-    def __init__(self, on_drop: Callable[[List[str]], None]):
+    def __init__(self, on_drop: Callable[[List[str]], None],
+                 on_empty_drop: Optional[Callable[[], None]] = None):
         self._on_drop = on_drop
+        self._on_empty_drop = on_empty_drop or (lambda: None)
         self._hwnd = 0
         self._old_proc = 0
         self._callback = None
@@ -3757,6 +4408,11 @@ class WindowsFileDrop:
                             self._on_drop(paths)
                         except Exception:  # noqa: BLE001
                             pass
+                    else:
+                        try:
+                            self._on_empty_drop()
+                        except Exception:  # noqa: BLE001
+                            pass
                     return 0
                 return user32.CallWindowProcW(
                     self._old_proc, hwnd_, msg, wparam, lparam
@@ -3798,22 +4454,42 @@ def _window_handle(root: tk.Tk) -> int:
 
 
 def _set_titlebar_color(hwnd: int, color: Optional[str]) -> bool:
-    """给系统标题栏上色（Win11 22H2+）；color=None 恢复默认。
+    """给系统标题栏上色；color=None 恢复默认。
 
-    DWMWA_CAPTION_COLOR = 35，COLORREF 是 0x00BBGGRR（注意不是 RGB）。
-    老系统上调用会失败，返回 False，此时只有任务栏闪烁可用。
+    先试 Win11 22H2+ 的 DWM `DWMWA_CAPTION_COLOR(35)`（COLORREF 是 0x00BBGGRR）。
+    Win10 上该属性不被支持（DwmSetWindowAttribute 返回非 0），
+    于是退回 `SetWindowCompositionAttribute` + `WCA_ACCENT_POLICY(19)`：
+    用 `ACCENT_ENABLE_GRADIENT` 给整窗叠一层半透明色，视觉上等效于"标题栏变色"。
+    两条路都失败才返回 False（此时只剩任务栏闪烁）。
     """
     if os.name != "nt" or not hwnd:
         return False
+    if _set_titlebar_color_dwm(hwnd, color):
+        return True
+    return _set_titlebar_color_accent(hwnd, color)
+
+
+def _parse_rgb(color: str) -> Optional[Tuple[int, int, int]]:
+    text = (color or "").lstrip("#")
+    if len(text) != 6:
+        return None
+    try:
+        return int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16)
+    except ValueError:
+        return None
+
+
+def _set_titlebar_color_dwm(hwnd: int, color: Optional[str]) -> bool:
+    """Win11 22H2+：DWM 属性 35 直接改标题栏颜色。"""
     try:
         import ctypes
 
         dwm = ctypes.WinDLL("dwmapi")
         if color:
-            text = color.lstrip("#")
-            if len(text) != 6:
+            rgb = _parse_rgb(color)
+            if rgb is None:
                 return False
-            r, g, b = int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16)
+            r, g, b = rgb
             value = ctypes.c_uint(r | (g << 8) | (b << 16))
         else:
             value = ctypes.c_uint(0xFFFFFFFF)      # DWMWA_COLOR_DEFAULT
@@ -3821,6 +4497,65 @@ def _set_titlebar_color(hwnd: int, color: Optional[str]) -> bool:
             ctypes.c_void_p(hwnd), 35, ctypes.byref(value), ctypes.sizeof(value)
         )
         return ret == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+#: WCA_ACCENT_POLICY
+_WCA_ACCENT_POLICY = 19
+_ACCENT_DISABLED = 0
+_ACCENT_ENABLE_GRADIENT = 1
+
+
+def _set_titlebar_color_accent(hwnd: int, color: Optional[str]) -> bool:
+    """Win10 兜底：用 SetWindowCompositionAttribute 给窗口叠一层半透明色。
+
+    AccentPolicy.GradientColor 的格式是 0xAABBGGRR（alpha 在最高位）。
+    color=None 时把 AccentState 置回 ACCENT_DISABLED 撤销叠加。
+    """
+    try:
+        import ctypes
+
+        class AccentPolicy(ctypes.Structure):
+            _fields_ = (
+                ("AccentState", ctypes.c_int),
+                ("AccentFlags", ctypes.c_int),
+                ("GradientColor", ctypes.c_uint),
+                ("AnimationId", ctypes.c_int),
+            )
+
+        class WindowCompositionAttributeData(ctypes.Structure):
+            _fields_ = (
+                ("Attribute", ctypes.c_int),
+                ("Data", ctypes.c_void_p),
+                ("SizeOfData", ctypes.c_int),
+            )
+
+        policy = AccentPolicy()
+        if color:
+            rgb = _parse_rgb(color)
+            if rgb is None:
+                return False
+            r, g, b = rgb
+            policy.AccentState = _ACCENT_ENABLE_GRADIENT
+            policy.AccentFlags = 2          # 绘制边框
+            # 0xAABBGGRR：alpha 取 0x99（约 60% 透明度），颜色足够醒目又不糊住内容
+            policy.GradientColor = (0x99 << 24) | (b << 16) | (g << 8) | r
+        else:
+            policy.AccentState = _ACCENT_DISABLED
+            policy.AccentFlags = 0
+            policy.GradientColor = 0
+
+        data = WindowCompositionAttributeData()
+        data.Attribute = _WCA_ACCENT_POLICY
+        data.Data = ctypes.cast(ctypes.byref(policy), ctypes.c_void_p)
+        data.SizeOfData = ctypes.sizeof(policy)
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.SetWindowCompositionAttribute.restype = ctypes.c_int
+        ret = user32.SetWindowCompositionAttribute(ctypes.c_void_p(hwnd),
+                                                   ctypes.byref(data))
+        return ret != 0
     except Exception:  # noqa: BLE001
         return False
 
@@ -4037,9 +4772,36 @@ def main() -> int:
     # 上次退出时停在悬浮球上就恢复悬浮球
     if bool(app.settings.data.get("ball_mode", False)):
         root.after(260, app.toggle_ball_mode)
+
+    # 把文件/文件夹拖到 exe 图标（或快捷方式、任务栏）上启动时，路径会作为命令行参数进来，
+    # 这里接住它们，否则用户会觉得"拖上去没反应"。
+    arguments = [str(item) for item in sys.argv[1:]
+                 if not str(item).startswith("-") and Path(str(item)).exists()]
+    if arguments:
+        root.after(320, lambda: app.add_paths(arguments))
     root.mainloop()
     return 0
 
 
+def _run_frozen_safely() -> int:
+    """打包后的 exe 没有控制台，异常会"无声退出"。
+
+    这里兜一层：真出异常就把调用栈写到 exe 同目录的「启动失败.log」，
+    再抛出去让系统记录。源码运行时不会走这条路径。
+    """
+    try:
+        return main()
+    except BaseException:
+        report = traceback.format_exc()
+        candidates = [_app_root(), Path(os.environ.get("TEMP") or "."), Path.home()]
+        for folder in candidates:
+            try:
+                (folder / "启动失败.log").write_text(report, encoding="utf-8")
+                break
+            except OSError:
+                continue
+        raise
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(_run_frozen_safely() if _is_frozen() else main())
