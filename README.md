@@ -160,9 +160,20 @@ py -3 -X utf8 auto_unzip.py
 py -3.12 -m PyInstaller --noconfirm --clean --onefile --windowed --noupx --name 自动解压软件 auto_unzip.py
 ```
 
-脚本第 6 步会**实际启动一次 exe 做自检**（约 6 秒，会短暂弹窗）。
-这是因为"打包成功"不等于"exe 能跑" —— `--windowed` 打出来的 exe 崩了没有任何控制台输出，
-问题往往要等拷到目标机才暴露。自检失败时会把 `启动失败.log` 的调用栈打印出来。
+脚本不会自动启动 exe 做自检 —— 打包完成后直接结束，不会弹出程序窗口，命令窗也会自动关闭。
+如果打包出的 exe 在目标机跑不起来，先看同目录的 `启动失败.log`（里面有 Python 调用栈）。
+
+> **重要：build.bat 必须是 GBK(ANSI) 编码 + `chcp 936`**。若存成 UTF-8 + `chcp 65001`，
+> cmd 会把中文注释/`echo` 行截断成命令执行（如把 `echo 可执行文件：%~dp0自动解压软件.exe`
+> 拆出直接运行 exe），导致「打包时自动打开软件、关掉软件命令窗才退出」。已实测此坑。
+
+**重复运行很快**：解释器会记在 `.build_python` 里直接沿用、PyInstaller 已装就跳过安装、
+默认不清 `build` 缓存也不加 `--clean`。可选参数：
+
+```bat
+build.bat       增量打包（默认）
+build.bat clean 完整清理后重打
+```
 
 ---
 
@@ -212,8 +223,7 @@ A：先看 exe 同目录有没有 `启动失败.log`，里面有 Python 调用�
 
 **Q：打包机上 `运行.bat` 跑源码正常，但打出来的 exe 跑不了？**  
 A：这是**打包环节**的问题，不是系统或 Python 版本的问题。  
-把当前的 `build.bat` 和 `auto_unzip.py` 拷到那台机器重新打包 —— 当前版本带**第 6 步自检**，
-会在打包机上就把"打出来跑不了"的问题暴露出来。  
+把当前的 `build.bat` 和 `auto_unzip.py` 拷到那台机器重新打包。  
 或者更省事：直接在 Win11 上打包，把 exe 拷过去（已实测可行）。
 
 **Q：Windows 10 上批次结束看不到颜色变化？**  
