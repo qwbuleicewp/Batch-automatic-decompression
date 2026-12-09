@@ -214,5 +214,4 @@ settings.json        配置（自动生成）
 
 - 仅支持 Windows（依赖 `WM_DROPFILES` 拖放与 `SHFileOperation` 回收站）。
 - **主要面向 Windows 10/11**。
-- 密码组是本机明文 txt，请勿把含真实密码的 `passwords.txt` 提交到仓库（`.gitignore` 已排除）。
 - 本项目只是命令行调用本机解压工具的封装，不包含任何破解能力。
