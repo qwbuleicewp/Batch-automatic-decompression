@@ -6,6 +6,9 @@ cd /d "%~dp0"
 rem ============================================================
 rem  自动解压软件 - 一键打包脚本
 rem  产物：dist\自动解压软件.exe （单文件，无需安装 Python 即可运行）
+rem  发布：打包完成后自动同步 5 个文件到 over\ 目录：
+rem        auto_unzip.py / build.bat / README.md / 运行.bat / 自动解压软件.exe
+rem        （图标已内嵌进 exe，over 目录不放单独的 .ico 文件）
 rem
 rem  用法：
 rem    build.bat       增量打包（默认，快）
@@ -31,8 +34,12 @@ set "PY="
 set "PYVER="
 set "PYCACHE=%~dp0.build_python"
 
+rem ---- 图标参数（可选）：有 app_icon.ico 才用；over 发布目录不带 ico 也能打包 ----
+set "ICON_ARG="
+if exist "app_icon.ico" set "ICON_ARG=--icon app_icon.ico --add-data app_icon.ico;."
+
 rem ============================================================
-echo [1/5] 选择 Python 解释器 ...
+echo [1/6] 选择 Python 解释器 ...
 rem  先试上次记住的那个：避免每次重新探测，换了版本就会连带重新装 PyInstaller
 if exist "%PYCACHE%" (
     for /f "usebackq delims=" %%V in ("%PYCACHE%") do (
@@ -71,7 +78,7 @@ echo   使用：%PY%（已记住到 .build_python，下次直接沿用）
 
 rem ============================================================
 echo.
-echo [2/5] 检查 PyInstaller ...
+echo [2/6] 检查 PyInstaller ...
 rem  只在真的没装时才安装；不加 -U，避免每次都联网查新版
 %PY% -c "import PyInstaller" >nul 2>&1
 if errorlevel 1 (
@@ -89,7 +96,7 @@ if errorlevel 1 (
 
 rem ============================================================
 echo.
-echo [3/5] 准备 ...
+echo [3/6] 准备 ...
 if defined DOCLEAN (
     echo   完整清理：build / dist / spec
     if exist build rmdir /s /q build
@@ -103,13 +110,13 @@ if defined DOCLEAN (
 
 rem ============================================================
 echo.
-echo [4/5] 开始打包（单文件 + 无控制台窗口）...
+echo [4/6] 开始打包（单文件 + 无控制台窗口）...
 rem --noupx     不压缩 exe，避免被杀软误报
 rem --windowed  无控制台窗口
 if defined DOCLEAN (
-    %PY% -m PyInstaller --noconfirm --clean --onefile --windowed --noupx --name 自动解压软件 auto_unzip.py
+    %PY% -m PyInstaller --noconfirm --clean --onefile --windowed --noupx %ICON_ARG% --name 自动解压软件 auto_unzip.py
 ) else (
-    %PY% -m PyInstaller --noconfirm --onefile --windowed --noupx --name 自动解压软件 auto_unzip.py
+    %PY% -m PyInstaller --noconfirm --onefile --windowed --noupx %ICON_ARG% --name 自动解压软件 auto_unzip.py
 )
 if errorlevel 1 (
     echo.
@@ -120,7 +127,7 @@ if errorlevel 1 (
 
 rem ============================================================
 echo.
-echo [5/5] 复制 exe 到项目根目录 ...
+echo [5/6] 复制 exe 到项目根目录 ...
 if exist "dist\自动解压软件.exe" (
     copy /y "dist\自动解压软件.exe" "自动解压软件.exe" >nul
     echo   已生成：%~dp0自动解压软件.exe
@@ -131,9 +138,21 @@ if exist "dist\自动解压软件.exe" (
 )
 
 echo.
+echo [6/6] 同步发布文件到 over\ 目录 ...
+if not exist over mkdir over
+copy /y "auto_unzip.py"   "over\auto_unzip.py" >nul
+copy /y "build.bat"       "over\build.bat" >nul
+copy /y "README.md"       "over\README.md" >nul
+copy /y "运行.bat"         "over\运行.bat" >nul
+copy /y "自动解压软件.exe" "over\自动解压软件.exe" >nul
+echo   已同步 5 个文件：%~dp0over\
+echo   （图标已内嵌进 exe，over 目录内没有单独的 .ico 文件）
+
+echo.
 echo ============================================================
 echo  打包完成！（%PY%）
 echo  可执行文件：%~dp0自动解压软件.exe
+echo  发布目录：%~dp0over\ （5 个文件，可直接整个拷走）
 echo.
 echo  使用方法：把 自动解压软件.exe 复制到任意电脑，
 echo            双击即可运行，不需要安装 Python。

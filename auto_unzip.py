@@ -1737,6 +1737,9 @@ class FileReport:
     path: Path
     status: str      # success / skipped / failed / cancelled
     detail: str = ""
+    # 解压成功的最终落点（单文件 → 文件；多文件 → 文件夹），供队列双击/右键打开。
+    # 未解压成功时为 None。
+    output_path: Optional[Path] = None
 
     @property
     def status_text(self) -> str:
@@ -1926,7 +1929,8 @@ class Processor:
             archive, place_mode=place_mode, avoid_name=display.name
         )
         if ok:
-            return FileReport(display, "success", detail)
+            return FileReport(display, "success", detail,
+                              output_path=getattr(self, "last_output", None))
         self.log(f"  · 跳过该文件：{detail}")
         return FileReport(display, "failed", detail)
 
@@ -1982,7 +1986,8 @@ class Processor:
                     return FileReport(path, "failed", f"无法还原文件名：{exc}")
 
             if ok:
-                return FileReport(path, "success", detail)
+                return FileReport(path, "success", detail,
+                                  output_path=getattr(self, "last_output", None))
             if "密码" in detail:
                 self.log("  · 密码不对，换后缀同样打不开，停止尝试其它后缀")
                 return FileReport(path, "failed", detail)
@@ -1999,6 +2004,7 @@ class Processor:
                             place_mode: str = "archive",
                             avoid_name: str = "") -> Tuple[bool, bool, str]:
         parent = archive.parent
+        self.last_output: Optional[Path] = None
         stage = make_stage_dir(parent)
         if stage is None:
             return False, False, f"无法在 {parent} 创建临时目录（可能无写权限）"
@@ -2127,6 +2133,9 @@ class Processor:
         · 其余（散文件 / 混合 / 多个文件夹）→ 整体放进目标文件夹。
         """
         parent = archive.parent
+        # 本次解压的最终落点；各成功分支在返回前设置，供 FileReport 记录。
+        # 约定：单文件 → 具体文件；多文件/文件夹 → 文件夹；空包 → None。
+        self.last_output: Optional[Path] = None
 
         # 先省略同名套娃（k1/k1/x → k1/x），后面所有判断都基于整理后的形态
         flattened = flatten_same_name_nesting(stage)
@@ -2189,8 +2198,12 @@ class Processor:
 
             # 拖入的文件夹里只有一个包，且摊平后只剩一个文件：
             # 改名成"文件夹名 + 原后缀"挪到上一层，然后直接把这一层删掉
-            if place_mode == "into_root" and self._hoist_single_file_out(parent):
-                return True, ""
+            if place_mode == "into_root":
+                hoisted_to = self._hoist_single_file_out(parent)
+                if hoisted_to is not None:
+                    self.last_output = hoisted_to
+                    return True, ""
+            self.last_output = parent
             return True, ""
 
         # ---- 只有一个文件：不建文件夹，改名成"包名 + 原后缀"放回包所在目录 ----
@@ -2225,6 +2238,8 @@ class Processor:
                 return False, error
             shutil.rmtree(stage, ignore_errors=True)
             self.log(f"  · 压缩包里只有一个文件，直接改名为：{source.name}")
+            # source 还在临时 stage 里，move_into 后真实落点是 parent / source.name
+            self.last_output = parent / source.name
             return True, ""
 
         # ---- 只有一个顶层文件夹、且名字就是目标名：直接搬它（避免 名字/名字）----
@@ -2244,6 +2259,7 @@ class Processor:
                 return False, error
             shutil.rmtree(stage, ignore_errors=True)
             self.log(f"  · 已放到：{top.name}")
+            self.last_output = parent / top.name
             return True, ""
 
         # ---- 只有一个顶层文件夹、但名字与包名不同 ----
@@ -2267,6 +2283,7 @@ class Processor:
                     return False, error
                 shutil.rmtree(stage, ignore_errors=True)
                 self.log(f"  · 已放到：{top.name}")
+                self.last_output = parent / top.name
                 return True, ""
             # 否则按（可能是长名字的）容器名建夹，把里面的文件全部摊到这一层
             moved, error = self._flatten_top_into(top, parent / container)
@@ -2275,6 +2292,7 @@ class Processor:
             shutil.rmtree(stage, ignore_errors=True)
             note = f"，保留空壳 {top.name}" if self.settings.keep_shell else ""
             self.log(f"  · 内容已摊入：{container}（{moved} 个文件{note}）")
+            self.last_output = parent / container
             return True, ""
 
         # ---- 顶层是"同名文件夹 + 其它文件/文件夹"：
@@ -2287,6 +2305,7 @@ class Processor:
                 return False, error
             note = f"，保留空壳 {containers[0].name}" if self.settings.keep_shell else ""
             self.log(f"  · 内容已摊入：{stem}（{moved} 个文件{note}）")
+            self.last_output = parent / stem
             return True, ""
 
         # ---- 其余情况：整体放进"与包同名"的文件夹 ----
@@ -2300,17 +2319,19 @@ class Processor:
         if error:
             return False, error
         self.log(f"  · 解压结果已整理为文件夹：{stem}")
+        self.last_output = target
         return True, ""
 
-    def _hoist_single_file_out(self, folder: Path) -> bool:
+    def _hoist_single_file_out(self, folder: Path) -> Optional[Path]:
         """文件夹里只剩一个文件：改名成"文件夹名+后缀"移到上一层，再直接删掉这个文件夹。
 
         只在"拖入的就是这个文件夹"时调用（into_root），避免误删用户的子目录。
         删除走 rmtree（不进回收站）。
+        返回外移后的文件路径；不适用或失败时返回 None。
         """
         remaining = list(iter_files(folder))
         if len(remaining) != 1:
-            return False
+            return None
         source = remaining[0]
         name = f"{folder.name}{source.suffix}" if source.suffix else folder.name
         try:
@@ -2318,14 +2339,14 @@ class Processor:
             shutil.move(str(source), str(destination))
         except OSError as exc:
             self.log(f"  · 单文件外移失败（留在原文件夹）：{exc}")
-            return False
+            return None
         try:
             shutil.rmtree(folder)
             gone = "，已删除该文件夹"
         except OSError as exc:
             gone = f"，但文件夹删不掉（{exc}）"
         self.log(f"  · 只剩一个文件，已改名为 {destination.name} 放到上一层{gone}")
-        return True
+        return destination
 
     def _merge_containers_into(self, stage: Path, target: Path,
                                folders: List[Path]) -> Tuple[int, str]:
@@ -2940,6 +2961,10 @@ class App:
         self._active_paths: set = set()
         self._volume_groups: dict = {}       # 同组分卷只入队一次：group key -> 已入队的文件名
         self._pending = 0                    # 已入队但还没处理完的任务数（判断"这一批"结束）
+        # 队列行 → 打开用的路径信息（双击/右键菜单）。
+        # 每项：{"src": Path, "output": Optional[Path], "status": str}
+        # src 是原始压缩包；output 是解压成功后的落点（单文件→文件，多文件→文件夹）。
+        self._row_info: dict = {}
 
         self._refresh_folders: set = set()   # 状态2：本批次待刷新的文件夹
         self._batch_had_success = False
@@ -3099,6 +3124,10 @@ class App:
         self.tree.tag_configure("ok", foreground="#1a7f37")
         self.tree.tag_configure("skip", foreground="#8a6d00")
         self.tree.tag_configure("bad", foreground="#c62828")
+        # 双击：智能打开（未解压/失败 → 原包；成功多文件 → 文件夹；成功单文件 → 文件）
+        self.tree.bind("<Double-1>", self._on_queue_double_click)
+        # 右键：显式选择打开文件或文件夹
+        self.tree.bind("<Button-3>", self._on_queue_right_click)
 
         # ---- 日志 ----
         log_frame = ttk.LabelFrame(holder, text=" 运行日志 ", padding=4)
@@ -3553,6 +3582,7 @@ class App:
             return
         for iid in self.tree.get_children():
             self.tree.delete(iid)
+        self._row_info.clear()
         self._active_paths.clear()
         self._volume_groups.clear()
         self._pending = 0
@@ -3574,6 +3604,7 @@ class App:
             if len(values) >= 2 and values[1] in done_statuses:
                 done_names.add(str(values[0]))
                 self.tree.delete(iid)
+                self._row_info.pop(iid, None)
         if not done_names:
             return 0
 
@@ -3616,6 +3647,7 @@ class App:
             if len(values) >= 2 and values[1] == "成功":
                 success_names.add(str(values[0]))
                 self.tree.delete(iid)
+                self._row_info.pop(iid, None)
         if not success_names:
             self.log("没有可清除的成功记录")
             return
@@ -3762,6 +3794,103 @@ class App:
                 result.append((member, modes[member]))
         return result
 
+    # ---------------- 队列：双击 / 右键打开 ----------------
+    @staticmethod
+    def _os_open(path: Path) -> bool:
+        """用系统默认方式打开文件或文件夹。返回是否成功发起。"""
+        try:
+            path = Path(path)
+            if not path.exists():
+                return False
+            if os.name == "nt":
+                os.startfile(str(path))  # noqa: S606 - 系统默认关联打开
+            elif sys.platform == "darwin":
+                subprocess.run(["open", str(path)], check=False)
+            else:
+                subprocess.run(["xdg-open", str(path)], check=False)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _row_paths(self, iid: str) -> Tuple[Optional[Path], Optional[Path]]:
+        """返回 (可打开的文件, 可打开的文件夹)。
+
+        未解压 / 失败 / 跳过 → 文件是原始压缩包，文件夹是它所在目录；
+        成功 → 文件是解压出的单文件（没有则 None），文件夹是解压出的文件夹。
+        """
+        info = self._row_info.get(iid)
+        if info is None:
+            return None, None
+        src = info.get("src")
+        output = info.get("output")
+        status = info.get("status", "")
+        if status == "success" and output is not None:
+            output = Path(output)
+            if output.is_file():
+                return output, output.parent
+            if output.is_dir():
+                return None, output
+            return None, None
+        # 未成功：打开原包（若还在）与原包所在目录
+        if src is not None:
+            src = Path(src)
+            return (src if src.is_file() else None), src.parent if src.parent.is_dir() else None
+        return None, None
+
+    def _on_queue_double_click(self, event) -> None:  # noqa: ANN001
+        """双击：未解压/失败 → 原包；成功且只有一个文件 → 文件；否则 → 文件夹。"""
+        iid = self._identify_row(event)
+        if not iid:
+            return
+        info = self._row_info.get(iid, {})
+        status = info.get("status", "")
+        output = info.get("output")
+        file_path, folder_path = self._row_paths(iid)
+        if status == "success" and output is not None:
+            # 解压成功：落点是单文件 → 开文件；多文件/文件夹 → 开文件夹
+            out = Path(output)
+            is_file = out.is_file()
+            target = file_path if is_file else folder_path
+        else:
+            # 未解压 / 处理中 / 失败 / 跳过 / 取消：打开原压缩包本身
+            target = file_path
+        what = "文件" if target and Path(target).is_file() else "文件夹"
+        if target is None or not self._os_open(target):
+            name = self.tree.item(iid, "values")[0] if self.tree.exists(iid) else "该项"
+            messagebox.showinfo("无法打开", f"找不到可打开的{what}：\n{name}", parent=self.root)
+
+    def _on_queue_right_click(self, event) -> str:  # noqa: ANN001
+        """右键：显式选择打开文件或文件夹。"""
+        iid = self._identify_row(event)
+        if not iid:
+            return "break"
+        self.tree.selection_set(iid)
+        file_path, folder_path = self._row_paths(iid)
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="打开文件",
+                         command=lambda: self._menu_open(iid, "file"),
+                         state="normal" if file_path else "disabled")
+        menu.add_command(label="打开文件夹",
+                         command=lambda: self._menu_open(iid, "folder"),
+                         state="normal" if folder_path else "disabled")
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def _menu_open(self, iid: str, kind: str) -> None:
+        file_path, folder_path = self._row_paths(iid)
+        target = file_path if kind == "file" else folder_path
+        what = "文件" if kind == "file" else "文件夹"
+        if target is None or not self._os_open(target):
+            messagebox.showinfo("无法打开", f"找不到可打开的{what}。", parent=self.root)
+
+    def _identify_row(self, event) -> str:  # noqa: ANN001
+        """取鼠标下的行 iid；点在空白处返回空串。"""
+        iid = self.tree.identify_row(event.y)
+        return iid or ""
+
     def add_paths(self, paths: Iterable[str]) -> None:
         added = 0
         cleared = False
@@ -3800,6 +3929,7 @@ class App:
             self.counter += 1
             iid = f"row{self.counter}"
             self.tree.insert("", "end", iid=iid, values=(path.name, "排队中", ""))
+            self._row_info[iid] = {"src": path, "output": None, "status": "pending"}
             self._pending += 1
             self.queue_q.put((iid, path, list(batch), mode))
             added += 1
@@ -3848,6 +3978,7 @@ class App:
                 self.ui_q.put(("cancelled", iid))
                 continue
             self.ui_q.put(("status", iid, "处理中…", ""))
+            self.ui_q.put(("rowstatus", iid, "processing"))
             self.ui_q.put(("busy", True))
             try:
                 report = self.processor.process_one(path, batch_paths, place_mode=mode)
@@ -3886,13 +4017,25 @@ class App:
                         # 状态1：每成功一个就刷新其所在文件夹
                         if mode == 1:
                             self._do_refresh(report.path.parent)
+                    info = self._row_info.get(iid)
+                    if info is not None:
+                        info["status"] = report.status
+                        info["output"] = report.output_path
                     if self.tree.exists(iid):
                         tag = {"success": "ok", "skipped": "skip", "failed": "bad"}.get(report.status, "")
                         name = self.tree.item(iid, "values")[0]
                         self.tree.item(iid, values=(name, report.status_text,
                                                     report.detail[:120]), tags=(tag,) if tag else ())
+                elif kind == "rowstatus":
+                    _, iid, status = message
+                    info = self._row_info.get(iid)
+                    if info is not None:
+                        info["status"] = status
                 elif kind == "cancelled":
                     _, iid = message
+                    info = self._row_info.get(iid)
+                    if info is not None:
+                        info["status"] = "cancelled"
                     self._pending = max(0, self._pending - 1)
                     self.stats["cancelled"] = self.stats.get("cancelled", 0) + 1
                     self._batch_counts["cancelled"] = \
@@ -4672,7 +4815,18 @@ def _create_root() -> Tuple[tk.Tk, bool]:
     拖拽改由 WindowsFileDrop（Windows 原生 WM_DROPFILES）实现，
     第二个返回值仅用于兼容旧接口，固定为 False。
     """
-    return tk.Tk(), False
+    root = tk.Tk()
+    # 窗口 / 任务栏图标：源码运行取脚本同目录，打包后取 _MEIPASS 内嵌资源。
+    # 找不到也不影响启动，只是用 Tk 默认图标。
+    try:
+        icon_path = _res_root() / "app_icon.ico"
+        if not icon_path.is_file():
+            icon_path = _app_root() / "app_icon.ico"
+        if icon_path.is_file():
+            root.iconbitmap(default=str(icon_path))
+    except Exception:  # noqa: BLE001 - 图标失败不该让程序起不来
+        pass
+    return root, False
 
 
 def _ensure_default_password_file(settings: SettingsStore) -> None:

@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-setlocal enabledelayedexpansion
+setlocal
 cd /d "%~dp0"
 
 rem ============================================================
@@ -10,6 +10,9 @@ rem  自动挑一个带 tkinter 的 Python：优先 3.12（与 build.bat 一致�
 rem  找不到再退 3.14 / 3.13。
 rem  注意：只判版本号不够 —— 有的 Python 没装 tkinter，
 rem  那样启动会直接报 ModuleNotFoundError。
+rem
+rem  这里刻意不用 delayed expansion：实测在含中文 + chcp 65001 的批处理里，
+rem  setlocal enableddelayedexpansion 会报 "Invalid parameter to SETLOCAL command"。
 rem ============================================================
 
 set "PY="
