@@ -24,7 +24,7 @@ r"""
 4. 遇到解压失败自动跳过该文件，继续处理队列里的下一个。
 5. 解压成功后删除压缩包（默认删除到回收站，可改为彻底删除）。
 6. 窗口顶部四个按钮（四等分占满一行）：
-   - 密码组设置：展开/收起内嵌面板，编辑密码 txt 与删除/覆盖等开关
+   - 设置：展开/收起二级菜单面板（常规/密码/过滤/规则/插件/关于）
    - 悬浮球模式：把窗口缩成一个像素悬浮球（可拖动、锁比例缩放、右键菜单）
    - 置顶开关：默认开启，可点击关闭/开启
    - 强转模式 开/关
@@ -55,6 +55,7 @@ r"""
 
 from __future__ import annotations
 
+import ctypes
 import itertools
 import difflib
 import json
@@ -65,9 +66,11 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import traceback
+import webbrowser
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -78,7 +81,14 @@ from tkinter.scrolledtext import ScrolledText
 
 APP_NAME = "自动解压软件"
 WINDOW_TITLE = "批量自动解压"   # 窗口显示名称（APP_NAME 仍用于配置目录等内部逻辑）
-APP_VERSION = "1.4.2"
+APP_VERSION = "2.0.0"
+PROJECT_URL = "https://github.com/qwbuleicewp/Batch-automatic-decompression"
+DISCLAIMER = (
+    "本项目开源免费，仅供个人学习与交流使用。\n"
+    "请勿用于商业用途；任何商业使用或二次分发导致的侵权、纠纷及损失，\n"
+    "均由使用者自行承担，与项目作者无关。"
+)
+WATERMARK = "开源免费，仅供学习交流；商用侵权后果自负。"
 
 # ---------------------------------------------------------------- 常量
 
@@ -135,6 +145,12 @@ DEFAULT_SETTINGS = {
     "window_geometry": "",         # 正常模式窗口位置尺寸
     "known_passwords": [],         # 记住的成功密码（最近成功在前）
     "password_file": "passwords.txt",
+    "priority_rules": False,       # 优先规则：按文件名/后缀优先尝试指定密码（默认关）
+    "priority_rules_file": "priority_rules.txt",
+    "name_password": True,         # 从文件名/文件夹名的 () 或 （）里提取密码优先尝试（默认开）
+    "name_password_add": True,     # 提取的密码成功后自动加入密码组（默认开）
+    "allow_multi_instance": False, # 是否允许多个窗口（默认否：再次运行只把已有窗口置前一次）
+    "plugin_enable": False,        # 插件（mod）总开关：默认关，开启后添加文件才建 mod 目录
     "engine_bandizip": "",         # 自定义 bz.exe 路径（留空自动查找）
     "engine_7z": "",               # 自定义 7z.exe 路径
 }
@@ -143,7 +159,7 @@ LOG_FILE_NAME = "运行日志.txt"      # 2 档：完整日志
 SIMPLE_LOG_NAME = "简易日志.txt"    # 1 档：只记时间 + 成功解压的文件
 
 #: 日志档位显示文字（下拉框与设置项共用，索引即档位）
-LOG_MODE_LABELS = ("0 档 - 不保存", "1 档 - 简易保存", "2 档 - 完整保存")
+LOG_MODE_LABELS = ("不保存", "简易保存", "完整保存")
 
 
 def clamp_log_mode(value) -> int:
@@ -328,6 +344,12 @@ class SettingsStore:
         path = Path(raw)
         return path if path.is_absolute() else self.dir / raw
 
+    @property
+    def priority_rules_file(self) -> Path:
+        raw = str(self.data.get("priority_rules_file") or "priority_rules.txt")
+        path = Path(raw)
+        return path if path.is_absolute() else self.dir / raw
+
     def remember_password(self, password: str) -> None:
         if not password:
             return
@@ -335,6 +357,26 @@ class SettingsStore:
         known.insert(0, password)
         self.data["known_passwords"] = known[:30]
         self.save()
+
+    def append_password_file(self, password: str) -> bool:
+        """把密码追加到密码 txt 末尾（已存在则不动）。返回是否新增。"""
+        if not password:
+            return False
+        existing = load_password_file(self.password_file)
+        if password in existing:
+            return False
+        path = self.password_file
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            old = ""
+            if path.is_file():
+                old = path.read_bytes().decode("utf-8-sig", "replace")
+            if old and not old.endswith("\n"):
+                old += "\n"
+            path.write_text(old + password + "\n", encoding="utf-8")
+        except OSError:
+            return False
+        return True
 
 
 # ---------------------------------------------------------------- 日志
@@ -656,15 +698,172 @@ def load_password_file(path: Path) -> List[str]:
     return passwords
 
 
-def build_candidates(passwords: Sequence[str], known: Sequence[str]) -> List[str]:
-    """候选密码顺序：空密码 > 上次成功 > 已记住的成功密码 > 密码组。
+#: 中文规则「部位」→ 内部匹配方式。规则按文件从上到下、优先级由高到低。
+RULE_PART_OPS = {
+    "文件名结尾": "endswith", "文件名末尾": "endswith", "结尾": "endswith",
+    "文件名开头": "startswith", "开头": "startswith",
+    "文件名包含": "contains", "包含": "contains",
+    "后缀名": "ext", "后缀": "ext", "扩展名": "ext",
+    "文件": "name", "文件名": "name", "文件名通配": "name", "全名": "name",
+    "全部": "*", "任意": "*", "所有": "*", "所有文件": "*", "*": "*",
+}
+
+
+def load_priority_rules(path: Path) -> List[Tuple[str, str]]:
+    """读取优先规则 txt，返回 [(条件表达式, 密码)] 列表。
+
+    中文格式：一行一条 `部位:形式:密码`，例如：
+
+        文件名结尾:~:888888
+        后缀名:zip:123456
+        文件名:*.rar:***
+
+    从上到下优先级由高到低。密码可含冒号（只按前两个冒号切分）。
+    同时兼容旧格式 `条件::密码`（如 endswith:~::***）。
+    自动兼容 UTF-8 / GBK / UTF-16。
+    """
+    if not path.is_file():
+        return []
+    raw = path.read_bytes()
+    text = None
+    for encoding in ("utf-8-sig", "gb18030", "utf-16"):
+        try:
+            text = raw.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        text = raw.decode("utf-8", "replace")
+
+    rules: List[Tuple[str, str]] = []
+    for line in text.splitlines():
+        item = line.strip().lstrip("\ufeff").replace("：", ":")
+        if not item or item.startswith("#"):
+            continue
+
+        # 新格式：部位:形式:密码（maxsplit=2，密码里允许再出现冒号）
+        parts = item.split(":", 2)
+        if len(parts) == 3:
+            part, form, password = (p.strip() for p in parts)
+            op = RULE_PART_OPS.get(part)
+            if op and form and password:
+                if op == "ext":
+                    form = form.lstrip("*").lstrip(".")
+                cond = "*" if op == "*" else f"{op}:{form}"
+                rules.append((cond, password))
+                continue
+
+        # 兼容旧格式：条件::密码
+        if "::" in item:
+            cond, password = item.split("::", 1)
+            cond, password = cond.strip(), password.strip()
+            if cond and password:
+                rules.append((cond, password))
+    return rules
+
+
+def _match_one_rule(cond: str, path: Path) -> bool:
+    """判断单条条件是否匹配文件。cond 形如 `endswith:~` / `ext:.zip` 等。
+
+    条件不区分大小写；值可以带或不带引号（自动去掉成对的 ' 或 "）。
+    未知前缀一律返回 False，避免误伤。
+    """
+    # 单独的 * / all 表示匹配所有，无需冒号
+    bare = cond.strip().strip('\'"').lower()
+    if bare in ("*", "all", "全部", "任意"):
+        return True
+    if ":" not in cond:
+        return False
+    op, value = cond.split(":", 1)
+    op = op.strip().lower()
+    value = value.strip().strip('\'"')
+    if not value:
+        return False
+    name = path.name
+    low_name = name.lower()
+    # stem（去掉最后一个后缀）也参与匹配：用户说"文件名结尾是 ~"时，
+    # 通常指 文件~.zip 里的 文件~，而不是带 .zip 的完整名。
+    low_stem = path.stem.lower()
+    low_value = value.lower()
+
+    if op in ("endswith", "suffix", "结尾"):
+        return low_name.endswith(low_value) or low_stem.endswith(low_value)
+    if op in ("startswith", "prefix", "开头"):
+        return low_name.startswith(low_value) or low_stem.startswith(low_value)
+    if op in ("contains", "包含", "has"):
+        return low_value in low_name
+    if op in ("ext", "extension", "后缀", "扩展名"):
+        ext = path.suffix.lower()
+        want = low_value if low_value.startswith(".") else "." + low_value
+        return ext == want
+    if op in ("name", "文件名", "文件名通配"):
+        # 支持 * 与 ? 通配，不区分大小写
+        import fnmatch
+        return fnmatch.fnmatch(low_name, low_value)
+    if op in ("*", "all", "全部", "任意"):
+        return True
+    return False
+
+
+def match_priority_passwords(rules: Sequence[Tuple[str, str]], path: Path) -> List[str]:
+    """按规则文件顺序，返回当前文件命中的优先密码（去重、保序）。"""
+    result: List[str] = []
+    seen = set()
+    for cond, password in rules:
+        if password in seen:
+            continue
+        if _match_one_rule(cond, path):
+            seen.add(password)
+            result.append(password)
+    return result
+
+
+def extract_name_passwords(path: Path) -> List[str]:
+    """从文件名及父文件夹名里提取密码：() / （）里的内容，或 （ 后到 . 前。
+
+    例：
+      报告（123456）.zip       → 123456
+      照片(abc).rar            → abc
+      1（2）（1）（123）.zip    → 123, 1, 2（**从后往前**，最后一个最可能是真密码）
+      资料（pass.word.zip      → pass（无闭合括号时取到第一个 . 前）
+      父文件夹(pwd)/a.zip      → pwd（同时看父文件夹名）
+
+    只取非空、长度 <= 64 的内容。多个括号时**从后往前**尝试。
+    """
+    found: List[str] = []
+
+    def from_text(text: str) -> None:
+        # 1) 成对括号：() 和 （），非贪婪
+        for match in re.finditer(r"[（(]([^（）()]{1,64})[）)]", text):
+            val = match.group(1).strip()
+            if val and val not in found:
+                found.append(val)
+        # 2) 无闭合的左括号：取到第一个 . 前（兼容「名（密码.zip」）
+        for match in re.finditer(r"[（(]([^（）()]{1,64})", text):
+            val = match.group(1).split(".")[0].strip()
+            if val and val not in found:
+                found.append(val)
+
+    # 文件名优先、父文件夹次之；各自内部按出现顺序收集，最后整体反转
+    # → 多个括号从后往前尝试（用户习惯把真密码放最后一组括号里）。
+    from_text(path.name)
+    if path.parent and path.parent.name:
+        from_text(path.parent.name)
+    found.reverse()
+    return found
+
+
+def build_candidates(passwords: Sequence[str], known: Sequence[str],
+                     priority: Sequence[str] = ()) -> List[str]:
+    """候选密码顺序：空密码 > 优先规则 > 上次成功 > 已记住的成功密码 > 密码组。
 
     空密码必须排第一：Bandizip 对无密码压缩包传任何密码都会返回成功，
     若先试上次成功的密码，无密码文件会被误记成"用了那个密码"。
+    priority 是当前文件按优先规则命中的密码，紧跟在空密码之后。
     """
     seen = {""}
     ordered = [""]
-    for item in list(known) + list(passwords):
+    for item in list(priority) + list(known) + list(passwords):
         if not item or item in seen:
             continue
         seen.add(item)
@@ -1823,7 +2022,7 @@ class Processor:
                 # .apk/.xapk/.cab/.msi 这些"其实也是 zip"的安装包，默认不当压缩包解
                 self.log(f"■ {path.name}")
                 self.log(f"  · 安卓安装包 / 驱动（{suffix}），默认跳过"
-                         "（设置里勾选「也解压安装包」可放开）")
+                         "（设置里勾选「解压安装包」可放开）")
                 return FileReport(path, "skipped", "安卓安装包/驱动（默认跳过）")
 
             size = _human_size(path.stat().st_size)
@@ -1926,7 +2125,8 @@ class Processor:
     def _process_archive(self, archive: Path, display: Path,
                          place_mode: str = "archive") -> FileReport:
         ok, _warning, detail = self._extract_and_finish(
-            archive, place_mode=place_mode, avoid_name=display.name
+            archive, place_mode=place_mode, avoid_name=display.name,
+            original_name=display.name,
         )
         if ok:
             return FileReport(display, "success", detail,
@@ -1968,7 +2168,7 @@ class Processor:
             try:
                 ok, _warning, detail = self._extract_and_finish(
                     candidate, stem_hint=path.stem, place_mode=place_mode,
-                    avoid_name=path.name,
+                    avoid_name=path.name, original_name=path.name,
                 )
             except Exception as exc:  # noqa: BLE001
                 ok, detail = False, f"{type(exc).__name__}: {exc}"
@@ -2002,14 +2202,39 @@ class Processor:
     def _extract_and_finish(self, archive: Path,
                             stem_hint: str = "",
                             place_mode: str = "archive",
-                            avoid_name: str = "") -> Tuple[bool, bool, str]:
+                            avoid_name: str = "",
+                            original_name: str = "") -> Tuple[bool, bool, str]:
         parent = archive.parent
         self.last_output: Optional[Path] = None
         stage = make_stage_dir(parent)
         if stage is None:
             return False, False, f"无法在 {parent} 创建临时目录（可能无写权限）"
 
-        candidates = build_candidates(self._passwords(), self.settings.known_passwords)
+        # 原始路径（强转模式下 archive 是临时改名的路径，规则与名字提取都基于原始名）
+        match_path = Path(original_name) if original_name else archive
+
+        # 从文件名 / 文件夹名 () （）里提取的密码
+        self._name_passwords: List[str] = []
+        if self.settings.data.get("name_password", True):
+            self._name_passwords = extract_name_passwords(match_path)
+            if self._name_passwords:
+                self.log(f"  · 文件名提取密码：{len(self._name_passwords)} 个 -> "
+                         + "、".join(display_password(p) for p in self._name_passwords))
+
+        # 优先规则：按当前文件的原始文件名匹配
+        priority: List[str] = []
+        if self.settings.data.get("priority_rules", False):
+            rules = load_priority_rules(self.settings.priority_rules_file)
+            priority = match_priority_passwords(rules, match_path)
+            if priority:
+                self.log(f"  · 优先规则命中：{len(priority)} 个密码 -> "
+                         + "、".join(display_password(p) for p in priority))
+
+        # 名字提取的密码排在规则密码之后再并入（都紧跟空密码）
+        candidates = build_candidates(
+            self._passwords(), self.settings.known_passwords,
+            list(priority) + list(self._name_passwords),
+        )
         self.log(f"  · 候选密码 {len(candidates)} 个（首个为空密码）")
         self._last_tried = list(candidates)
         self._last_matched = ""
@@ -2064,6 +2289,14 @@ class Processor:
         self._last_matched = success_password
         if success_password and self._on_password_success:
             self._on_password_success(success_password)
+        # 名字里提取的密码命中 → 按需写回密码组
+        if (
+            success_password
+            and success_password in getattr(self, "_name_passwords", [])
+            and self.settings.data.get("name_password_add", True)
+        ):
+            if self.settings.append_password_file(success_password):
+                self.log(f"  · 已把文件名提取的密码加入密码组：{display_password(success_password)}")
 
         # 过滤删除：先把哈希命中的文件挪走（只进回收站），再做"去壳"整理
         if self.settings.filter_delete:
@@ -2556,16 +2789,20 @@ BALL_DEFAULT_SIZE = 64
 
 
 class SettingsPanel(ttk.Frame):
-    """密码组设置面板（可内嵌到主窗口）。
+    """设置面板：左侧二级菜单 + 右侧内容区（内嵌到主窗口）。
 
-    布局要点：
-    · 上方一行是"运行日志保存档位"下拉；
-    · 中间左右各占一半：左边密码组编辑器，右边过滤删除（哈希）；
-      过滤删除关闭时右边整块隐藏，左边恢复占满整行。
+    菜单：常规 / 密码 / 过滤 / 规则 / 插件 / 关于。
+    · 常规：通用设置；
+    · 密码：整块内容区直接编辑 passwords.txt；
+    · 过滤：开关 + 哈希规则输入框（关闭时整块灰显）；
+    · 规则：开关 + 优先规则输入框（关闭时整块灰显）；
+    · 插件：预留入口。
     """
 
+    PAGES = ("常规", "密码", "过滤", "规则", "插件", "关于")
+
     def __init__(self, master, app: "App", on_close=None):  # noqa: ANN001
-        super().__init__(master, padding=10)
+        super().__init__(master, padding=(8, 8, 8, 6))
         self.app = app
         self.on_close = on_close
 
@@ -2583,73 +2820,176 @@ class SettingsPanel(ttk.Frame):
         self.var_long_name = tk.BooleanVar(value=app.settings.long_name_rule)
         self.var_extract_android = tk.BooleanVar(value=app.settings.extract_android)
         self.var_filter = tk.BooleanVar(value=app.settings.filter_delete)
+        self.var_priority_rules = tk.BooleanVar(
+            value=bool(app.settings.data.get("priority_rules", False))
+        )
+        self.var_name_password = tk.BooleanVar(
+            value=bool(app.settings.data.get("name_password", True))
+        )
+        self.var_name_password_add = tk.BooleanVar(
+            value=bool(app.settings.data.get("name_password_add", True))
+        )
+        self.var_allow_multi = tk.BooleanVar(
+            value=bool(app.settings.data.get("allow_multi_instance", False))
+        )
+        self.var_plugin = tk.BooleanVar(
+            value=bool(app.settings.data.get("plugin_enable", False))
+        )
 
-        # ---- 第 1 行：运行日志档位 ----
-        log_row = ttk.Frame(self)
+        style = ttk.Style()
+        style.configure("Hint.TLabel", foreground="#666666")
+        style.configure("Muted.TLabel", foreground="#b4b4b4")
+        style.configure("Muted.TLabelframe.Label", foreground="#a0a0a0")
+        style.configure("Link.TLabel", foreground="#0563c1",
+                        font=("Microsoft YaHei UI", 10, "underline"))
+
+        # ---- 左侧菜单 + 右侧内容区 ----
+        shell = ttk.Frame(self)
+        shell.pack(fill="both", expand=True)
+        shell.columnconfigure(1, weight=1)
+        shell.rowconfigure(0, weight=1)
+
+        # 五个菜单项：每项约 35px 高，字体加大，项与项之间留空隙
+        nav_box = tk.Frame(shell, bg="#f5f7fa", padx=6, pady=6)
+        nav_box.grid(row=0, column=0, sticky="nw", padx=(0, 12))
+        self.nav_buttons = []
+        for index, label in enumerate(self.PAGES):
+            btn = tk.Label(
+                nav_box, text=f"   {label}   ",
+                font=("Microsoft YaHei UI", 13), anchor="w",
+                bg="#ffffff", fg="#222222", padx=12, pady=9,
+                cursor="hand2", relief="flat",
+            )
+            btn.pack(fill="x", pady=(0, 8))
+            btn.bind("<Button-1>", lambda _e, i=index: self._show_page(self.PAGES[i]))
+            self.nav_buttons.append(btn)
+
+        pages = ttk.Frame(shell)
+        pages.grid(row=0, column=1, sticky="nsew")
+        pages.columnconfigure(0, weight=1)
+        pages.rowconfigure(0, weight=1)
+        self.page_frames = {}
+        for name in self.PAGES:
+            frame = ttk.Frame(pages, padding=(6, 4))
+            frame.grid(row=0, column=0, sticky="nsew")
+            frame.grid_remove()
+            self.page_frames[name] = frame
+
+        self._build_general_page(self.page_frames["常规"])
+        self._build_password_page(self.page_frames["密码"])
+        self._build_filter_page(self.page_frames["过滤"])
+        self._build_rules_page(self.page_frames["规则"])
+        self._build_plugins_page(self.page_frames["插件"])
+        self._build_about_page(self.page_frames["关于"])
+        self._show_page(self.PAGES[0])
+
+        buttons = ttk.Frame(self)
+        buttons.pack(fill="x", pady=(8, 0))
+        if self.on_close:
+            ttk.Button(buttons, text="收起", width=8,
+                       command=self.on_close).pack(side="right")
+        ttk.Button(buttons, text="保存", width=8,
+                   command=self._save).pack(side="right", padx=(0, 8))
+
+    # ---- 左侧二级菜单 ----
+    def _show_page(self, name: str) -> None:
+        # 同步左侧高亮
+        for index, btn in enumerate(self.nav_buttons):
+            active = self.PAGES[index] == name
+            btn.configure(
+                bg="#2f6fd0" if active else "#ffffff",
+                fg="#ffffff" if active else "#222222",
+            )
+        for key, frame in self.page_frames.items():
+            if key == name:
+                frame.grid(row=0, column=0, sticky="nsew")
+                frame.tkraise()
+            else:
+                frame.grid_remove()
+        self.current_page = name
+
+    @classmethod
+    def _set_children_state(cls, widget: tk.Misc, enabled: bool) -> None:
+        """递归启用/禁用一个区域里的所有输入控件（关闭时整块灰显）。"""
+        state = "normal" if enabled else "disabled"
+        for child in widget.winfo_children():
+            try:
+                child.configure(state=state)
+            except (tk.TclError, AttributeError):
+                pass
+            if isinstance(child, ttk.Label):
+                try:
+                    if str(child.cget("style") or "") in ("Hint.TLabel", "Muted.TLabel"):
+                        child.configure(style="Hint.TLabel" if enabled else "Muted.TLabel")
+                except tk.TclError:
+                    pass
+            cls._set_children_state(child, enabled)
+
+    # ---- 常规 ----
+    def _build_general_page(self, page: ttk.Frame) -> None:
+        ttk.Label(page, text="常规设置", font=FONT_TITLE).pack(anchor="w")
+        ttk.Separator(page, orient="horizontal").pack(fill="x", pady=(4, 6))
+
+        log_row = ttk.Frame(page)
         log_row.pack(fill="x")
         ttk.Label(log_row, text="运行日志保存：", font=FONT_UI).pack(side="left")
         self.cmb_log_mode = ttk.Combobox(
             log_row, values=LOG_MODE_LABELS, state="readonly", width=16,
         )
-        self.cmb_log_mode.current(app.settings.log_mode)
+        self.cmb_log_mode.current(self.app.settings.log_mode)
         self.cmb_log_mode.pack(side="left")
         self.cmb_log_mode.bind("<<ComboboxSelected>>", self._on_log_mode_changed)
-        ttk.Label(
-            log_row,
-            text="0 档不写文件 ｜ 1 档只记时间+成功文件 ｜ 2 档完整日志",
-            foreground="#666666",
-            font=FONT_UI,
-        ).pack(side="left", padx=(10, 0))
 
-        # ---- 第 2 行：过滤删除开关 ----
-        self.chk_filter = ttk.Checkbutton(
-            self,
-            text="开启过滤删除（解压出的文件哈希命中记录时，把它移到回收站）",
-            variable=self.var_filter,
-            command=self._on_filter_toggled,
-        )
-        self.chk_filter.pack(anchor="w", pady=(6, 2))
+        options = ttk.LabelFrame(page, text=" 其它选项 ", padding=8)
+        options.pack(fill="x", pady=(8, 0))
 
-        # ---- 第 3 段：左右对半 ----
-        body = ttk.Frame(self)
-        body.pack(fill="both", expand=True, pady=(4, 0))
-        body.columnconfigure(0, weight=1, uniform="half")
-        body.columnconfigure(1, weight=1, uniform="half")
-        body.rowconfigure(0, weight=1)
-        self.body = body
+        def add_check(text: str, variable: tk.BooleanVar, indent: int = 0) -> None:
+            ttk.Checkbutton(options, text=text, variable=variable).pack(
+                anchor="w", fill="x", padx=indent, pady=2)
 
-        left = ttk.LabelFrame(body, text=" 密码组 ", padding=6)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        add_check("删除压缩包时放进回收站（取消 = 彻底删除）", self.var_recycle)
+        add_check("同名文件时覆盖（取消 = 跳过同名）", self.var_overwrite)
+        add_check("工具报警告时保留压缩包（更安全）", self.var_keep_warn)
+        add_check("拖入新文件时清除旧队列和日志", self.var_clear_on_drop)
+        add_check("摊平后保留被摊空的文件夹", self.var_keep_shell)
+        add_check("解压安装安装包：*.apk、*.xapk、*.cab、*.msi等", self.var_extract_android)
+        add_check("坏包（解压失败）时生成「包名结果.txt」记录原因与密码", self.var_bad_report)
+        add_check("名字相似时用长名字做容器（相似度≥50% 或互相包含，忽略大小写）",
+                  self.var_long_name)
+        add_check("从文件名/文件夹名的 () （）里提取密码优先尝试", self.var_name_password)
+        add_check("成功后自动加入密码组", self.var_name_password_add, indent=18)
+        add_check("允许同时打开多个窗口", self.var_allow_multi)
+
+    # ---- 密码：整窗口编辑密码组 ----
+    def _build_password_page(self, page: ttk.Frame) -> None:
+        ttk.Label(page, text="密码组（passwords.txt）", font=FONT_TITLE).pack(anchor="w")
         ttk.Label(
-            left,
-            text=f"密码文件：{app.settings.password_file}",
-            font=FONT_UI,
-            wraplength=380,
-            justify="left",
-        ).pack(anchor="w")
-        ttk.Label(
-            left,
-            text="一行一个密码；空行与 # 开头的行会被忽略；自动兼容 UTF-8 / GBK。",
-            foreground="#666666",
-            font=FONT_UI,
-            wraplength=380,
-            justify="left",
+            page, text="一行一个密码；# 开头为注释行。改完点右下角「保存」生效。",
+            style="Hint.TLabel", font=FONT_UI,
         ).pack(anchor="w", pady=(2, 4))
-        self.text = ScrolledText(left, height=6, width=40,
-                                   font=("Consolas", 10), wrap="none")
+        self.text = ScrolledText(page, height=14, font=("Consolas", 10), wrap="none")
         self.text.pack(fill="both", expand=True)
         self._reload_text()
 
-        right = ttk.LabelFrame(body, text=" 过滤删除（按哈希） ", padding=6)
-        right.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+    # ---- 过滤：开关 + 灰显输入框 ----
+    def _build_filter_page(self, page: ttk.Frame) -> None:
+        ttk.Label(page, text="过滤删除（按哈希）", font=FONT_TITLE).pack(anchor="w")
+        ttk.Separator(page, orient="horizontal").pack(fill="x", pady=(4, 6))
+        self.chk_filter = ttk.Checkbutton(
+            page,
+            text="开启过滤删除（默认关闭；命中哈希的文件移到回收站）",
+            variable=self.var_filter,
+            command=self._on_filter_toggled,
+        )
+        self.chk_filter.pack(anchor="w", pady=(0, 6))
+
+        right = ttk.LabelFrame(page, text=" 过滤规则（拖文件到这里，或粘贴路径后回车） ", padding=6)
+        right.pack(fill="both", expand=True)
         self.filter_frame = right
         ttk.Label(
             right,
             text="拖文件到这里，或粘贴文件/文件夹路径后按回车：记录它的哈希。",
-            foreground="#666666",
-            font=FONT_UI,
-            wraplength=380,
-            justify="left",
+            style="Hint.TLabel", font=FONT_UI, wraplength=900, justify="left",
         ).pack(anchor="w")
 
         entry_row = ttk.Frame(right)
@@ -2663,21 +3003,21 @@ class SettingsPanel(ttk.Frame):
         list_row = ttk.Frame(right)
         list_row.pack(fill="both", expand=True)
         self.hash_list = tk.Listbox(
-            list_row, height=5, font=("Consolas", 9), activestyle="none",
+            list_row, height=7, font=("Consolas", 9), activestyle="none",
             selectmode="extended", exportselection=False,
+            disabledforeground="#b4b4b4",
         )
         hash_scroll = ttk.Scrollbar(list_row, orient="vertical",
                                     command=self.hash_list.yview)
         self.hash_list.configure(yscrollcommand=hash_scroll.set)
         self.hash_list.pack(side="left", fill="both", expand=True)
         hash_scroll.pack(side="right", fill="y")
-        # 多两条删除途径：Delete 键、右键菜单（防止"点了没反应"的困惑）
         self.hash_list.bind("<Delete>", self._on_hash_delete_key)
         self.hash_list.bind("<Button-3>", self._hash_menu)
 
         hash_buttons = ttk.Frame(right)
         hash_buttons.pack(fill="x", pady=(4, 0))
-        self.lbl_hash_count = ttk.Label(hash_buttons, text="", foreground="#666666",
+        self.lbl_hash_count = ttk.Label(hash_buttons, text="", style="Hint.TLabel",
                                         font=FONT_UI)
         self.lbl_hash_count.pack(side="left")
         ttk.Button(hash_buttons, text="删除选中", width=9,
@@ -2688,60 +3028,121 @@ class SettingsPanel(ttk.Frame):
         self._refresh_hash_list()
         self._apply_filter_visibility()
 
-        # ---- 其它选项（两列排布，省高度）----
-        options = ttk.LabelFrame(self, text=" 其它选项 ", padding=6)
-        options.pack(fill="x", pady=(8, 0))
-        options.columnconfigure(0, weight=1, uniform="optcol")
-        options.columnconfigure(1, weight=1, uniform="optcol")
-        ttk.Checkbutton(options, text="删除压缩包时放进回收站（取消 = 彻底删除）",
-                        variable=self.var_recycle).grid(row=0, column=0, sticky="w")
-        ttk.Checkbutton(options, text="同名文件时覆盖（取消 = 跳过同名）",
-                        variable=self.var_overwrite).grid(row=0, column=1, sticky="w")
-        ttk.Checkbutton(options, text="工具报警告时保留压缩包（更安全）",
-                        variable=self.var_keep_warn).grid(row=1, column=0, sticky="w")
-        ttk.Checkbutton(options, text="拖入新文件时清除旧队列和日志",
-                        variable=self.var_clear_on_drop).grid(row=1, column=1, sticky="w")
+    # ---- 规则：开关 + 灰显输入框 ----
+    def _build_rules_page(self, page: ttk.Frame) -> None:
+        ttk.Label(page, text="优先规则（部位:形式:密码）", font=FONT_TITLE).pack(anchor="w")
+        ttk.Separator(page, orient="horizontal").pack(fill="x", pady=(4, 6))
+        self.chk_priority = ttk.Checkbutton(
+            page,
+            text="启用优先规则",
+            variable=self.var_priority_rules,
+            command=self._on_priority_toggled,
+        )
+        self.chk_priority.pack(anchor="w", pady=(0, 6))
 
-        ttk.Checkbutton(options, text="摊平后保留被摊空的文件夹（默认不保留）",
-                        variable=self.var_keep_shell).grid(
-            row=2, column=0, sticky="w", pady=(2, 0))
-        ttk.Checkbutton(options, text="也解压安装包：.apk .xapk .apks .cab .msi 等（默认跳过）",
-                        variable=self.var_extract_android).grid(
-            row=2, column=1, sticky="w", pady=(2, 0))
-
-        ttk.Checkbutton(options, text="坏包（解压失败）时生成「包名结果.txt」记录原因与密码",
-                        variable=self.var_bad_report).grid(
-            row=3, column=0, columnspan=2, sticky="w", pady=(2, 0))
-
-        ttk.Checkbutton(options,
-                        text="名字相似时用长名字做容器（相似度≥50% 或互相包含，忽略大小写）",
-                        variable=self.var_long_name).grid(
-            row=4, column=0, columnspan=2, sticky="w", pady=(2, 0))
-
-        # ---- 预留：外部工具辅助解包（解除伪装 / 特定加密压缩）----
-        ext_row = ttk.Frame(options)
-        ext_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(4, 0))
-        ttk.Checkbutton(ext_row, text="启用外部工具辅助解包（预留功能，默认关闭）",
-                        variable=self.var_external_tool).pack(side="left")
-        ttk.Button(ext_row, text="外部工具设置…",
-                   command=self._open_external_tool_config).pack(side="right")
-
-        known = app.settings.known_passwords
-        known_row = ttk.Frame(options)
-        known_row.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        self.rules_frame = ttk.LabelFrame(
+            page, text=" 规则编辑区（一行一条：部位:形式:密码；越靠上优先级越高） ", padding=6)
+        self.rules_frame.pack(fill="both", expand=True)
         ttk.Label(
-            known_row,
-            text=f"已记住的成功密码：{len(known)} 个",
-            foreground="#666666",
-            font=FONT_UI,
-        ).pack(side="left")
-        ttk.Button(known_row, text="清除已记住的密码", command=self._clear_known).pack(side="right")
+            self.rules_frame,
+            text="部位：文件名结尾 / 文件名开头 / 文件名包含 / 后缀名 / 文件名 / 全部",
+            style="Hint.TLabel", font=FONT_UI, justify="left",
+        ).pack(anchor="w")
+        ttk.Label(
+            self.rules_frame,
+            text="例：文件名结尾:~:888888　｜　后缀名:zip:123456　｜　# 开头为注释",
+            style="Hint.TLabel", font=FONT_UI, justify="left",
+        ).pack(anchor="w", pady=(2, 0))
+        self.rules_text = ScrolledText(self.rules_frame, height=10,
+                                       font=("Microsoft YaHei UI", 10), wrap="none")
+        self.rules_text.pack(fill="both", expand=True, pady=(4, 0))
+        self._reload_rules_text()
+        self._apply_priority_visibility()
 
-        buttons = ttk.Frame(self)
-        buttons.pack(fill="x", pady=(10, 0))
-        if self.on_close:
-            ttk.Button(buttons, text="收起", command=self.on_close).pack(side="right")
-        ttk.Button(buttons, text="保存", command=self._save).pack(side="right", padx=(0, 8))
+    # ---- 插件 ----
+    def _build_plugins_page(self, page: ttk.Frame) -> None:
+        ttk.Label(page, text="插件", font=FONT_TITLE).pack(anchor="w")
+        ttk.Separator(page, orient="horizontal").pack(fill="x", pady=(4, 6))
+        box = ttk.LabelFrame(page, text=" 插件管理 ", padding=12)
+        box.pack(fill="both", expand=True, pady=(4, 0))
+        ttk.Checkbutton(
+            box, text="启用插件", variable=self.var_plugin,
+            command=self._on_plugin_toggled,
+        ).pack(anchor="w")
+        ttk.Label(box, text="规则见 docs/插件参考标准.md",
+                  style="Hint.TLabel", font=FONT_UI).pack(anchor="w", pady=(4, 0))
+
+        self.plugin_list_frame = ttk.LabelFrame(box, text=" 已扫描插件 ", padding=6)
+        self.plugin_text = ScrolledText(
+            self.plugin_list_frame, height=10, font=("Consolas", 9),
+            state="disabled", wrap="none",
+        )
+        self.plugin_text.pack(fill="both", expand=True)
+        self._apply_plugin_visibility()
+
+    def _on_plugin_toggled(self) -> None:
+        enabled = bool(self.var_plugin.get())
+        self.app.settings.data["plugin_enable"] = enabled
+        self.app.settings.save()
+        self._apply_plugin_visibility()
+        self.app._ensure_restoreab_rule()
+        self.app._load_plugin_password_from_rule()
+        self.app._sync_plugin_side_panel()
+
+    def _apply_plugin_visibility(self) -> None:
+        if bool(self.var_plugin.get()):
+            self.plugin_list_frame.pack(fill="both", expand=True, pady=(8, 0))
+            self._scan_plugins()
+        else:
+            self.plugin_list_frame.pack_forget()
+
+    def _scan_plugins(self) -> None:
+        """扫描 mod 目录，显示插件名称与版本。"""
+        infos = self.app._scan_plugin_infos()
+        lines = [
+            f"{info['path'].name}  ->  {info['manifest'].get('name', '?')} "
+            f"v{info['manifest'].get('version', '?')} "
+            f"[{info['manifest'].get('visibility', '?')}]"
+            for info in infos
+        ]
+        if not lines:
+            lines.append("未发现插件")
+        self.plugin_text.configure(state="normal")
+        self.plugin_text.delete("1.0", "end")
+        self.plugin_text.insert("1.0", "\n".join(lines) + "\n")
+        self.plugin_text.configure(state="disabled")
+        self.app._refresh_plugin_choices()
+
+    # ---- 关于 ----
+    def _build_about_page(self, page: ttk.Frame) -> None:
+        ttk.Label(page, text="关于", font=FONT_TITLE).pack(anchor="w")
+        ttk.Separator(page, orient="horizontal").pack(fill="x", pady=(4, 10))
+
+        ttk.Label(page, text=f"{WINDOW_TITLE} v{APP_VERSION}",
+                  font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w")
+        ttk.Label(page, text="开源地址：", style="Hint.TLabel",
+                  font=FONT_UI).pack(anchor="w", pady=(12, 0))
+        self.lnk_github = ttk.Label(
+            page, text=PROJECT_URL, style="Link.TLabel", cursor="hand2",
+        )
+        self.lnk_github.pack(anchor="w")
+        self.lnk_github.bind("<Button-1>", self._open_project_url)
+
+        box = ttk.LabelFrame(page, text=" 免责声明 ", padding=10)
+        box.pack(fill="x", pady=(18, 0))
+        self.lbl_disclaimer = ttk.Label(
+            box, text=DISCLAIMER, font=FONT_UI, justify="left", wraplength=720)
+        self.lbl_disclaimer.pack(anchor="w")
+
+    def _open_project_url(self, event=None) -> None:  # noqa: ANN001
+        """用系统默认浏览器打开项目开源地址。"""
+        try:
+            opened = webbrowser.open(PROJECT_URL)
+        except Exception:
+            opened = False
+        if not opened:
+            messagebox.showerror("打开失败", f"无法打开默认浏览器，请手动访问：\n{PROJECT_URL}",
+                                 parent=self)
 
     # ---- 日志档位 ----
     def _on_log_mode_changed(self, event=None) -> None:  # noqa: ANN001
@@ -2757,13 +3158,35 @@ class SettingsPanel(ttk.Frame):
         self.app.log(f"过滤删除已{'开启' if enabled else '关闭'}")
 
     def _apply_filter_visibility(self) -> None:
+        """开关关闭时把整个过滤规则输入区灰显（保留布局不隐藏）。"""
         enabled = bool(self.var_filter.get())
-        if enabled:
-            self.body.columnconfigure(1, weight=1, uniform="half")
-            self.filter_frame.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
-        else:
-            self.filter_frame.grid_remove()
-            self.body.columnconfigure(1, weight=0, uniform="")
+        self.filter_frame.configure(style="TLabelframe" if enabled else "Muted.TLabelframe")
+        self._set_children_state(self.filter_frame, enabled)
+
+    def _on_priority_toggled(self) -> None:
+        """优先规则开关：立即保存启用状态并切换编辑区显示。"""
+        enabled = bool(self.var_priority_rules.get())
+        self.app.settings.data["priority_rules"] = enabled
+        self.app.settings.save()
+        self._apply_priority_visibility()
+        self.app.log(f"优先规则已{'开启' if enabled else '关闭'}")
+
+    def _apply_priority_visibility(self) -> None:
+        """开关关闭时把整个规则编辑区灰显（保留布局不隐藏）。"""
+        enabled = bool(self.var_priority_rules.get())
+        self.rules_frame.configure(style="TLabelframe" if enabled else "Muted.TLabelframe")
+        self._set_children_state(self.rules_frame, enabled)
+
+    def _reload_rules_text(self) -> None:
+        """从 priority_rules.txt 读回规则编辑框。"""
+        self.rules_text.delete("1.0", "end")
+        try:
+            self.rules_text.insert(
+                "1.0",
+                self.app.settings.priority_rules_file.read_text(encoding="utf-8-sig"),
+            )
+        except OSError:
+            pass
 
     def _refresh_hash_list(self) -> None:
         self.hash_list.delete(0, "end")
@@ -2921,6 +3344,20 @@ class SettingsPanel(ttk.Frame):
             messagebox.showerror("保存失败", f"无法写入密码文件：\n{exc}", parent=self)
             return
 
+        # 规则文本（和密码组一样直接在面板里编辑）
+        rules_payload = "\n".join(
+            line.rstrip() for line in self.rules_text.get("1.0", "end-1c").splitlines()
+        ).strip("\n")
+        if rules_payload:
+            rules_payload += "\n"
+        try:
+            rpath = self.app.settings.priority_rules_file
+            rpath.parent.mkdir(parents=True, exist_ok=True)
+            rpath.write_text(rules_payload, encoding="utf-8")
+        except OSError as exc:
+            messagebox.showerror("保存失败", f"无法写入规则文件：\n{exc}", parent=self)
+            return
+
         self.app.settings.data["recycle_bin"] = bool(self.var_recycle.get())
         self.app.settings.data["keep_shell"] = bool(self.var_keep_shell.get())
         self.app.settings.data["bad_report"] = bool(self.var_bad_report.get())
@@ -2931,10 +3368,786 @@ class SettingsPanel(ttk.Frame):
         self.app.settings.data["auto_clear_on_drop"] = bool(self.var_clear_on_drop.get())
         self.app.settings.data["external_tool_enable"] = bool(self.var_external_tool.get())
         self.app.settings.data["filter_delete"] = bool(self.var_filter.get())
+        self.app.settings.data["priority_rules"] = bool(self.var_priority_rules.get())
+        self.app.settings.data["name_password"] = bool(self.var_name_password.get())
+        self.app.settings.data["name_password_add"] = bool(self.var_name_password_add.get())
+        self.app.settings.data["allow_multi_instance"] = bool(self.var_allow_multi.get())
+        self.app.settings.data["plugin_enable"] = bool(self.var_plugin.get())
+        self.app._sync_plugin_side_panel()
         self.app.settings.data["log_mode"] = clamp_log_mode(self.cmb_log_mode.current())
         self.app.settings.save()
         self.app.logger.set_mode(self.app.settings.log_mode)
         self.app.log(f"密码组已保存（{len(load_password_file(self.app.settings.password_file))} 个密码）")
+
+
+# ---------------- Windows 文件操作 / 拖出（纯 ctypes）----------------
+_CF_HDROP = 15
+_LAST_DRAG_HRESULT: Optional[int] = None
+
+
+def _win32_clipboard_apis():
+    """返回已正确声明原型的 user32 / kernel32。
+
+    Win64 上 HANDLE 是指针，若用 ctypes 默认的 c_int 返回值会被截断/符号扩展，
+    导致 GlobalLock 返回 NULL、SetClipboardData 失败——这是之前队列复制失效的根因。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = wintypes.LPVOID
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.restype = wintypes.HGLOBAL
+    kernel32.GlobalSize.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalSize.restype = ctypes.c_size_t
+
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = wintypes.HANDLE
+    user32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterClipboardFormatW.restype = wintypes.UINT
+    user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+    user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+    return user32, kernel32
+
+
+def _set_clipboard_files(paths: Sequence[Path], cut: bool = False,
+                         effect: Optional[int] = None) -> bool:
+    if os.name != "nt" or not paths:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32, kernel32 = _win32_clipboard_apis()
+        paths_w = [str(Path(p).resolve()) + "\x00" for p in paths]
+        payload = "".join(paths_w) + "\x00"
+        raw = payload.encode("utf-16-le")
+
+        class DROPFILES(ctypes.Structure):
+            _fields_ = [
+                ("pFiles", wintypes.DWORD),
+                ("pt", wintypes.POINT),
+                ("fNC", wintypes.BOOL),
+                ("fWide", wintypes.BOOL),
+            ]
+
+        df = DROPFILES()
+        df.pFiles = ctypes.sizeof(DROPFILES)
+        df.fWide = 1
+        size = ctypes.sizeof(DROPFILES) + len(raw)
+        hg = kernel32.GlobalAlloc(0x0002, size)  # GMEM_MOVEABLE
+        if not hg:
+            return False
+        ptr = kernel32.GlobalLock(hg)
+        if not ptr:
+            kernel32.GlobalFree(hg)
+            return False
+        ctypes.memmove(ptr, ctypes.byref(df), ctypes.sizeof(df))
+        ctypes.memmove(ctypes.c_void_p(ptr + ctypes.sizeof(df)), raw, len(raw))
+        kernel32.GlobalUnlock(hg)
+
+        if not user32.OpenClipboard(0):
+            kernel32.GlobalFree(hg)
+            return False
+        try:
+            user32.EmptyClipboard()
+            if not user32.SetClipboardData(_CF_HDROP, hg):
+                kernel32.GlobalFree(hg)
+                return False
+            effect_fmt = user32.RegisterClipboardFormatW("Preferred DropEffect")
+            if effect_fmt:
+                drop_effect = effect if effect is not None else (2 if cut else 1)
+                eh = kernel32.GlobalAlloc(0x0002, 4)
+                if eh:
+                    ep = kernel32.GlobalLock(eh)
+                    if ep:
+                        ctypes.memmove(ep, ctypes.byref(wintypes.DWORD(drop_effect)), 4)
+                        kernel32.GlobalUnlock(eh)
+                        user32.SetClipboardData(effect_fmt, eh)
+            return True
+        finally:
+            user32.CloseClipboard()
+    except Exception:
+        return False
+
+
+def _get_clipboard_files() -> List[Path]:
+    if os.name != "nt":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32, kernel32 = _win32_clipboard_apis()
+        if not user32.IsClipboardFormatAvailable(_CF_HDROP):
+            return []
+        if not user32.OpenClipboard(0):
+            return []
+        try:
+            hg = user32.GetClipboardData(_CF_HDROP)
+            if not hg:
+                return []
+            ptr = kernel32.GlobalLock(hg)
+            if not ptr:
+                return []
+            try:
+                class DROPFILES(ctypes.Structure):
+                    _fields_ = [
+                        ("pFiles", wintypes.DWORD),
+                        ("pt", wintypes.POINT),
+                        ("fNC", wintypes.BOOL),
+                        ("fWide", wintypes.BOOL),
+                    ]
+
+                df = ctypes.cast(ptr, ctypes.POINTER(DROPFILES)).contents
+                base = ctypes.cast(ptr, ctypes.c_void_p).value or 0
+                total = kernel32.GlobalSize(hg)
+                raw = ctypes.string_at(base + df.pFiles, max(0, total - df.pFiles))
+            finally:
+                kernel32.GlobalUnlock(hg)
+            text = raw.decode("utf-16-le", "replace")
+            parts = []
+            for part in text.split("\x00"):
+                if part:
+                    parts.append(Path(part))
+                else:
+                    if parts:
+                        break
+            return parts
+        finally:
+            user32.CloseClipboard()
+    except Exception:
+        return []
+
+
+def _clipboard_is_cut() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32, kernel32 = _win32_clipboard_apis()
+        fmt = user32.RegisterClipboardFormatW("Preferred DropEffect")
+        if not fmt or not user32.IsClipboardFormatAvailable(fmt):
+            return False
+        if not user32.OpenClipboard(0):
+            return False
+        try:
+            hg = user32.GetClipboardData(fmt)
+            if not hg:
+                return False
+            ptr = kernel32.GlobalLock(hg)
+            if not ptr:
+                return False
+            effect = ctypes.cast(ptr, ctypes.POINTER(wintypes.DWORD)).contents.value
+            kernel32.GlobalUnlock(hg)
+            return effect == 2
+        finally:
+            user32.CloseClipboard()
+    except Exception:
+        return False
+
+
+def _delete_paths(paths: Sequence[Path], recycle: bool = True) -> Tuple[int, int]:
+    ok = fail = 0
+    for path in paths:
+        try:
+            if recycle and os.name == "nt":
+                import ctypes
+                from ctypes import wintypes
+
+                class SHFILEOPSTRUCTW(ctypes.Structure):
+                    _fields_ = [
+                        ("hwnd", wintypes.HWND),
+                        ("wFunc", wintypes.UINT),
+                        ("pFrom", wintypes.LPCWSTR),
+                        ("pTo", wintypes.LPCWSTR),
+                        ("fFlags", ctypes.c_uint16),
+                        ("fAnyOperationsAborted", wintypes.BOOL),
+                        ("hNameMappings", ctypes.c_void_p),
+                        ("lpszProgressTitle", wintypes.LPCWSTR),
+                    ]
+
+                op = SHFILEOPSTRUCTW()
+                op.hwnd = 0
+                op.wFunc = 3  # FO_DELETE
+                buf = ctypes.create_unicode_buffer(str(path) + "\x00\x00")
+                op.pFrom = ctypes.cast(buf, wintypes.LPCWSTR)
+                op.fFlags = 0x10 | 0x40  # FOF_ALLOWUNDO | FOF_NOCONFIRMATION
+                shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+                shell32.SHFileOperationW.argtypes = [ctypes.POINTER(SHFILEOPSTRUCTW)]
+                shell32.SHFileOperationW.restype = ctypes.c_int
+                res = shell32.SHFileOperationW(ctypes.byref(op))
+                if res == 0 and not op.fAnyOperationsAborted:
+                    ok += 1
+                else:
+                    fail += 1
+            else:
+                if path.is_dir():
+                    shutil.rmtree(path)
+                elif path.exists():
+                    path.unlink()
+                ok += 1
+        except Exception:
+            fail += 1
+    return ok, fail
+
+
+def _show_properties(path: Path) -> bool:
+    if not path.exists():
+        return False
+    try:
+        if os.name == "nt":
+            from ctypes import wintypes
+
+            shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+            shell32.ShellExecuteW.argtypes = [
+                wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int,
+            ]
+            shell32.ShellExecuteW.restype = wintypes.HINSTANCE
+            result = shell32.ShellExecuteW(
+                None, "properties", str(path), None, None, 5)
+            return int(result) > 32
+        return True
+    except Exception:
+        return False
+
+
+class _DropSourceCTypes:
+    """最小 IDropSource 实现，供 SHDoDragDrop 使用。"""
+
+    def __init__(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        self._ref = 1
+        HRESULT = ctypes.c_long
+        ULONG = ctypes.c_ulong
+        DWORD = wintypes.DWORD
+        BOOL = wintypes.BOOL
+        QI = ctypes.WINFUNCTYPE(HRESULT, ctypes.c_void_p,
+                                ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+        ADDREF = ctypes.WINFUNCTYPE(ULONG, ctypes.c_void_p)
+        RELEASE = ctypes.WINFUNCTYPE(ULONG, ctypes.c_void_p)
+        QCD = ctypes.WINFUNCTYPE(HRESULT, ctypes.c_void_p, BOOL, DWORD)
+        GF = ctypes.WINFUNCTYPE(HRESULT, ctypes.c_void_p, DWORD)
+
+        def query_interface(this, riid, ppv):
+            if not ppv:
+                return -2147467261  # E_POINTER
+            ppv[0] = this
+            self._ref += 1
+            return 0
+
+        def add_ref(this):
+            self._ref += 1
+            return self._ref
+
+        def release(this):
+            self._ref -= 1
+            return self._ref
+
+        def query_continue_drag(this, escape, keys):
+            if escape:
+                return 1  # DRAGDROP_S_CANCEL
+            if not (keys & 0x0001):  # MK_LBUTTON
+                return 2  # DRAGDROP_S_DROP
+            return 0
+
+        def give_feedback(this, effect):
+            return 3  # DRAGDROP_S_USEDEFAULTCURSORS
+
+        self._callbacks = (QI(query_interface), ADDREF(add_ref), RELEASE(release),
+                           QCD(query_continue_drag), GF(give_feedback))
+
+        class Vtbl(ctypes.Structure):
+            _fields_ = [
+                ("QueryInterface", QI), ("AddRef", ADDREF), ("Release", RELEASE),
+                ("QueryContinueDrag", QCD), ("GiveFeedback", GF),
+            ]
+
+        self._vtbl = Vtbl(*self._callbacks)
+
+        class Com(ctypes.Structure):
+            _fields_ = [("lpVtbl", ctypes.POINTER(Vtbl))]
+
+        self._com = Com(ctypes.pointer(self._vtbl))
+        self.ptr = ctypes.cast(ctypes.pointer(self._com), ctypes.c_void_p)
+
+
+def _release_com_object(ptr: ctypes.c_void_p) -> None:
+    """释放只实现了 IUnknown 前三个方法的 COM 对象。"""
+    if not ptr:
+        return
+    try:
+        import ctypes
+
+        vtable = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        release_proto = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
+        release = release_proto(vtable[2])
+        release(ptr)
+    except Exception:
+        pass
+
+
+def _shell_drag_data(paths: Sequence[Path]):
+    """用 Shell PIDL 建 IDataObject，拖放影像与资源管理器一致。"""
+    import ctypes
+    from ctypes import wintypes
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    iid_idataobject = GUID(0x0000010E, 0, 0,
+                           (0xC0, 0, 0, 0, 0, 0, 0, 0x46))
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.ILCreateFromPathW.argtypes = [wintypes.LPCWSTR]
+    shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+    shell32.ILFree.argtypes = [ctypes.c_void_p]
+    shell32.ILFree.restype = None
+    shell32.SHCreateDataObject.argtypes = [
+        ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p),
+    ]
+    shell32.SHCreateDataObject.restype = ctypes.c_long
+
+    pidls = []
+    try:
+        for path in paths:
+            pidl = shell32.ILCreateFromPathW(str(Path(path).resolve()))
+            if pidl:
+                pidls.append(pidl)
+        if not pidls:
+            return None, shell32
+        array = (ctypes.c_void_p * len(pidls))(*pidls)
+        data = ctypes.c_void_p()
+        hr = shell32.SHCreateDataObject(
+            None, len(pidls), array, None,
+            ctypes.byref(iid_idataobject), ctypes.byref(data),
+        )
+        if hr != 0 or not data:
+            return None, shell32
+        return data, shell32
+    finally:
+        for pidl in pidls:
+            shell32.ILFree(pidl)
+
+
+def _top_level_hwnd(root: tk.Misc) -> int:
+    """取 Tk 窗口的顶层 HWND（winfo_id 是子窗口，Shell 拖放需要顶层窗口）。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.GetParent.restype = wintypes.HWND
+        child = int(root.winfo_id())
+        parent = int(user32.GetParent(child) or 0)
+        return parent or child
+    except Exception:
+        try:
+            return int(root.winfo_id())
+        except Exception:
+            return 0
+
+
+def _drag_out_files(hwnd: int, paths: Sequence[Path]) -> bool:
+    global _LAST_DRAG_HRESULT
+    _LAST_DRAG_HRESULT = None
+    if os.name != "nt" or not paths:
+        return False
+    # 始终写一份剪贴板，拖动失败时用户仍能 Ctrl+V 粘贴
+    _set_clipboard_files(paths, effect=7)
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+        ole32.OleInitialize.argtypes = [ctypes.c_void_p]
+        ole32.OleInitialize.restype = ctypes.c_long
+        ole32.OleUninitialize.argtypes = []
+        ole32.OleUninitialize.restype = None
+
+        com_init = ole32.OleInitialize(None)
+        data, shell32 = _shell_drag_data(paths)
+        if not data:
+            # 兜底：仍用剪贴板 IDataObject，至少保证基本拖放可用
+            if not _set_clipboard_files(paths, effect=7):
+                if com_init >= 0:
+                    ole32.OleUninitialize()
+                return False
+            ole32.OleGetClipboard.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+            ole32.OleGetClipboard.restype = ctypes.c_long
+            data = ctypes.c_void_p()
+            if ole32.OleGetClipboard(ctypes.byref(data)) != 0:
+                if com_init >= 0:
+                    ole32.OleUninitialize()
+                return False
+        try:
+            shell32.SHDoDragDrop.argtypes = [
+                wintypes.HWND, ctypes.c_void_p, ctypes.c_void_p,
+                wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+            ]
+            shell32.SHDoDragDrop.restype = ctypes.c_long
+            source = _DropSourceCTypes()
+            effect = wintypes.DWORD(7)  # COPY | MOVE | LINK
+            hr = shell32.SHDoDragDrop(ctypes.c_void_p(hwnd), data, source.ptr, 7,
+                                      ctypes.byref(effect))
+            _LAST_DRAG_HRESULT = int(hr) & 0xffffffff
+            return hr >= 0
+        finally:
+            _release_com_object(data)
+            if com_init >= 0:
+                ole32.OleUninitialize()
+    except Exception:
+        return False
+
+
+class CanvasTreeView(tk.Canvas):
+    """轻量 Canvas 版队列：水印画在最底层，行文字画在上面。"""
+
+    def __init__(self, master: tk.Misc, **kwargs) -> None:
+        super().__init__(master, highlightthickness=0, bd=0, bg="#ffffff", **kwargs)
+        self.configure(takefocus=1)
+        self._columns: List[str] = []
+        self._heads: dict = {}
+        self._widths: dict = {}
+        self._anchors: dict = {}
+        self._items: List[str] = []
+        self._data: dict = {}
+        self._selection: set = set()
+        self._last_index: int | None = None
+        self._yscroll = None
+        self._offset = 0
+        self._row_h = 22
+        self._header_h = 26
+        self._tag_colors: dict = {}
+        self._watermark_text = WATERMARK
+        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<MouseWheel>", self._on_wheel)
+
+    # ---- Treeview-compatible API ----
+    def heading(self, column: str, text: str = "") -> None:
+        self._heads[column] = text
+
+    def column(self, column: str, width: int = 100, anchor: str = "w") -> None:
+        if column not in self._columns:
+            self._columns.append(column)
+        self._widths[column] = width
+        self._anchors[column] = anchor
+
+    def configure(self, **kwargs) -> None:
+        if "yscrollcommand" in kwargs:
+            self._yscroll = kwargs["yscrollcommand"]
+        for key, value in kwargs.items():
+            if key != "yscrollcommand":
+                try:
+                    super().configure(**{key: value})
+                except tk.TclError:
+                    pass
+
+    def tag_configure(self, tag: str, **kwargs) -> None:
+        if "foreground" in kwargs:
+            self._tag_colors[tag] = kwargs["foreground"]
+
+    def insert(self, parent: str, index: str, iid: str,
+               values=(), tags=()) -> None:
+        self._items.append(iid)
+        self._data[iid] = {"values": tuple(values), "tags": tuple(tags)}
+        self._draw()
+
+    def delete(self, iid: str) -> None:
+        if iid not in self._data:
+            return
+        self._items = [x for x in self._items if x != iid]
+        self._data.pop(iid, None)
+        self._selection.discard(iid)
+        if self._last_index is not None and self._last_index >= len(self._items):
+            self._last_index = max(0, len(self._items) - 1)
+        self._draw()
+
+    def exists(self, iid: str) -> bool:
+        return iid in self._data
+
+    def get_children(self):
+        return tuple(self._items)
+
+    def item(self, iid: str, option: str = "", **kwargs):
+        if iid not in self._data:
+            return "" if option else None
+        if kwargs:
+            for key in ("values", "tags"):
+                if key in kwargs:
+                    self._data[iid][key] = tuple(kwargs[key])
+            self._draw()
+            return None
+        return self._data[iid].get(option)
+
+    def selection_set(self, iid: str) -> None:
+        self._selection = {iid} if iid in self._data else set()
+        self._draw()
+
+    def selection_get(self):
+        return tuple(i for i in self._items if i in self._selection)
+
+    def selection_add(self, iid: str) -> None:
+        if iid in self._data:
+            self._selection.add(iid)
+            self._draw()
+
+    def selection_remove(self, iid: str) -> None:
+        self._selection.discard(iid)
+        self._draw()
+
+    def selection_toggle(self, iid: str) -> None:
+        if iid in self._selection:
+            self.selection_remove(iid)
+        else:
+            self.selection_add(iid)
+
+    def select_all(self) -> None:
+        self._selection = set(self._items)
+        self._draw()
+
+    def index_of(self, iid: str) -> int:
+        try:
+            return self._items.index(iid)
+        except ValueError:
+            return -1
+
+    def row_at(self, index: int) -> str:
+        return self._items[index] if 0 <= index < len(self._items) else ""
+
+    def select_range(self, anchor: str, target: str) -> None:
+        a, b = self.index_of(anchor), self.index_of(target)
+        if a < 0 or b < 0:
+            return
+        for iid in self._items[min(a, b):max(a, b) + 1]:
+            self._selection.add(iid)
+        self._draw()
+
+    def identify_row(self, y: int) -> str:
+        if y < self._header_h:
+            return ""
+        idx = int((y - self._header_h) / self._row_h) + self._offset
+        return self._items[idx] if 0 <= idx < len(self._items) else ""
+
+    def yview(self, *args) -> None:
+        if not args:
+            return
+        if args[0] == "moveto":
+            frac = max(0.0, min(1.0, float(args[1])))
+            self._offset = int(frac * max(0, len(self._items) - 1))
+        elif args[0] == "scroll" and len(args) >= 2:
+            self._offset = max(0, self._offset + int(args[1]))
+        self._draw()
+
+    def _on_wheel(self, event) -> None:  # noqa: ANN001
+        self.yview("scroll", -1 if event.delta > 0 else 1)
+        if self._yscroll:
+            total = max(1, len(self._items))
+            top = self._offset / total
+            bottom = min(1.0, (self._offset + self._visible_count()) / total)
+            self._yscroll(top, bottom)
+
+    def _visible_count(self) -> int:
+        return max(1, int((self.winfo_height() - self._header_h) / self._row_h))
+
+    def _draw(self) -> None:
+        tk.Canvas.delete(self, "all")
+        w, h = self.winfo_width(), self.winfo_height()
+        if w <= 2 or h <= 2:
+            return
+        # 最底层：淡灰背景水印
+        self.create_text(w / 2, h / 2, text=self._watermark_text,
+                         font=("Microsoft YaHei UI", 16, "bold"),
+                         fill="#d8d8d8", anchor="center", tags=("watermark",))
+        self.tag_lower("watermark")
+
+        x = 0
+        for col in self._columns:
+            width = self._widths.get(col, 100)
+            self.create_text(x + 6, 5, text=self._heads.get(col, col),
+                             anchor="nw", font=("Microsoft YaHei UI", 9, "bold"),
+                             fill="#333333")
+            x += width
+
+        start = max(0, min(self._offset, max(0, len(self._items) - 1)))
+        end = min(len(self._items), start + self._visible_count() + 1)
+        for row, iid in enumerate(self._items[start:end]):
+            y = self._header_h + row * self._row_h
+            info = self._data[iid]
+            color = "#222222"
+            for tag in info["tags"]:
+                if tag in self._tag_colors:
+                    color = self._tag_colors[tag]
+                    break
+            if iid in self._selection:
+                self.create_rectangle(0, y, w, y + self._row_h,
+                                      outline="#2f6fd0", fill="")
+            x = 0
+            for index, col in enumerate(self._columns):
+                width = self._widths.get(col, 100)
+                values = info["values"]
+                text = str(values[index]) if index < len(values) else ""
+                self.create_text(x + 6, y + 3, text=text, anchor="nw",
+                                 font=FONT_UI, fill=color)
+                x += width
+        if self._yscroll:
+            total = max(1, len(self._items))
+            top = self._offset / total
+            bottom = min(1.0, (self._offset + self._visible_count()) / total)
+            self._yscroll(top, bottom)
+
+
+class CanvasLogView(ttk.Frame):
+    """轻量 Canvas 版日志：水印在最底层，日志文字在上层。"""
+
+    def __init__(self, master: tk.Misc, height: int = 10, **kwargs) -> None:
+        super().__init__(master)
+        self._canvas = tk.Canvas(self, highlightthickness=0, bd=0, bg="#ffffff",
+                                 height=height * 16)
+        self._scroll = ttk.Scrollbar(self, orient="vertical",
+                                     command=self.yview)
+        self._canvas.pack(side="left", fill="both", expand=True)
+        self._scroll.pack(side="right", fill="y")
+        self._canvas.configure(yscrollcommand=self._scroll.set)
+        self._lines: List[str] = []
+        self._tags: List[str] = []
+        self._tag_colors: dict = {}
+        self._state = "normal"
+        self._offset = 0
+        self._watermark_text = WATERMARK
+        self._canvas.bind("<Configure>", lambda _e: self._draw())
+        self._canvas.bind("<MouseWheel>", self._on_wheel)
+
+    def tag_configure(self, tag: str, **kwargs) -> None:
+        if "foreground" in kwargs:
+            self._tag_colors[tag] = kwargs["foreground"]
+
+    def configure(self, **kwargs) -> None:
+        if "state" in kwargs:
+            self._state = str(kwargs["state"])
+        for key, value in kwargs.items():
+            if key != "state":
+                try:
+                    super().configure(**{key: value})
+                except tk.TclError:
+                    pass
+
+    def cget(self, key: str):
+        if key == "state":
+            return self._state
+        return super().cget(key)
+
+    def insert(self, index: str, text: str, tag: str | None = None) -> None:
+        if self._state == "disabled":
+            return
+        lines = str(text).splitlines()
+        if not lines and text:
+            lines = [str(text)]
+        if index.startswith("1."):
+            pos = max(0, int(index.split(".")[0]) - 1)
+            self._lines[pos:pos] = lines
+            self._tags[pos:pos] = [tag or ""] * len(lines)
+        else:
+            self._lines.extend(lines)
+            self._tags.extend([tag or ""] * len(lines))
+        self._draw()
+
+    def delete(self, start: str, end: str) -> None:
+        if start == "1.0" and end == "end":
+            self._lines.clear()
+            self._tags.clear()
+            self._offset = 0
+            self._draw()
+
+    def get(self, start: str, end: str) -> str:
+        s_line, _s_col = self._parse_index(start)
+        e_line, e_col = self._parse_index(end)
+        if not self._lines:
+            return ""
+        e_line = min(e_line, len(self._lines) - 1)
+        parts = list(self._lines[s_line:e_line + 1])
+        if not parts:
+            return ""
+        if e_col >= 0 and e_line < len(self._lines):
+            parts[-1] = parts[-1][:e_col]
+        return "\n".join(parts)
+
+    def _parse_index(self, index: str):
+        if index == "end":
+            return len(self._lines), -1
+        if index == "end-1c":
+            return len(self._lines) - 1, -1
+        try:
+            line_s, col_s = index.split(".")
+            return max(0, int(line_s) - 1), int(col_s)
+        except (ValueError, AttributeError):
+            return 0, 0
+
+    def see(self, index: str) -> None:
+        self._offset = max(0, len(self._lines) - self._visible_count() + 1)
+        self._draw()
+
+    def yview(self, *args) -> None:
+        if not args:
+            return
+        if args[0] == "moveto":
+            frac = max(0.0, min(1.0, float(args[1])))
+            self._offset = int(frac * max(0, len(self._lines)))
+        elif args[0] == "scroll" and len(args) >= 2:
+            self._offset = max(0, self._offset + int(args[1]))
+        self._draw()
+
+    def _on_wheel(self, event) -> None:  # noqa: ANN001
+        self.yview("scroll", -1 if event.delta > 0 else 1)
+
+    def _visible_count(self) -> int:
+        return max(1, int(self._canvas.winfo_height() / 16))
+
+    def _draw(self) -> None:
+        c = self._canvas
+        c.delete("all")
+        w, h = c.winfo_width(), c.winfo_height()
+        if w <= 2 or h <= 2:
+            return
+        c.create_text(w / 2, h / 2, text=self._watermark_text,
+                      font=("Microsoft YaHei UI", 12, "bold"),
+                      fill="#d8d8d8", anchor="center", tags=("watermark",))
+        c.tag_lower("watermark")
+        start = max(0, min(self._offset, max(0, len(self._lines) - 1)))
+        end = min(len(self._lines), start + self._visible_count() + 1)
+        for row, line in enumerate(self._lines[start:end]):
+            c.create_text(6, row * 16 + 2, text=line, anchor="nw",
+                          font=("Consolas", 9), fill="#222222")
+        total = max(1, len(self._lines))
+        top = self._offset / total
+        bottom = min(1.0, (self._offset + self._visible_count()) / total)
+        self._scroll.set(top, bottom)
 
 
 class App:
@@ -2945,6 +4158,7 @@ class App:
         self.settings = settings if settings is not None else SettingsStore()
         self.logger = RunLogger(self.settings.dir, self.settings.log_mode)
         self.engine = build_engine(self.settings)
+        self._ensure_restoreab_rule()
 
         self.queue_q: "queue.Queue[Tuple[str, Path, List[Path], str]]" = queue.Queue()
         self.ui_q: "queue.Queue[tuple]" = queue.Queue()
@@ -2988,13 +4202,17 @@ class App:
         )
 
         self._build_ui()
-        self.filedrop = WindowsFileDrop(self._on_files_dropped, self._on_empty_drop)
+        self.filedrop = WindowsFileDrop(
+            self._on_files_dropped, self._on_empty_drop,
+            on_activate=self._on_activate_request,
+        )
         self.dnd_ok = self.filedrop.install(self.root)
         self._bind_dnd()
 
         self.worker = threading.Thread(target=self._worker_loop, name="unzip-worker", daemon=True)
         self.worker.start()
         self.root.after(80, self._pump_ui)
+        self.root.after(800, self._periodic_plugin_refresh)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self.log(f"{WINDOW_TITLE} v{APP_VERSION}")
@@ -3009,6 +4227,628 @@ class App:
                      "RAR / 加密 7z / 分卷可能无法解压。")
         self.log(f"运行日志：{self.logger.mode_text}")
 
+
+    # ---------------- 右侧插件面板 ----------------
+    def _build_plugin_side_panel(self, root: tk.Tk) -> None:
+        self._plugin_side_visible = False
+        self._plugin_side_collapsed = False
+        self.plugin_pages: dict = {}
+        self._plugin_processing: set = set()
+        self.current_plugin_page = "默认"
+        self.plugin_side = ttk.Frame(root, width=320, padding=(6, 6))
+        self.plugin_side_content = ttk.Frame(self.plugin_side)
+        self.plugin_side_collapsed = ttk.Frame(self.plugin_side)
+
+        head = ttk.Frame(self.plugin_side_content)
+        head.pack(fill="x")
+        self.plugin_title_label = ttk.Label(head, text="插件面板", font=FONT_TITLE)
+        self.plugin_title_label.pack(side="left")
+        ttk.Button(head, text="◀ 收起", width=7,
+                   command=self._toggle_plugin_side_collapse).pack(side="right")
+
+        ttk.Label(self.plugin_side_content, text="使用插件：",
+                  font=FONT_UI).pack(anchor="w", pady=(10, 2))
+        self.cmb_plugin_select = ttk.Combobox(
+            self.plugin_side_content, values=("默认",), state="readonly")
+        self.cmb_plugin_select.current(0)
+        self.cmb_plugin_select.pack(fill="x")
+        self.cmb_plugin_select.bind("<<ComboboxSelected>>", self._on_plugin_page_changed)
+
+        self.plugin_pages_container = ttk.Frame(self.plugin_side_content)
+        self.plugin_pages_container.pack(fill="both", expand=True, pady=(8, 0))
+
+        ttk.Button(self.plugin_side_collapsed, text="插件 ▶",
+                   command=self._toggle_plugin_side_collapse).pack(fill="y", expand=True)
+
+        self._build_default_plugin_page()
+        self.plugin_side_content.pack(fill="both", expand=True)
+        self.plugin_side.pack_propagate(False)
+        self._sync_plugin_side_panel()
+
+    def _build_default_plugin_page(self) -> None:
+        page = ttk.Frame(self.plugin_pages_container)
+        ttk.Label(page, text="失败 / 跳过：", font=FONT_UI).pack(anchor="w")
+        text = ScrolledText(page, width=32, height=12, font=("Consolas", 9), wrap="word")
+        text.pack(fill="both", expand=True)
+        text.configure(state="disabled")
+        self.plugin_failed_text = text
+        self.plugin_pages["默认"] = {
+            "frame": page, "kind": "default", "text": text}
+
+    def _rebuild_plugin_pages(self) -> None:
+        for name, page in list(self.plugin_pages.items()):
+            if name == "默认":
+                continue
+            page["frame"].destroy()
+            self.plugin_pages.pop(name, None)
+        for info in self._scan_plugin_infos():
+            name = info["manifest"].get("name", info["path"].stem)
+            ident = str(info["manifest"].get("id", "")).lower()
+            kind = "restoreab" if "restoreab" in ident else (
+                "apate" if "apate" in ident else "generic")
+            page = ttk.Frame(self.plugin_pages_container)
+            ctx: dict = {"frame": page, "kind": kind, "plugin": name,
+                         "row_info": {}, "processing": False, "paused": False,
+                         "stop": False, "done": set()}
+            if kind == "restoreab":
+                ttk.Label(page, text="restoreab 密码：", font=FONT_UI).pack(anchor="w")
+                self.var_plugin_password = tk.StringVar(value="")
+                self.ent_plugin_password = ttk.Entry(
+                    page, textvariable=self.var_plugin_password, show="")
+                self.ent_plugin_password.pack(fill="x")
+                self.var_plugin_password.trace_add("write", self._on_plugin_password_changed)
+                self._load_plugin_password_from_rule()
+            elif kind == "apate":
+                ttk.Label(page, text="解除方式：", font=FONT_UI).pack(anchor="w")
+                self.apate_mode_var = tk.StringVar(value="复制体一键解除")
+                ttk.Combobox(
+                    page, values=("复制体一键解除", "正常解除一次"),
+                    state="readonly", textvariable=self.apate_mode_var,
+                ).pack(fill="x")
+            ttk.Label(page, text="插件队列（拖入文件）：", font=FONT_UI).pack(
+                anchor="w", pady=(8, 2))
+            tree = CanvasTreeView(page, height=7)
+            tree.heading("name", text="文件")
+            tree.heading("status", text="状态")
+            tree.heading("detail", text="说明")
+            tree.column("name", width=150, anchor="w")
+            tree.column("status", width=60, anchor="center")
+            tree.column("detail", width=110, anchor="w")
+            scroll = ttk.Scrollbar(page, orient="vertical", command=tree.yview)
+            tree.configure(yscrollcommand=scroll.set)
+            tree.pack(side="left", fill="both", expand=True)
+            scroll.pack(side="right", fill="y")
+            ctx["tree"] = tree
+            bind_map = (
+                ("<Button-1>", self._on_queue_button1),
+                ("<B1-Motion>", self._on_queue_motion),
+                ("<ButtonRelease-1>", self._on_queue_button_release),
+                ("<Double-1>", self._on_queue_double_click),
+                ("<Button-3>", self._on_queue_right_click),
+                ("<Control-a>", self._on_queue_select_all),
+                ("<Control-c>", self._on_queue_copy),
+                ("<Control-x>", self._on_queue_cut),
+                ("<Control-v>", self._on_queue_paste),
+                ("<Delete>", self._on_queue_delete_key),
+            )
+            for seq, handler in bind_map:
+                tree.bind(seq, lambda e, h=handler, n=name: self._plugin_event(n, h, e))
+            buttons = ttk.Frame(page)
+            buttons.pack(fill="x", pady=(4, 0))
+            toggle_btn = ttk.Button(
+                buttons, text="开始", width=12,
+                command=lambda n=name: self._toggle_plugin_queue(n))
+            toggle_btn.pack(side="left")
+            ctx["toggle_btn"] = toggle_btn
+            ttk.Button(buttons, text="清空队列", width=10,
+                       command=lambda n=name: self._clear_plugin_queue(n)).pack(side="right")
+            ttk.Label(page, text="插件日志：", font=FONT_UI).pack(anchor="w", pady=(8, 2))
+            log_view = CanvasLogView(page, height=6)
+            log_view.configure(state="disabled")
+            log_view.pack(fill="both", expand=True)
+            ctx["log_view"] = log_view
+            self.plugin_pages[name] = ctx
+
+    def _on_plugin_page_changed(self, event=None) -> None:  # noqa: ANN001
+        name = self.cmb_plugin_select.get() or "默认"
+        for page_name, ctx in self.plugin_pages.items():
+            if page_name == name:
+                ctx["frame"].pack(fill="both", expand=True)
+            else:
+                ctx["frame"].pack_forget()
+        self.current_plugin_page = name
+
+    def _plugin_event(self, name: str, handler, event):  # noqa: ANN001
+        ctx = self.plugin_pages.get(name)
+        if not ctx:
+            return None
+        saved = (self.tree, self._row_info, self.log_view)
+        try:
+            self.tree = ctx["tree"]
+            self._row_info = ctx["row_info"]
+            self.log_view = ctx["log_view"]
+            self.tree.focus_set()
+            return handler(event)
+        finally:
+            self.tree, self._row_info, self.log_view = saved
+
+    def _plugin_log(self, name: str, text: str) -> None:
+        ctx = self.plugin_pages.get(name)
+        if not ctx:
+            return
+        log_view = ctx["log_view"]
+        stamp = time.strftime("%H:%M:%S")
+        log_view.configure(state="normal")
+        for line in str(text).splitlines() or [""]:
+            log_view.insert("end", f"[{stamp}] {line}\n")
+        log_view.see("end")
+        log_view.configure(state="disabled")
+
+    def _sync_plugin_side_panel(self) -> None:
+        enabled = bool(self.settings.data.get("plugin_enable", False))
+        if enabled and not getattr(self, "_ball_mode", False):
+            if not self.plugin_side.winfo_manager():
+                self.plugin_side.pack(side="right", fill="y")
+            self._plugin_side_visible = True
+            self._refresh_plugin_choices()
+            self._refresh_failed_list()
+        else:
+            self.plugin_side.pack_forget()
+            self._plugin_side_visible = False
+
+    def _toggle_plugin_side_collapse(self) -> None:
+        self._plugin_side_collapsed = not self._plugin_side_collapsed
+        self.plugin_side_content.pack_forget()
+        self.plugin_side_collapsed.pack_forget()
+        if self._plugin_side_collapsed:
+            self.plugin_side.configure(width=36)
+            self.plugin_side_collapsed.pack(fill="both", expand=True)
+        else:
+            self.plugin_side.configure(width=300)
+            self.plugin_side_content.pack(fill="both", expand=True)
+
+    def _scan_plugin_infos(self) -> List[dict]:
+        infos: List[dict] = []
+        mod_dir = Path(self.settings.dir) / "mod"
+        if not mod_dir.is_dir():
+            return infos
+        for path in sorted(mod_dir.iterdir(), key=lambda p: p.name.lower()):
+            manifest = None
+            try:
+                if path.is_dir():
+                    mpath = path / "plugin.json"
+                    if mpath.is_file():
+                        manifest = json.loads(mpath.read_text(encoding="utf-8-sig"))
+                elif path.suffix.lower() == ".zip":
+                    with zipfile.ZipFile(path) as zf:
+                        for name in zf.namelist():
+                            if name.lower().endswith("plugin.json"):
+                                manifest = json.loads(zf.read(name).decode("utf-8-sig"))
+                                break
+            except (OSError, ValueError, zipfile.BadZipFile):
+                manifest = None
+            if isinstance(manifest, dict):
+                infos.append({"path": path, "manifest": manifest})
+        return infos
+
+    def _refresh_plugin_choices(self) -> None:
+        if not getattr(self, "cmb_plugin_select", None):
+            return
+        names = ["默认"] + [i["manifest"].get("name", i["path"].stem)
+                           for i in self._scan_plugin_infos()]
+        self.cmb_plugin_select.configure(values=tuple(names))
+        if self.cmb_plugin_select.current() < 0 or self.cmb_plugin_select.current() >= len(names):
+            self.cmb_plugin_select.current(0)
+        self._rebuild_plugin_pages()
+        self._on_plugin_page_changed()
+
+    def _refresh_failed_list(self) -> None:
+        if not getattr(self, "plugin_failed_text", None) or not getattr(self, "tree", None):
+            return
+        rows = []
+        for iid in self.tree.get_children():
+            values = self.tree.item(iid, "values")
+            if len(values) >= 2 and values[1] in ("失败", "跳过", "已取消"):
+                detail = values[2] if len(values) > 2 else ""
+                rows.append(f"{values[0]}  [{values[1]}]  {detail}")
+        text = "\n".join(rows) if rows else "无"
+        self.plugin_failed_text.configure(state="normal")
+        self.plugin_failed_text.delete("1.0", "end")
+        self.plugin_failed_text.insert("1.0", text)
+        self.plugin_failed_text.configure(state="disabled")
+
+    # ---- 插件队列（拖入插件面板）----
+    def _plugin_candidate_passwords(self, source: Path) -> List[str]:
+        result: List[str] = []
+        plugin_pwd = getattr(self, "var_plugin_password", None)
+        if plugin_pwd is not None and plugin_pwd.get():
+            result.append(plugin_pwd.get())
+        priority = []
+        try:
+            for cond, pwd in load_priority_rules(self.settings.priority_rules_file):
+                if cond.endswith(":restoreab") or "restoreab" in cond:
+                    priority.append(pwd)
+        except OSError:
+            pass
+        normal = build_candidates(
+            load_password_file(self.settings.password_file),
+            self.settings.known_passwords,
+            priority,
+        )
+        for pwd in normal:
+            if pwd not in result:
+                result.append(pwd)
+        return result
+
+    def _plugin_archive_result(self, name: str, source: Path,
+                               restored: Path, workdir: str) -> None:
+        folder = source.parent / f"{source.stem}_解压"
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / restored.name
+        if restored.resolve() != target.resolve():
+            shutil.move(str(restored), str(target))
+        shutil.rmtree(workdir, ignore_errors=True)
+        self.ui_q.put(("plugin_log", name, f"已还原为压缩包：{target}"))
+        self.ui_q.put(("add_plugin_archive", str(target)))
+
+    def _plugin_nonarchive_result(self, name: str, source: Path,
+                                  restored: Path, workdir: str) -> None:
+        folder = source.parent / source.stem
+        folder.mkdir(parents=True, exist_ok=True)
+        dest_src = folder / source.name
+        if source.resolve() != dest_src.resolve() and source.exists():
+            shutil.move(str(source), str(dest_src))
+        dest_restored = folder / f"解除_{source.stem}{restored.suffix or '.bin'}"
+        shutil.move(str(restored), str(dest_restored))
+        shutil.rmtree(workdir, ignore_errors=True)
+        self.ui_q.put(("plugin_log", name,
+                       f"解除结果不是压缩包，已与源文件一起放入：{folder}"))
+
+    def _run_apate_flow(self, name: str, plugin: str, source: Path, iid: str) -> None:
+        ctx = self.plugin_pages.get(name, {})
+        mode = getattr(self, "apate_mode_var", None)
+        loop = bool(mode and mode.get() == "复制体一键解除")
+        current = source
+        max_rounds = 5 if loop else 1
+        revealed = False
+        for _round in range(max_rounds):
+            result = self._run_plugin_on_copy(plugin, current, "")
+            workdir = result.get("workdir", "")
+            if not result.get("ok"):
+                shutil.rmtree(workdir, ignore_errors=True)
+                self.ui_q.put(("plugin_log", name,
+                               f"解除失败：{source.name} - {result.get('error', '')}"))
+                self.ui_q.put(("plugin_row_status", name, iid, "跳过", "解除失败"))
+                return
+            restored = Path(result.get("output", ""))
+            if not restored.is_file():
+                shutil.rmtree(workdir, ignore_errors=True)
+                continue
+            revealed = True
+            if header_is_archive(restored):
+                self._plugin_archive_result(name, source, restored, workdir)
+                self.ui_q.put(("plugin_row_status", name, iid, "成功", "已还原并解压"))
+                return
+            if loop and _round < max_rounds - 1:
+                current = restored
+                continue
+            self._plugin_nonarchive_result(name, source, restored, workdir)
+            self.ui_q.put(("plugin_row_status", name, iid, "跳过", "非压缩包"))
+            return
+        if not revealed:
+            self.ui_q.put(("plugin_log", name, f"跳过：{source.name}（最多 5 次仍未解除）"))
+            self.ui_q.put(("plugin_row_status", name, iid, "跳过", "解除次数用尽"))
+
+    def _set_plugin_button(self, name: str, text: str) -> None:
+        ctx = self.plugin_pages.get(name)
+        btn = ctx.get("toggle_btn") if ctx else None
+        if btn is not None and btn.winfo_exists():
+            btn.configure(text=text)
+
+    def _add_plugin_queue(self, paths: List[str]) -> None:
+        name = self.cmb_plugin_select.get()
+        ctx = self.plugin_pages.get(name)
+        if not ctx or ctx.get("kind") == "default":
+            self.log("插件队列：请先在下拉框选择具体插件，再拖入文件")
+            return
+        tree = ctx["tree"]
+        added = 0
+        for path, _mode in self._expand_dropped(paths):
+            iid = f"p{time.time_ns()}_{added}"
+            tree.insert("", "end", iid=iid, values=(path.name, "排队中", ""))
+            ctx["row_info"][iid] = {"src": path, "output": None, "status": "pending"}
+            added += 1
+        if added:
+            self._plugin_log(name, f"已加入插件队列：{added} 个文件")
+            self._process_plugin_queue(name)  # 拖入后默认直接开始
+
+    def _clear_plugin_queue(self, name: str | None = None) -> None:
+        name = name or self.cmb_plugin_select.get()
+        ctx = self.plugin_pages.get(name)
+        if not ctx or "tree" not in ctx:
+            return
+        ctx["stop"] = True
+        ctx["paused"] = False
+        for iid in ctx["tree"].get_children():
+            ctx["tree"].delete(iid)
+        ctx["row_info"].clear()
+        ctx["done"].clear()
+        self._set_plugin_button(name, "开始")
+        self._plugin_log(name, "队列已清空")
+
+    def _toggle_plugin_queue(self, name: str | None = None) -> None:
+        name = name or self.cmb_plugin_select.get()
+        ctx = self.plugin_pages.get(name)
+        if not ctx or "tree" not in ctx:
+            return
+        if not ctx.get("processing"):
+            self._process_plugin_queue(name)
+        elif not ctx.get("paused"):
+            ctx["paused"] = True
+            self._set_plugin_button(name, "继续")
+            self._plugin_log(name, "已暂停（当前文件处理完后停下）")
+        else:
+            ctx["paused"] = False
+            self._set_plugin_button(name, "暂停")
+            self._plugin_log(name, "已继续")
+
+    def _process_plugin_queue(self, name: str | None = None) -> None:
+        name = name or self.cmb_plugin_select.get()
+        ctx = self.plugin_pages.get(name)
+        if not ctx or "tree" not in ctx or ctx.get("processing"):
+            return
+        if not ctx["tree"].get_children():
+            return
+        ctx["processing"] = True
+        ctx["paused"] = False
+        ctx["stop"] = False
+        ctx["done"] = set()
+        self._set_plugin_button(name, "暂停")
+
+        def worker() -> None:
+            try:
+                while not ctx.get("stop"):
+                    while ctx.get("paused") and not ctx.get("stop"):
+                        time.sleep(0.1)
+                    if ctx.get("stop"):
+                        break
+                    pending = [iid for iid in ctx["tree"].get_children()
+                               if iid not in ctx["done"]]
+                    if not pending:
+                        break
+                    iid = pending[0]
+                    info = ctx["row_info"].get(iid)
+                    if not info:
+                        ctx["done"].add(iid)
+                        continue
+                    source = info["src"]
+                    self.ui_q.put(("plugin_log", name, f"处理：{source.name}"))
+                    if ctx.get("kind") == "restoreab":
+                        succeeded = False
+                        for pwd in self._plugin_candidate_passwords(source):
+                            result = self._run_plugin_on_copy(
+                                ctx["plugin"], source, pwd)
+                            if result.get("ok"):
+                                self.ui_q.put((
+                                    "plugin_log", name,
+                                    f"还原成功：{result.get('output', '')} "
+                                    f"（密码：{display_password(pwd)}）"))
+                                self.ui_q.put(("plugin_row_status", name, iid,
+                                               "成功", display_password(pwd)))
+                                succeeded = True
+                                break
+                        if not succeeded:
+                            self.ui_q.put(("plugin_log", name,
+                                           f"失败：{source.name}（所有密码均失败）"))
+                            self.ui_q.put(("plugin_row_status", name, iid,
+                                           "失败", "密码失败"))
+                    elif ctx.get("kind") == "apate":
+                        self._run_apate_flow(name, ctx["plugin"], source, iid)
+                    else:
+                        result = self._run_plugin_on_copy(ctx["plugin"], source, "")
+                        status = "成功" if result.get("ok") else "失败"
+                        self.ui_q.put(("plugin_row_status", name, iid, status,
+                                       result.get("error", "")))
+                    ctx["done"].add(iid)
+            finally:
+                ctx["processing"] = False
+                ctx["paused"] = False
+                self.ui_q.put(("plugin_button", name, "开始"))
+
+        threading.Thread(target=worker, name="plugin-page-worker", daemon=True).start()
+
+    # ---- restoreab 专用密码（与优先规则联动）----
+    def _restoreab_installed(self) -> bool:
+        return any("restoreab" in info["path"].name.lower()
+                   for info in self._scan_plugin_infos())
+
+    def _ensure_restoreab_rule(self) -> None:
+        if not self._restoreab_installed():
+            return
+        path = self.settings.priority_rules_file
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            text = path.read_text(encoding="utf-8-sig") if path.is_file() else ""
+            lines = text.splitlines()
+            for line in lines:
+                item = line.strip().lstrip("\ufeff").replace("：", ":")
+                parts = item.split(":", 2)
+                if len(parts) == 3 and parts[0] == "文件" and parts[1] == "restoreab":
+                    return
+            if lines and lines[-1].strip():
+                lines.append("")
+            lines.append("# restoreab 插件专用密码（可在插件面板修改）")
+            lines.append("文件:restoreab:coop")
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    def _read_restoreab_password(self) -> str:
+        path = self.settings.priority_rules_file
+        try:
+            if not path.is_file():
+                return ""
+            for line in path.read_text(encoding="utf-8-sig").splitlines():
+                item = line.strip().lstrip("\ufeff").replace("：", ":")
+                parts = item.split(":", 2)
+                if len(parts) == 3 and parts[0] == "文件" and parts[1] == "restoreab":
+                    return parts[2].strip()
+        except OSError:
+            pass
+        return ""
+
+    def _load_plugin_password_from_rule(self) -> None:
+        if not hasattr(self, "var_plugin_password"):
+            return
+        value = self._read_restoreab_password()
+        entry_ok = (getattr(self, "ent_plugin_password", None) is not None
+                    and self.ent_plugin_password.winfo_exists())
+        if value == self.var_plugin_password.get():
+            if entry_ok:
+                self.ent_plugin_password.icursor("end")
+            return
+        self._setting_plugin_password = True
+        try:
+            self.var_plugin_password.set(value)
+            if entry_ok:
+                self.ent_plugin_password.icursor("end")
+        finally:
+            self._setting_plugin_password = False
+
+    def _on_plugin_password_changed(self, *_args) -> None:
+        if getattr(self, "_setting_plugin_password", False):
+            return
+        path = self.settings.priority_rules_file
+        password = self.var_plugin_password.get()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            text = path.read_text(encoding="utf-8-sig") if path.is_file() else ""
+            lines = text.splitlines()
+            replaced = False
+            for index, line in enumerate(lines):
+                item = line.strip().lstrip("\ufeff").replace("：", ":")
+                parts = item.split(":", 2)
+                if len(parts) == 3 and parts[0] == "文件" and parts[1] == "restoreab":
+                    lines[index] = f"文件:restoreab:{password}"
+                    replaced = True
+                    break
+            if not replaced and self._restoreab_installed():
+                if lines and lines[-1].strip():
+                    lines.append("")
+                lines.append("文件:restoreab:" + password)
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+        panel = getattr(self, "settings_panel", None)
+        if panel is not None and getattr(panel, "var_priority_rules", None) and panel.var_priority_rules.get():
+            panel._reload_rules_text()
+
+    def _periodic_plugin_refresh(self) -> None:
+        if self._shutdown.is_set():
+            return
+        if self._plugin_side_visible and not self._plugin_side_collapsed:
+            self._refresh_failed_list()
+        self.root.after(800, self._periodic_plugin_refresh)
+
+    # ---------------- 插件调用：始终复制副本 ----------------
+    @staticmethod
+    def _plugin_python() -> str:
+        if not getattr(sys, "frozen", False):
+            return sys.executable
+        return shutil.which("py") or shutil.which("python") or sys.executable
+
+    def _find_plugin_adapter(self, name: str) -> Path | None:
+        for info in self._scan_plugin_infos():
+            manifest = info["manifest"]
+            if manifest.get("name") != name:
+                continue
+            path = info["path"]
+            if path.is_dir():
+                adapter = path / "adapter.py"
+                return adapter if adapter.is_file() else None
+            if path.suffix.lower() == ".zip":
+                return path
+        return None
+
+    def _run_plugin_on_copy(self, plugin_name: str, source: Path,
+                            password: str = "") -> dict:
+        """插件只处理临时副本，绝不改动原文件。"""
+        adapter = self._find_plugin_adapter(plugin_name)
+        if adapter is None:
+            return {"ok": False, "error": f"未找到插件适配器：{plugin_name}"}
+        tmp_root = Path(self.settings.dir) / "tmp"
+        tmp_root.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix="plugin_work_", dir=str(tmp_root)))
+        try:
+            src_copy = work / source.name
+            shutil.copy2(source, src_copy)
+            adapter_dir = work / "plugin"
+            adapter_dir.mkdir(exist_ok=True)
+            if adapter.suffix.lower() == ".zip":
+                with zipfile.ZipFile(adapter) as zf:
+                    zf.extractall(adapter_dir)
+                entry = adapter_dir / "adapter.py"
+                for child in adapter_dir.iterdir():
+                    candidate = child / "adapter.py"
+                    if candidate.is_file():
+                        entry = candidate
+                        break
+            else:
+                entry = adapter_dir / "adapter.py"
+                shutil.copy2(adapter, entry)
+                mpath = adapter.with_name("plugin.json")
+                if mpath.is_file():
+                    shutil.copy2(mpath, adapter_dir / "plugin.json")
+            if not entry.is_file():
+                return {"ok": False, "error": "插件包缺少 adapter.py", "workdir": str(work)}
+            req = json.dumps({
+                "action": "reveal",
+                "path": str(src_copy),
+                "output": str(work / "output"),
+                "password": password,
+            }, ensure_ascii=False)
+            proc = subprocess.run(
+                [self._plugin_python(), "-X", "utf8", str(entry)],
+                input=req, text=True, capture_output=True, encoding="utf-8",
+                timeout=60,
+            )
+            try:
+                res = json.loads(proc.stdout)
+            except (ValueError, TypeError):
+                res = {"ok": False, "error": proc.stderr.strip() or "插件返回格式错误"}
+            res["workdir"] = str(work)
+            res["source_copy"] = str(src_copy)
+            return res
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "workdir": str(work)}
+
+    def _run_plugin_on_selected(self) -> None:
+        if not self._plugin_side_visible:
+            return
+        plugin = self.cmb_plugin_select.get()
+        if not plugin or plugin == "默认":
+            messagebox.showinfo("提示", "请先选择一个插件。", parent=self.root)
+            return
+        selected_list = self.tree.selection_get()
+        selected = selected_list[0] if selected_list else ""
+        if not selected or selected not in self._data_hack():
+            messagebox.showinfo("提示", "请先在队列里选中一个失败/跳过的项目。", parent=self.root)
+            return
+        info = self._row_info.get(selected)
+        if not info or not info.get("src"):
+            messagebox.showinfo("提示", "该行没有可处理的源文件。", parent=self.root)
+            return
+        self.log(f"插件处理（副本）：{plugin} -> {info['src'].name}")
+        password = self.var_plugin_password.get() if "restoreab" in plugin.lower() else ""
+        result = self._run_plugin_on_copy(plugin, Path(info["src"]), password)
+        if result.get("ok"):
+            self.log(f"插件输出：{result.get('output', '')}（临时目录：{result.get('workdir', '')}）")
+        else:
+            self.log(f"插件失败：{result.get('error', '未知错误')}")
+
+    def _data_hack(self) -> dict:
+        """兼容 CanvasTreeView 内部数据，供选中项校验。"""
+        return getattr(self.tree, "_data", {})
 
     # ---------------- UI ----------------
     def _build_ui(self) -> None:
@@ -3027,10 +4867,12 @@ class App:
                 style.theme_use("vista")
         except tk.TclError:
             pass
+        # ---- 右侧插件面板（默认隐藏，启用插件后显示）----
+        self._build_plugin_side_panel(root)
 
         # ---- 正常模式的所有控件都挂在这个容器里，方便整体切换成悬浮球 ----
         self.main_container = ttk.Frame(root)
-        self.main_container.pack(fill="both", expand=True)
+        self.main_container.pack(side="left", fill="both", expand=True)
 
         # ---- 可滚动容器：窗口缩小时上下滑动，左右始终铺满（不出现横向滚动）----
         self.vbar = ttk.Scrollbar(self.main_container, orient="vertical")
@@ -3058,7 +4900,7 @@ class App:
             top.columnconfigure(col, weight=1, uniform="topbtns")
         # 四个按钮统一用 tk.Button + 相同字体/边框，保证宽高一致
         btn_kw = dict(font=FONT_TITLE, relief="groove", borderwidth=2)
-        self.btn_settings = tk.Button(top, text="⚙ 密码组设置", command=self.toggle_settings_panel, **btn_kw)
+        self.btn_settings = tk.Button(top, text="⚙ 设置", command=self.toggle_settings_panel, **btn_kw)
         self.btn_settings.grid(row=0, column=0, sticky="ew", padx=3, ipady=4)
         self.btn_ball = tk.Button(top, text="◉ 悬浮球模式", command=self.toggle_ball_mode, **btn_kw)
         self.btn_ball.grid(row=0, column=1, sticky="ew", padx=3, ipady=4)
@@ -3077,7 +4919,7 @@ class App:
             activeforeground="#1f3a5f",
         )
 
-        # ---- 密码组设置面板（默认收起，点击按钮展开） ----
+        # ---- 设置面板（默认收起，点击按钮展开） ----
         self.settings_panel_holder = ttk.Frame(holder)
         self.settings_panel = None  # 懒加载
         self._settings_panel_visible = False
@@ -3109,8 +4951,7 @@ class App:
         ttk.Button(queue_tools, text="添加文件…",
                    command=self.pick_files).pack(side="right", padx=(0, 6))
 
-        columns = ("name", "status", "detail")
-        self.tree = ttk.Treeview(mid, columns=columns, show="headings", height=8)
+        self.tree = CanvasTreeView(mid, height=8)
         self.tree.heading("name", text="文件")
         self.tree.heading("status", text="状态")
         self.tree.heading("detail", text="说明")
@@ -3126,12 +4967,23 @@ class App:
         self.tree.tag_configure("bad", foreground="#c62828")
         # 双击：智能打开（未解压/失败 → 原包；成功多文件 → 文件夹；成功单文件 → 文件）
         self.tree.bind("<Double-1>", self._on_queue_double_click)
-        # 右键：显式选择打开文件或文件夹
+        # 右键：Windows 风格菜单
         self.tree.bind("<Button-3>", self._on_queue_right_click)
+        # 单选/多选、长按拖出、快捷键
+        self.tree.bind("<Button-1>", self._on_queue_button1)
+        self.tree.bind("<B1-Motion>", self._on_queue_motion)
+        self.tree.bind("<ButtonRelease-1>", self._on_queue_button_release)
+        self.tree.bind("<Control-a>", self._on_queue_select_all)
+        self.tree.bind("<Control-c>", self._on_queue_copy)
+        self.tree.bind("<Control-x>", self._on_queue_cut)
+        self.tree.bind("<Control-v>", self._on_queue_paste)
+        self.tree.bind("<Delete>", self._on_queue_delete_key)
+        root.bind("<Delete>", self._on_root_delete)
 
         # ---- 日志 ----
         log_frame = ttk.LabelFrame(holder, text=" 运行日志 ", padding=4)
         log_frame.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        self.log_frame = log_frame
         log_tools = ttk.Frame(log_frame)
         log_tools.pack(fill="x", pady=(0, 3))
         ttk.Label(log_tools, text="自动刷新：", font=FONT_UI).pack(side="left")
@@ -3151,13 +5003,14 @@ class App:
                    command=self.clear_success_logs).pack(side="right")
         ttk.Button(log_tools, text="清除全部日志和队列",
                    command=self.clear_all_logs).pack(side="right", padx=(0, 8))
-        self.log_view = ScrolledText(log_frame, height=10, state="disabled",
-                                     font=("Consolas", 9), wrap="word")
+        self.log_view = CanvasLogView(log_frame, height=10)
+        self.log_view.configure(state="disabled")
         self.log_view.pack(fill="both", expand=True)
 
         # ---- 底部 ----
         bottom = ttk.Frame(holder, padding=(10, 0, 10, 10))
         bottom.pack(fill="x")
+        self.bottom_frame = bottom
         self.progress = ttk.Progressbar(bottom, mode="indeterminate", length=180)
         self.progress.pack(side="left")
         self.lbl_stats = ttk.Label(bottom, text="", font=FONT_UI)
@@ -3490,11 +5343,20 @@ class App:
         self.log(f"窗口置顶已{'开启' if on else '关闭'}")
 
     def toggle_settings_panel(self) -> None:
-        """展开/收起内嵌的密码组设置面板。"""
+        """展开/收起内嵌的设置面板（展开时临时隐藏队列和日志）。"""
         if self._settings_panel_visible:
             self.settings_panel_holder.pack_forget()
+            self.mid_frame.pack(
+                fill="both", expand=True, padx=10, pady=(4, 6),
+                before=self.bottom_frame,
+            )
+            self.log_frame.pack(
+                fill="both", expand=True, padx=10, pady=(0, 6),
+                before=self.bottom_frame,
+            )
             self._settings_panel_visible = False
-            self.btn_settings.configure(text="⚙ 密码组设置")
+            self.btn_settings.configure(text="⚙ 设置")
+            self._sync_scrollbar()
             return
         if self.settings_panel is None:
             self.settings_panel = SettingsPanel(
@@ -3503,12 +5365,18 @@ class App:
             self.settings_panel.pack(fill="both", expand=True)
         else:
             self.settings_panel._reload_text()
+            self.settings_panel._reload_rules_text()
+            if self.settings_panel.var_plugin.get():
+                self.settings_panel._scan_plugins()
         self.settings_panel_holder.pack(
-            fill="x", padx=10, pady=(0, 6),
+            fill="both", expand=True, padx=10, pady=(0, 6),
             before=self.mid_frame,  # 插在按钮行下方、队列区上方
         )
+        self.mid_frame.pack_forget()
+        self.log_frame.pack_forget()
         self._settings_panel_visible = True
-        self.btn_settings.configure(text="⚙ 密码组设置（收起）")
+        self.btn_settings.configure(text="⚙ 设置（收起）")
+        self._sync_scrollbar()
 
     # ---------------- 暂停 / 终止 ----------------
     def toggle_pause(self) -> None:
@@ -3715,6 +5583,10 @@ class App:
         """WindowsFileDrop 的回调，运行在窗口过程里，转到 UI 线程处理。"""
         self.ui_q.put(("dnd", list(paths)))
 
+    def _on_activate_request(self, paths: List[str]) -> None:
+        """单实例：第二个实例请求置前（在窗口过程线程里调用）。"""
+        self.ui_q.put(("activate", list(paths)))
+
     def _drop_over_filter_panel(self) -> bool:
         """判断这次拖放是不是落在"过滤删除"的输入框区域。"""
         if not self._settings_panel_visible or self.settings_panel is None:
@@ -3734,12 +5606,44 @@ class App:
         except tk.TclError:
             return False
 
+    def _plugin_drop_target(self) -> str:
+        """当前鼠标是否落在可用的具体插件页上，返回插件名。"""
+        if not self._plugin_side_visible or self._plugin_side_collapsed:
+            return ""
+        if not self._drop_over_plugin_panel():
+            return ""
+        name = self.cmb_plugin_select.get()
+        return "" if not name or name == "默认" else name
+
+    def _set_plugin_drop_hint(self, active: bool) -> None:
+        label = getattr(self, "plugin_title_label", None)
+        if label is None or not label.winfo_exists():
+            return
+        label.configure(text="松开以加入插件队列" if active else "插件面板")
+
+    def _drop_over_plugin_panel(self) -> bool:
+        """判断这次拖放是否落在右侧插件面板。"""
+        if not self._plugin_side_visible or not self.plugin_side.winfo_ismapped():
+            return False
+        try:
+            px, py = self.root.winfo_pointerxy()
+            widget = self.plugin_side
+            left, top = widget.winfo_rootx(), widget.winfo_rooty()
+            right = left + widget.winfo_width()
+            bottom = top + widget.winfo_height()
+            return left <= px <= right and top <= py <= bottom
+        except tk.TclError:
+            return False
+
     def _handle_drop(self, paths: List[str]) -> None:
-        """拖放总入口：落在哈希输入区就记哈希，否则照常排队解压。"""
+        """拖放总入口：哈希区记哈希，插件面板进插件队列，其余照常解压。"""
         if not paths:
             return
         if self._drop_over_filter_panel():
             self.settings_panel.record_paths(paths)
+            return
+        if self._drop_over_plugin_panel():
+            self._add_plugin_queue(paths)
             return
         self.add_paths(paths)
 
@@ -3860,11 +5764,12 @@ class App:
             messagebox.showinfo("无法打开", f"找不到可打开的{what}：\n{name}", parent=self.root)
 
     def _on_queue_right_click(self, event) -> str:  # noqa: ANN001
-        """右键：显式选择打开文件或文件夹。"""
+        """右键：Windows 风格文件菜单。"""
         iid = self._identify_row(event)
         if not iid:
             return "break"
-        self.tree.selection_set(iid)
+        if iid not in self.tree.selection_get():
+            self.tree.selection_set(iid)
         file_path, folder_path = self._row_paths(iid)
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label="打开文件",
@@ -3873,11 +5778,39 @@ class App:
         menu.add_command(label="打开文件夹",
                          command=lambda: self._menu_open(iid, "folder"),
                          state="normal" if folder_path else "disabled")
+        menu.add_separator()
+        plugin_menu = tk.Menu(menu, tearoff=0)
+        plugin_infos = self._scan_plugin_infos()
+        plugin_enabled = bool(self.settings.data.get("plugin_enable", False))
+        plugin_ready = (plugin_enable and self._plugin_side_visible
+                        and not self._plugin_side_collapsed)
+        for info in plugin_infos:
+            pname = info["manifest"].get("name", info["path"].stem)
+            state = "normal" if plugin_ready and pname in self.plugin_pages else "disabled"
+            plugin_menu.add_command(
+                label=pname, state=state,
+                command=lambda n=pname: self._use_plugin_on_selected(n))
+        if not plugin_infos:
+            plugin_menu.add_command(label="未安装插件", state="disabled")
+        menu.add_cascade(label="使用插件", menu=plugin_menu)
+        menu.add_separator()
+        menu.add_command(label="复制", command=lambda: self._copy_selected(False))
+        menu.add_command(label="剪切", command=lambda: self._copy_selected(True))
+        menu.add_command(label="删除", command=self._delete_selected)
+        menu.add_command(label="属性", command=self._properties_selected)
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
         return "break"
+
+    def _use_plugin_on_selected(self, name: str) -> None:
+        paths = self._selected_target_paths()
+        if not paths:
+            return
+        self.cmb_plugin_select.set(name)
+        self._on_plugin_page_changed()
+        self._add_plugin_queue([str(p) for p in paths])
 
     def _menu_open(self, iid: str, kind: str) -> None:
         file_path, folder_path = self._row_paths(iid)
@@ -3891,7 +5824,204 @@ class App:
         iid = self.tree.identify_row(event.y)
         return iid or ""
 
+    # ---- Windows 风格选择 / 拖出 / 右键 / 快捷键 ----
+    def _operation_path_for_iid(self, iid: str) -> Optional[Path]:
+        info = self._row_info.get(iid, {})
+        if info.get("status") == "success" and info.get("output"):
+            out = Path(info["output"])
+            if out.exists():
+                return out
+        src = info.get("src")
+        if src is not None:
+            path = Path(src)
+            return path if path.exists() else None
+        return None
+
+    def _selected_iids(self):
+        return self.tree.selection_get()
+
+    def _selected_target_paths(self) -> List[Path]:
+        paths = []
+        for iid in self._selected_iids():
+            path = self._operation_path_for_iid(iid)
+            if path is not None:
+                paths.append(path)
+        return paths
+
+    def _on_queue_button1(self, event) -> None:  # noqa: ANN001
+        self.tree.focus_set()
+        iid = self._identify_row(event)
+        if iid:
+            if event.state & 0x0001:  # Shift
+                anchor = self.tree.row_at(getattr(self.tree, "_last_index", -1)) or iid
+                self.tree.select_range(anchor, iid)
+            elif event.state & 0x0004:  # Ctrl
+                self.tree.selection_toggle(iid)
+            else:
+                if iid not in self.tree.selection_get():
+                    self.tree.selection_set(iid)
+                self.tree._last_index = self.tree.index_of(iid)
+        else:
+            self.tree.selection_set("")
+        self._queue_drag_state = {
+            "x": event.x_root, "y": event.y_root, "started": False}
+
+    def _on_queue_motion(self, event) -> None:  # noqa: ANN001
+        state = getattr(self, "_queue_drag_state", None)
+        if not state:
+            return
+        if state.get("started"):
+            self._set_plugin_drop_hint(bool(self._plugin_drop_target()))
+            return
+        if abs(event.x_root - state["x"]) + abs(event.y_root - state["y"]) < 8:
+            return
+        state["started"] = True
+        state["paths"] = self._selected_target_paths()
+        self._set_plugin_drop_hint(bool(self._plugin_drop_target()))
+
+    def _on_queue_button_release(self, event) -> None:  # noqa: ANN001
+        state = getattr(self, "_queue_drag_state", None)
+        if state and state.get("started"):
+            name = self._plugin_drop_target()
+            paths = state.get("paths") or []
+            if name and paths:
+                self.cmb_plugin_select.set(name)
+                self._on_plugin_page_changed()
+                self._add_plugin_queue([str(p) for p in paths])
+        self._set_plugin_drop_hint(False)
+        self._queue_drag_state = None
+
+    def _on_queue_select_all(self, event=None) -> str:  # noqa: ANN001
+        self.tree.select_all()
+        return "break"
+
+    def _copy_selected(self, cut: bool = False) -> None:
+        paths = self._selected_target_paths()
+        if paths and _set_clipboard_files(paths, cut=cut):
+            self.log(f"已{'剪切' if cut else '复制'} {len(paths)} 个项目到剪贴板")
+        else:
+            self.log("没有可复制的项目")
+
+    def _on_queue_copy(self, event=None) -> str:  # noqa: ANN001
+        self._copy_selected(False)
+        return "break"
+
+    def _on_queue_cut(self, event=None) -> str:  # noqa: ANN001
+        self._copy_selected(True)
+        return "break"
+
+    def _paste_target_dir(self) -> Optional[Path]:
+        selected = self.tree.selection_get()
+        if selected:
+            path = self._operation_path_for_iid(selected[0])
+            if path is not None:
+                return path if path.is_dir() else path.parent
+        from tkinter import filedialog
+        choice = filedialog.askdirectory(parent=self.root, title="粘贴到文件夹")
+        return Path(choice) if choice else None
+
+    def _on_queue_paste(self, event=None) -> str:  # noqa: ANN001
+        sources = _get_clipboard_files()
+        if not sources:
+            self.log("剪贴板中没有文件")
+            return "break"
+        target_dir = self._paste_target_dir()
+        if target_dir is None or not target_dir.is_dir():
+            return "break"
+        cut = _clipboard_is_cut()
+        done = 0
+        for src in sources:
+            if not src.exists():
+                continue
+            dst = target_dir / src.name
+            if dst.exists():
+                if not messagebox.askyesno("同名文件", f"目标已存在：{dst.name}\n覆盖吗？",
+                                           parent=self.root):
+                    continue
+                if dst.is_dir():
+                    shutil.rmtree(dst)
+                else:
+                    dst.unlink()
+            try:
+                if cut:
+                    shutil.move(str(src), str(dst))
+                elif src.is_dir():
+                    shutil.copytree(src, dst)
+                else:
+                    shutil.copy2(src, dst)
+                done += 1
+            except (OSError, shutil.Error):
+                pass
+        self.log(f"已粘贴 {done} 个项目到：{target_dir}")
+        if cut:
+            self._clear_system_clipboard()
+        return "break"
+
+    @staticmethod
+    def _clear_system_clipboard() -> None:
+        if os.name != "nt":
+            return
+        try:
+            user32, _kernel32 = _win32_clipboard_apis()
+            if user32.OpenClipboard(0):
+                user32.EmptyClipboard()
+                user32.CloseClipboard()
+        except Exception:
+            pass
+
+    def _delete_selected(self) -> None:
+        paths = self._selected_target_paths()
+        if not paths:
+            self.log("没有可删除的项目")
+            return
+        ok, fail = _delete_paths(paths, recycle=bool(self.settings.recycle_bin))
+        self.log(f"已删除 {ok} 个项目，失败 {fail} 个")
+        for iid in list(self._selected_iids()):
+            if self.tree.exists(iid):
+                self.tree.delete(iid)
+                self._row_info.pop(iid, None)
+        self._refresh_stats()
+
+    def _on_queue_delete_key(self, event=None) -> str:  # noqa: ANN001
+        self._delete_selected()
+        return "break"
+
+    def _on_root_delete(self, event=None) -> None:  # noqa: ANN001
+        """焦点在队列树时，Delete 快速删除（树自身绑定会 break，不会到这里）。"""
+        try:
+            focused = self.root.focus_get()
+        except tk.TclError:
+            return
+        trees = [self.tree] + [p.get("tree") for p in self.plugin_pages.values()
+                               if p.get("tree") is not None]
+        if focused in trees:
+            self._delete_selected()
+
+    def _properties_selected(self) -> None:
+        paths = self._selected_target_paths()
+        if not paths:
+            return
+        for path in paths[:10]:
+            _show_properties(path)
+
+    def _ensure_mod_dir(self) -> None:
+        """插件开启且用户添加文件时才创建 mod 目录；默认启动绝不创建。"""
+        folder = Path(self.settings.dir) / "mod"
+        try:
+            if not folder.exists():
+                folder.mkdir(parents=True, exist_ok=True)
+                self.log(f"已创建插件目录：{folder}")
+            zips = sorted(folder.glob("*.zip")) if folder.is_dir() else []
+            if zips:
+                self.log(f"mod 目录发现 {len(zips)} 个插件包："
+                         + "、".join(z.name for z in zips))
+        except OSError as exc:
+            self.log(f"插件目录不可用：{exc}")
+
     def add_paths(self, paths: Iterable[str]) -> None:
+        paths = list(paths)
+        if paths and bool(self.settings.data.get("plugin_enable", False)):
+            self._ensure_mod_dir()
         added = 0
         cleared = False
         # 本批有效文件路径：作为分卷组判定的第二证据来源（同目录之外的队列文件）
@@ -4048,6 +6178,30 @@ class App:
                     self._set_busy(bool(message[1]))
                 elif kind == "dnd":
                     self._handle_drop(message[1] or [])
+                elif kind == "activate":
+                    # 单实例：另一个实例请求把本窗口置前
+                    _bring_to_front(self.root)
+                    paths = message[1] or []
+                    if paths:
+                        self._handle_drop(list(paths))
+                elif kind == "plugin_button":
+                    self._set_plugin_button(message[1], message[2])
+                elif kind == "plugin_log":
+                    self._plugin_log(message[1], message[2])
+                elif kind == "add_plugin_archive":
+                    self.add_paths([message[1]])
+                elif kind == "plugin_row_status":
+                    page = self.plugin_pages.get(message[1])
+                    iid = message[2]
+                    if page and iid in page.get("row_info", {}):
+                        old = page["row_info"][iid]
+                        name = old.get("src").name if old.get("src") else iid
+                        tag = {"成功": "ok", "失败": "bad"}.get(message[3], "skip")
+                        page["tree"].item(iid, values=(name, message[3], message[4]),
+                                          tags=(tag,))
+                        old["status"] = message[3]
+                elif kind == "plugin_queue_refresh":
+                    pass
         except queue.Empty:
             pass
         except Exception:  # noqa: BLE001
@@ -4079,6 +6233,8 @@ class App:
             except tk.TclError:
                 self._saved_geometry = ""
             self.main_container.pack_forget()
+            self.plugin_side.pack_forget()
+            self._plugin_side_visible = False
             self.ball_frame.pack(fill="both", expand=True)
             try:
                 self.root.overrideredirect(True)
@@ -4104,7 +6260,8 @@ class App:
         else:
             self._stop_ball_spin()
             self.ball_frame.pack_forget()
-            self.main_container.pack(fill="both", expand=True)
+            self.main_container.pack(side="left", fill="both", expand=True)
+            self._sync_plugin_side_panel()
             try:
                 self.root.overrideredirect(False)
             except tk.TclError:
@@ -4438,9 +6595,12 @@ class WindowsFileDrop:
     WS_EX_ACCEPTFILES = 0x00000010
 
     def __init__(self, on_drop: Callable[[List[str]], None],
-                 on_empty_drop: Optional[Callable[[], None]] = None):
+                 on_empty_drop: Optional[Callable[[], None]] = None,
+                 on_activate: Optional[Callable[[List[str]], None]] = None):
         self._on_drop = on_drop
         self._on_empty_drop = on_empty_drop or (lambda: None)
+        # 单实例：第二个实例请求置前（可带拖入的文件路径）
+        self._on_activate = on_activate
         self._hwnd = 0
         self._old_proc = 0
         self._callback = None
@@ -4531,7 +6691,34 @@ class WindowsFileDrop:
                 wintypes.WPARAM, wintypes.LPARAM,
             )
 
+            # 注册消息：第二个实例请求把本窗口置前（可能带文件路径）
+            activate_msg = user32.RegisterWindowMessageW(SINGLE_INSTANCE_MSG_NAME)
+
             def _proc(hwnd_, msg, wparam, lparam):
+                if activate_msg and msg == activate_msg:
+                    paths: List[str] = []
+                    if lparam:
+                        try:
+                            class COPYDATASTRUCT(ctypes.Structure):
+                                _fields_ = [
+                                    ("dwData", ctypes.c_size_t),
+                                    ("cbData", ctypes.c_ulong),
+                                    ("lpData", ctypes.c_void_p),
+                                ]
+                            cds = ctypes.cast(ctypes.c_void_p(lparam),
+                                              ctypes.POINTER(COPYDATASTRUCT)).contents
+                            if cds.cbData and cds.lpData:
+                                raw = ctypes.string_at(cds.lpData, cds.cbData)
+                                text = raw.decode("utf-16-le", "replace")
+                                paths = [x for x in text.splitlines() if x]
+                        except Exception:  # noqa: BLE001
+                            pass
+                    try:
+                        if self._on_activate:
+                            self._on_activate(paths)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return 0
                 if msg == self.WM_DROPFILES:
                     paths: List[str] = []
                     try:
@@ -4579,6 +6766,86 @@ class WindowsFileDrop:
 
 
 # ---------------------------------------------------------------- 入口
+
+# ---------------------------------------------------------------- 单实例
+#: 命名互斥量：全局唯一，用于判断"是否已有实例在跑"。
+SINGLE_INSTANCE_MUTEX = "Local\\AutoUnzip_SingleInstance_v1"
+#: 自定义消息：第二个实例请求已有实例把窗口置前。
+#: 用 RegisterWindowMessage 保证跨进程拿到同一个消息号。
+SINGLE_INSTANCE_MSG_NAME = "AutoUnzip_BringToFront_v1"
+
+# 模块级保存句柄，防止被 GC 释放导致互斥量提前失效
+_single_instance_mutex_handle = None
+
+
+def _acquire_single_instance() -> bool:
+    """尝试获取单实例互斥量。返回 True=本进程是第一个实例。
+
+    用 `Local\\` 前缀表示仅当前登录会话内有效。
+    """
+    global _single_instance_mutex_handle
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL,
+                                          wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        handle = kernel32.CreateMutexW(None, True, SINGLE_INSTANCE_MUTEX)
+        if not handle:
+            return True
+        # ERROR_ALREADY_EXISTS = 183 → 已有实例
+        if ctypes.get_last_error() == 183:
+            kernel32.CloseHandle(handle)
+            return False
+        _single_instance_mutex_handle = handle  # 保持引用
+        return True
+    except Exception:  # noqa: BLE001
+        # 拿不到互斥量就当多开，别让程序起不来
+        return True
+
+
+def _notify_existing_instance(paths: Optional[Sequence[str]] = None) -> None:
+    """通知已有实例：把窗口置前；如有拖入文件参数一并转交。"""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        msg = user32.RegisterWindowMessageW(SINGLE_INSTANCE_MSG_NAME)
+        if not msg:
+            return
+        payload = "\n".join(str(p) for p in (paths or []) if p)
+        # WM_COPYDATA 传文件路径（跨进程安全）
+        if payload:
+            class COPYDATASTRUCT(ctypes.Structure):
+                _fields_ = [
+                    ("dwData", ctypes.c_size_t),
+                    ("cbData", ctypes.c_ulong),
+                    ("lpData", ctypes.c_void_p),
+                ]
+
+            buf = ctypes.create_unicode_buffer(payload)
+            cds = COPYDATASTRUCT()
+            cds.dwData = 1
+            cds.cbData = len(payload) * 2  # UTF-16 字节数
+            cds.lpData = ctypes.cast(buf, ctypes.c_void_p)
+            user32.SendMessageTimeoutW(
+                0xFFFF,  # HWND_BROADCAST
+                msg, 0, ctypes.byref(cds),
+                0x0002,  # SMTO_ABORTIFHUNG
+                1500, None,
+            )
+        else:
+            user32.PostMessageW(0xFFFF, msg, 0, 0)
+    except Exception:  # noqa: BLE001
+        pass
+
 
 def _window_handle(root: tk.Tk) -> int:
     """取 Tk 顶层窗口的真实 HWND（失败返回 0）。"""
@@ -4844,6 +7111,35 @@ def _ensure_default_password_file(settings: SettingsStore) -> None:
         pass
 
 
+def _ensure_default_priority_rules(settings: SettingsStore) -> None:
+    """首次运行时生成带示例与语法说明的优先规则文件（默认不启用）。"""
+    path = settings.priority_rules_file
+    if path.is_file():
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "# 优先规则：一行一条「部位:形式:密码」；# 开头为注释\n"
+            "# 从上到下优先级由高到低；命中后该密码在「空密码」之后优先尝试。\n"
+            "# 需要在设置面板勾选「启用优先规则」才生效。\n"
+            "#\n"
+            "# 部位（写中文）：\n"
+            "#   文件名结尾    形式写 ~ 等，例：文件名结尾:~:888888\n"
+            "#   文件名开头    例：文件名开头:报告:123456\n"
+            "#   文件名包含    例：文件名包含:加密:abc\n"
+            "#   后缀名        例：后缀名:zip:123456（写 *.zip 或 .zip 也行）\n"
+            "#   文件名        完整文件名，支持 * ? 通配，例：文件名:*.rar:***\n"
+            "#   全部          匹配所有文件，例：全部:*:888888\n"
+            "#\n"
+            "# 示例（去掉行首 # 即可启用）：\n"
+            "# 文件名结尾:~:888888\n"
+            "# 后缀名:zip:123456\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
 def _force_show_window(root: tk.Tk) -> None:
     """确保窗口真正显示在前台。
 
@@ -4906,11 +7202,7 @@ def _bring_to_front(root: tk.Tk) -> None:
         root.deiconify()
         root.state("normal")
         root.lift()
-        try:
-            topmost_now = bool(root.attributes("-topmost"))
-        except tk.TclError:
-            topmost_now = False
-        root.attributes("-topmost", topmost_now)
+        # 只把窗口提到前台一次，不读写 -topmost，避免改动用户的置顶设置
     except tk.TclError:
         pass
 
@@ -4918,19 +7210,34 @@ def _bring_to_front(root: tk.Tk) -> None:
 def main() -> int:
     _enable_local_libs()
     _enable_dpi_awareness()
+
+    # 命令行参数（拖到 exe 图标 / 快捷方式上启动时传入）
+    arguments = [str(item) for item in sys.argv[1:]
+                 if not str(item).startswith("-") and Path(str(item)).exists()]
+
+    # 单实例检查：在创建窗口之前判断，避免闪一下第二个窗口。
+    # 先读设置（此时还没有 App，直接读一份轻量 SettingsStore）。
+    try:
+        _boot_settings = SettingsStore()
+        allow_multi = bool(_boot_settings.data.get("allow_multi_instance", False))
+    except Exception:  # noqa: BLE001
+        allow_multi = False
+    if not allow_multi:
+        if not _acquire_single_instance():
+            # 已有实例：请求它置前（并转交本次拖入的文件），自己直接退出
+            _notify_existing_instance(arguments)
+            return 0
+
     root, dnd_ready = _create_root()
     _apply_tk_scaling(root)          # 跟随 Windows 125% / 150% / 200% 缩放
     app = App(root, dnd_ready)
     _ensure_default_password_file(app.settings)
+    _ensure_default_priority_rules(app.settings)
     _force_show_window(root)
     # 上次退出时停在悬浮球上就恢复悬浮球
     if bool(app.settings.data.get("ball_mode", False)):
         root.after(260, app.toggle_ball_mode)
 
-    # 把文件/文件夹拖到 exe 图标（或快捷方式、任务栏）上启动时，路径会作为命令行参数进来，
-    # 这里接住它们，否则用户会觉得"拖上去没反应"。
-    arguments = [str(item) for item in sys.argv[1:]
-                 if not str(item).startswith("-") and Path(str(item)).exists()]
     if arguments:
         root.after(320, lambda: app.add_paths(arguments))
     root.mainloop()
