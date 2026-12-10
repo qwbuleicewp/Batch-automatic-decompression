@@ -90,6 +90,27 @@ DISCLAIMER = (
 )
 WATERMARK = "开源免费，仅供学习交流；商用侵权后果自负。"
 
+# GM 模式（仅本机私有）：唯一效果是不显示水印。
+# 判定条件：mod/ 里存在带 gm_secret 标记的 apate 私有插件，正常发布版没有。
+_GM_ACTIVE = False
+_WATERMARK_VIEWS: list = []
+
+
+def apply_gm_watermark(active: bool) -> None:
+    """切换全局水印显示；GM 模式只影响水印，不改任何其它行为。"""
+    global _GM_ACTIVE
+    _GM_ACTIVE = bool(active)
+    text = "" if _GM_ACTIVE else WATERMARK
+    for view in list(_WATERMARK_VIEWS):
+        try:
+            if not view.winfo_exists():
+                _WATERMARK_VIEWS.remove(view)
+                continue
+            view.set_watermark(text)
+        except (tk.TclError, AttributeError):
+            _WATERMARK_VIEWS.remove(view)
+
+
 # ---------------------------------------------------------------- 常量
 
 #: 视为"压缩包"的后缀（强转模式关闭时，只有这些后缀才会走解压流程）
@@ -151,6 +172,7 @@ DEFAULT_SETTINGS = {
     "name_password_add": True,     # 提取的密码成功后自动加入密码组（默认开）
     "allow_multi_instance": False, # 是否允许多个窗口（默认否：再次运行只把已有窗口置前一次）
     "plugin_enable": False,        # 插件（mod）总开关：默认关，开启后添加文件才建 mod 目录
+    "gm_mode": False,              # 私有 GM 模式：仅隐藏水印，随 apate 私有插件自动判定
     "engine_bandizip": "",         # 自定义 bz.exe 路径（留空自动查找）
     "engine_7z": "",               # 自定义 7z.exe 路径
 }
@@ -3845,9 +3867,14 @@ class CanvasTreeView(tk.Canvas):
         self._row_h = 22
         self._header_h = 26
         self._tag_colors: dict = {}
-        self._watermark_text = WATERMARK
+        self._watermark_text = "" if _GM_ACTIVE else WATERMARK
+        _WATERMARK_VIEWS.append(self)
         self.bind("<Configure>", lambda _e: self._draw())
         self.bind("<MouseWheel>", self._on_wheel)
+
+    def set_watermark(self, text: str) -> None:
+        self._watermark_text = text
+        self._draw()
 
     # ---- Treeview-compatible API ----
     def heading(self, column: str, text: str = "") -> None:
@@ -4040,9 +4067,14 @@ class CanvasLogView(ttk.Frame):
         self._tag_colors: dict = {}
         self._state = "normal"
         self._offset = 0
-        self._watermark_text = WATERMARK
+        self._watermark_text = "" if _GM_ACTIVE else WATERMARK
+        _WATERMARK_VIEWS.append(self)
         self._canvas.bind("<Configure>", lambda _e: self._draw())
         self._canvas.bind("<MouseWheel>", self._on_wheel)
+
+    def set_watermark(self, text: str) -> None:
+        self._watermark_text = text
+        self._draw()
 
     def tag_configure(self, tag: str, **kwargs) -> None:
         if "foreground" in kwargs:
@@ -4150,6 +4182,80 @@ class CanvasLogView(ttk.Frame):
         self._scroll.set(top, bottom)
 
 
+# ---------------------------------------------------------------- 手机缓存目录
+
+#: 常见安卓 B 站缓存相对路径（U 盘/可移动盘符形态时可直接命中）
+PHONE_BIL_RELATIVE_DIRS = (
+    Path("Android/data/tv.danmaku.bili/download"),
+    Path("Android/data/com.bilibili.app.download/download"),
+    Path("Bilibili/download"),
+    Path("Download/Bilibili"),
+)
+
+#: Windows 自带 PowerShell 通过 Shell COM 找 MTP 手机里的缓存目录并打开。
+#: 只用系统组件，不装任何额外库；输出 ASCII 标记便于主程序解析。
+_PS_FIND_PHONE_BIL_CACHE = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+function Find-Cache($folder, $depth) {
+    if ($null -eq $folder -or $depth -gt 7) { return $null }
+    foreach ($item in $folder.Items()) {
+        if (-not $item.IsFolder) { continue }
+        if ($item.Name -ieq 'tv.danmaku.bili' -or $item.Name -ieq 'com.bilibili.app.download') {
+            $inner = $item.GetFolder
+            foreach ($child in $inner.Items()) {
+                if ($child.IsFolder -and $child.Name -ieq 'download') { return $child.GetFolder }
+            }
+        }
+        $found = Find-Cache ($item.GetFolder) ($depth + 1)
+        if ($null -ne $found) { return $found }
+    }
+    return $null
+}
+$shell = New-Object -ComObject Shell.Application
+$thisPc = $shell.NameSpace(17)
+if ($null -ne $thisPc) {
+    foreach ($device in $thisPc.Items()) {
+        $folder = $device.GetFolder
+        $target = Find-Cache $folder 0
+        if ($null -ne $target) {
+            $shell.Open($target.Self)
+            Write-Output 'FOUND'
+            exit 0
+        }
+    }
+}
+Write-Output 'NOTFOUND'
+"""
+
+
+def find_phone_bil_cache_path() -> Path | None:
+    """盘符形态（U 盘 / 手机存储挂载）下直接找 B 站缓存目录。"""
+    for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        drive = Path(f"{letter}:\\")
+        if not drive.exists():
+            continue
+        for rel in PHONE_BIL_RELATIVE_DIRS:
+            candidate = drive / rel
+            if candidate.is_dir():
+                return candidate
+    return None
+
+
+def open_phone_bil_cache_shell() -> bool:
+    """MTP 形态：用 Windows 自带 PowerShell + Shell COM 打开手机里的缓存目录。"""
+    if os.name != "nt":
+        return False
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             _PS_FIND_PHONE_BIL_CACHE],
+            capture_output=True, text=True, encoding="utf-8", timeout=45,
+        )
+        return "FOUND" in (proc.stdout or "")
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 class App:
     def __init__(self, root: tk.Tk, dnd_ready: bool, settings: Optional[SettingsStore] = None):
         self.root = root
@@ -4159,6 +4265,7 @@ class App:
         self.logger = RunLogger(self.settings.dir, self.settings.log_mode)
         self.engine = build_engine(self.settings)
         self._ensure_restoreab_rule()
+        self._refresh_gm_mode()
 
         self.queue_q: "queue.Queue[Tuple[str, Path, List[Path], str]]" = queue.Queue()
         self.ui_q: "queue.Queue[tuple]" = queue.Queue()
@@ -4228,6 +4335,24 @@ class App:
         self.log(f"运行日志：{self.logger.mode_text}")
 
 
+    # ---------------- 私有 GM 模式：只影响水印 ----------------
+    def _apate_gm_installed(self) -> bool:
+        """apate 私有插件存在且带 gm_secret 标记 => 本机 GM 模式。"""
+        try:
+            return any(
+                "apate" in str(info["manifest"].get("id", "")).lower()
+                and bool(info["manifest"].get("gm_secret"))
+                for info in self._scan_plugin_infos()
+            )
+        except (OSError, ValueError):
+            return False
+
+    def _refresh_gm_mode(self) -> None:
+        gm = self._apate_gm_installed()
+        self.settings.data["gm_mode"] = gm
+        self.settings.save()
+        apply_gm_watermark(gm)
+
     # ---------------- 右侧插件面板 ----------------
     def _build_plugin_side_panel(self, root: tk.Tk) -> None:
         self._plugin_side_visible = False
@@ -4285,7 +4410,8 @@ class App:
             name = info["manifest"].get("name", info["path"].stem)
             ident = str(info["manifest"].get("id", "")).lower()
             kind = "restoreab" if "restoreab" in ident else (
-                "apate" if "apate" in ident else "generic")
+                "apate" if "apate" in ident else (
+                    "bil" if "bil" in ident else "generic"))
             page = ttk.Frame(self.plugin_pages_container)
             ctx: dict = {"frame": page, "kind": kind, "plugin": name,
                          "row_info": {}, "processing": False, "paused": False,
@@ -4305,6 +4431,23 @@ class App:
                     page, values=("复制体一键解除", "正常解除一次"),
                     state="readonly", textvariable=self.apate_mode_var,
                 ).pack(fill="x")
+            elif kind == "bil":
+                ttk.Label(page, text="输出模式：", font=FONT_UI).pack(anchor="w")
+                self.bil_mode_var = tk.StringVar(value="3 音频+视频")
+                ttk.Combobox(
+                    page, values=("0 只音频", "1 合成视频", "3 音频+视频"),
+                    state="readonly", textvariable=self.bil_mode_var,
+                ).pack(fill="x")
+                ttk.Label(page, text="视频后缀：", font=FONT_UI).pack(anchor="w", pady=(4, 0))
+                self.bil_video_ext_var = tk.StringVar(value="m4s")
+                ttk.Combobox(
+                    page, values=("m4s", "mp4"), state="readonly",
+                    textvariable=self.bil_video_ext_var,
+                ).pack(fill="x")
+                ttk.Button(
+                    page, text="打开手机B站缓存",
+                    command=self._open_phone_bil_cache,
+                ).pack(fill="x", pady=(6, 0))
             ttk.Label(page, text="插件队列（拖入文件）：", font=FONT_UI).pack(
                 anchor="w", pady=(8, 2))
             tree = CanvasTreeView(page, height=7)
@@ -4539,6 +4682,96 @@ class App:
             self.ui_q.put(("plugin_log", name, f"跳过：{source.name}（最多 5 次仍未解除）"))
             self.ui_q.put(("plugin_row_status", name, iid, "跳过", "解除次数用尽"))
 
+    @staticmethod
+    def _open_folder(target) -> bool:
+        try:
+            if isinstance(target, Path):
+                os.startfile(str(target))
+            else:
+                subprocess.Popen(["explorer.exe", str(target)])
+            return True
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    def _open_phone_bil_cache(self) -> None:
+        """直达已连接手机的 B 站缓存；找不到时退回「此电脑」。"""
+        folder = find_phone_bil_cache_path()
+        if folder is not None and self._open_folder(folder):
+            self.log(f"已打开手机 B 站缓存：{folder}")
+            return
+        if open_phone_bil_cache_shell():
+            self.log("已打开手机 B 站缓存（MTP 设备）")
+            return
+        if self._open_folder("shell:MyComputerFolder"):
+            self.log("未找到手机缓存目录，已打开「此电脑」；请确认手机已连接并处于文件传输模式")
+        else:
+            self.log("未找到手机缓存目录，且无法打开资源管理器")
+
+    def _bil_options(self) -> dict:
+        mode_var = getattr(self, "bil_mode_var", None)
+        ext_var = getattr(self, "bil_video_ext_var", None)
+        mode = mode_var.get()[:1] if mode_var is not None else "0"
+        ext = (ext_var.get().lower().lstrip(".")
+               if ext_var is not None else "m4s")
+        if mode not in ("0", "1", "3"):
+            mode = "0"
+        if ext not in ("m4s", "mp4"):
+            ext = "m4s"
+        return {"mode": mode, "video_ext": ext}
+
+    def _run_bil_flow(self, name: str, plugin: str, source: Path, iid: str) -> None:
+        """bil 插件：只处理副本，输出放到源文件夹旁边的 <原名>_bil。"""
+        workdir = ""
+        try:
+            result = self._run_plugin_on_copy(
+                plugin, source, "", options=self._bil_options())
+            workdir = result.get("workdir", "")
+            if not result.get("ok"):
+                self.ui_q.put(("plugin_log", name,
+                               f"整理失败：{source.name} - {result.get('error', '')}"))
+                self.ui_q.put(("plugin_row_status", name, iid, "失败",
+                               str(result.get("error", ""))[:120]))
+                return
+            produced = [Path(p) for p in (result.get("files") or []) if p]
+            if not produced or not all(p.is_file() for p in produced):
+                self.ui_q.put(("plugin_log", name, f"整理失败：{source.name}（无输出文件）"))
+                self.ui_q.put(("plugin_row_status", name, iid, "失败", "无输出文件"))
+                return
+
+            base = source.parent / f"{source.name}_bil"
+            target = base
+            index = 1
+            while target.exists():
+                target = base.parent / f"{base.name}({index})"
+                index += 1
+            target.mkdir(parents=True, exist_ok=True)
+            moved = 0
+            for src in produced:
+                dest = target / src.name
+                if dest.exists():
+                    stem, suffix = os.path.splitext(src.name)
+                    n = 1
+                    while dest.exists():
+                        dest = target / f"{stem} ({n}){suffix}"
+                        n += 1
+                shutil.move(str(src), str(dest))
+                moved += 1
+
+            ctx = self.plugin_pages.get(name)
+            info = ctx.get("row_info", {}).get(iid) if ctx else None
+            if isinstance(info, dict):
+                info["output"] = target
+            self.ui_q.put(("plugin_log", name, f"已整理 {moved} 个文件：{target}"))
+            for line in (result.get("log") or [])[-10:]:
+                self.ui_q.put(("plugin_log", name, str(line)))
+            self.ui_q.put(("plugin_row_status", name, iid, "成功", f"{moved} 个文件"))
+        except Exception as exc:  # noqa: BLE001
+            self.ui_q.put(("plugin_log", name, f"整理异常：{source.name} - {exc}"))
+            self.ui_q.put(("plugin_row_status", name, iid, "失败", str(exc)[:120]))
+        finally:
+            if workdir:
+                shutil.rmtree(workdir, ignore_errors=True)
+
     def _set_plugin_button(self, name: str, text: str) -> None:
         ctx = self.plugin_pages.get(name)
         btn = ctx.get("toggle_btn") if ctx else None
@@ -4553,7 +4786,21 @@ class App:
             return
         tree = ctx["tree"]
         added = 0
-        for path, _mode in self._expand_dropped(paths):
+        if ctx.get("kind") == "bil":
+            # bil 处理的是「缓存文件夹」本身，不能像压缩包那样展开成文件。
+            entries: list = []
+            for raw in paths:
+                path = Path(clean_path_text(str(raw)))
+                if not path.exists():
+                    self._plugin_log(name, f"忽略：路径不存在 -> {path}")
+                    continue
+                if not path.is_dir() and path.name.lower() != "entry.json":
+                    self._plugin_log(name, f"忽略：请拖入缓存文件夹或 entry.json -> {path.name}")
+                    continue
+                entries.append((path, "folder"))
+        else:
+            entries = self._expand_dropped(paths)
+        for path, _mode in entries:
             iid = f"p{time.time_ns()}_{added}"
             tree.insert("", "end", iid=iid, values=(path.name, "排队中", ""))
             ctx["row_info"][iid] = {"src": path, "output": None, "status": "pending"}
@@ -4644,6 +4891,8 @@ class App:
                                            "失败", "密码失败"))
                     elif ctx.get("kind") == "apate":
                         self._run_apate_flow(name, ctx["plugin"], source, iid)
+                    elif ctx.get("kind") == "bil":
+                        self._run_bil_flow(name, ctx["plugin"], source, iid)
                     else:
                         result = self._run_plugin_on_copy(ctx["plugin"], source, "")
                         status = "成功" if result.get("ok") else "失败"
@@ -4757,60 +5006,103 @@ class App:
             return sys.executable
         return shutil.which("py") or shutil.which("python") or sys.executable
 
+    @staticmethod
+    def _plugin_entry_name(manifest: dict) -> str:
+        """入口可以是 adapter.py（外部 Python）或 exe（插件自带运行时）。"""
+        return str(manifest.get("entrypoint") or "adapter.py")
+
+    @staticmethod
+    def _find_entry_file(root: Path, entry_name: str) -> Path | None:
+        candidates = [root / entry_name]
+        try:
+            for child in root.iterdir():
+                if child.is_dir():
+                    candidates.append(child / entry_name)
+        except OSError:
+            pass
+        return next((c for c in candidates if c.is_file()), None)
+
     def _find_plugin_adapter(self, name: str) -> Path | None:
         for info in self._scan_plugin_infos():
             manifest = info["manifest"]
             if manifest.get("name") != name:
                 continue
             path = info["path"]
+            entry_name = self._plugin_entry_name(manifest)
             if path.is_dir():
-                adapter = path / "adapter.py"
-                return adapter if adapter.is_file() else None
+                entry = self._find_entry_file(path, entry_name)
+                return entry
             if path.suffix.lower() == ".zip":
                 return path
         return None
 
     def _run_plugin_on_copy(self, plugin_name: str, source: Path,
-                            password: str = "") -> dict:
+                            password: str = "",
+                            options: Optional[dict] = None) -> dict:
         """插件只处理临时副本，绝不改动原文件。"""
         adapter = self._find_plugin_adapter(plugin_name)
         if adapter is None:
             return {"ok": False, "error": f"未找到插件适配器：{plugin_name}"}
+        timeout = 60.0
+        entry_name = "adapter.py"
+        for info in self._scan_plugin_infos():
+            if info["manifest"].get("name") == plugin_name:
+                entry_name = self._plugin_entry_name(info["manifest"])
+                try:
+                    timeout = max(1.0, min(3600.0,
+                                           float(info["manifest"].get("timeout_ms", 60000)) / 1000))
+                except (TypeError, ValueError):
+                    pass
+                break
         tmp_root = Path(self.settings.dir) / "tmp"
         tmp_root.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix="plugin_work_", dir=str(tmp_root)))
         try:
             src_copy = work / source.name
-            shutil.copy2(source, src_copy)
+            if source.is_dir():
+                shutil.copytree(source, src_copy, symlinks=True)
+            else:
+                shutil.copy2(source, src_copy)
             adapter_dir = work / "plugin"
             adapter_dir.mkdir(exist_ok=True)
             if adapter.suffix.lower() == ".zip":
                 with zipfile.ZipFile(adapter) as zf:
                     zf.extractall(adapter_dir)
-                entry = adapter_dir / "adapter.py"
-                for child in adapter_dir.iterdir():
-                    candidate = child / "adapter.py"
-                    if candidate.is_file():
-                        entry = candidate
-                        break
+                entry = self._find_entry_file(adapter_dir, entry_name)
             else:
-                entry = adapter_dir / "adapter.py"
-                shutil.copy2(adapter, entry)
-                mpath = adapter.with_name("plugin.json")
-                if mpath.is_file():
-                    shutil.copy2(mpath, adapter_dir / "plugin.json")
-            if not entry.is_file():
-                return {"ok": False, "error": "插件包缺少 adapter.py", "workdir": str(work)}
+                # 目录形态插件：整目录带过去（含适配器依赖、ffmpeg 等二进制）。
+                # 大文件优先硬链接，失败再回退复制；__pycache__ 不搬。
+                for item in adapter.parent.iterdir():
+                    if item.name == "__pycache__":
+                        continue
+                    dest = adapter_dir / item.name
+                    if item.is_dir():
+                        shutil.copytree(item, dest)
+                    else:
+                        try:
+                            os.link(item, dest)
+                        except OSError:
+                            shutil.copy2(item, dest)
+                entry = self._find_entry_file(adapter_dir, entry_name)
+            if entry is None or not entry.is_file():
+                return {"ok": False, "error": f"插件包缺少入口：{entry_name}",
+                        "workdir": str(work)}
             req = json.dumps({
                 "action": "reveal",
                 "path": str(src_copy),
                 "output": str(work / "output"),
                 "password": password,
+                "options": options or {},
             }, ensure_ascii=False)
+            if entry.suffix.lower() == ".py":
+                cmd = [self._plugin_python(), "-X", "utf8", str(entry)]
+            else:
+                # 自包含插件：入口是可执行文件，整机不需要 Python。
+                cmd = [str(entry)]
             proc = subprocess.run(
-                [self._plugin_python(), "-X", "utf8", str(entry)],
+                cmd,
                 input=req, text=True, capture_output=True, encoding="utf-8",
-                timeout=60,
+                timeout=timeout,
             )
             try:
                 res = json.loads(proc.stdout)
