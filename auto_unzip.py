@@ -76,12 +76,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
 APP_NAME = "自动解压软件"
 WINDOW_TITLE = "批量自动解压"   # 窗口显示名称（APP_NAME 仍用于配置目录等内部逻辑）
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 PROJECT_URL = "https://github.com/qwbuleicewp/Batch-automatic-decompression"
 DISCLAIMER = (
     "本项目开源免费，仅供个人学习与交流使用。\n"
@@ -91,7 +92,9 @@ DISCLAIMER = (
 WATERMARK = "开源免费，仅供学习交流；商用侵权后果自负。"
 
 # GM 模式（仅本机私有）：唯一效果是不显示水印。
-# 判定条件：mod/ 里存在带 gm_secret 标记的 apate 私有插件，正常发布版没有。
+# 判定条件已与插件解耦：配置目录下存在独立标记文件 GM_FLAG_FILE 即生效。
+# 标记文件不随发布版分发，也没有界面入口；插件本身不再携带任何 GM 信息。
+GM_FLAG_FILE = "gm.mode"
 _GM_ACTIVE = False
 _WATERMARK_VIEWS: list = []
 
@@ -134,6 +137,14 @@ STRONG_SUFFIXES = (".zip", ".rar", ".7z")
 #: 文件头识别出的真实格式 → 强转时优先试的后缀
 KIND_SUFFIX = {"zip": ".zip", "rar": ".rar", "7z": ".7z"}
 
+#: 真实格式 → 还原成文件时该补的后缀。
+#: 插件适配器的输出文件名是主程序分配的 "output"（无后缀），直接投递主队列
+#: 会被当成"非压缩文件"跳过，必须按文件头补上正确扩展名。
+KIND_EXT = {
+    "zip": ".zip", "rar": ".rar", "7z": ".7z", "gzip": ".gz",
+    "bzip2": ".bz2", "xz": ".xz", "cab": ".cab", "zstd": ".zst", "tar": ".tar",
+}
+
 #: 带编号的文件名：stem.NNN+任意尾巴（NNN 为 2~4 位数字）
 #: 覆盖 xxxx.001 / xxxx.001删 / asd.001.jpg / asd.002.MP3
 #: 注意：单独一个这样的文件不一定是分卷，必须由 find_volume_group 找"组证据"
@@ -172,7 +183,10 @@ DEFAULT_SETTINGS = {
     "name_password_add": True,     # 提取的密码成功后自动加入密码组（默认开）
     "allow_multi_instance": False, # 是否允许多个窗口（默认否：再次运行只把已有窗口置前一次）
     "plugin_enable": False,        # 插件（mod）总开关：默认关，开启后添加文件才建 mod 目录
-    "gm_mode": False,              # 私有 GM 模式：仅隐藏水印，随 apate 私有插件自动判定
+    "gm_mode": False,              # 私有 GM 模式：仅隐藏水印，由独立标记 gm.mode 判定
+    "plugin_panel_width": 0,      # 插件面板宽度：0=随窗口自动，>0 为固定档位
+    "bil_options": {},             # bil 插件页选项快照（重建页面时恢复）
+    "apate_mode": "复制体一键解除", # apate 解除方式（重建页面时恢复）
     "engine_bandizip": "",         # 自定义 bz.exe 路径（留空自动查找）
     "engine_7z": "",               # 自定义 7z.exe 路径
 }
@@ -2793,7 +2807,24 @@ FONT_UI = ("Microsoft YaHei UI", 9)
 FONT_TITLE = ("Microsoft YaHei UI", 10, "bold")
 FONT_DROP = ("Microsoft YaHei UI", 10)
 FONT_HEADER = ("Microsoft YaHei UI", 13, "bold")
+# 插件面板专用字号（比主界面大一号，避免信息挤成一团）
+FONT_PLUGIN = ("Microsoft YaHei UI", 11)
+FONT_PLUGIN_TITLE = ("Microsoft YaHei UI", 12, "bold")
+FONT_PLUGIN_LOG = ("Consolas", 10)
 DROP_BG = "#f2f6f9"
+
+# 插件面板宽度档位：0=随窗口自动；其余为固定宽（设置里可记住）
+PLUGIN_WIDTH_CHOICES = (0, 480, 620)
+PLUGIN_WIDTH_MIN = 360
+PLUGIN_WIDTH_MAX = 2400
+
+# 开启插件时的目标窗口（屏幕 2560x1600、缩放 150% 的基准）：
+# 主界面 800 + 插件面板 700 = 1500 宽，1000 高；按屏幕占比与缩放等比放大/缩小。
+PLUGIN_BASE_MAIN_W = 800
+PLUGIN_BASE_SIDE_W = 700
+PLUGIN_BASE_H = 1000
+PLUGIN_BASE_SCALE = 1.5
+PLUGIN_BASE_SCREEN = (2560, 1600)
 
 # ---- 悬浮球配色（浅底 + 鲜艳图案）----
 BALL_BG_FACE = "#eef3f8"
@@ -3652,6 +3683,12 @@ def _show_properties(path: Path) -> bool:
         return False
 
 
+# Shell 拖放返回码（必须是正式 HRESULT，不是 1/2/3 之类的小整数）
+DRAGDROP_S_DROP = 0x00040100
+DRAGDROP_S_CANCEL = 0x00040101
+DRAGDROP_S_USEDEFAULTCURSORS = 0x00040102
+
+
 class _DropSourceCTypes:
     """最小 IDropSource 实现，供 SHDoDragDrop 使用。"""
 
@@ -3688,13 +3725,13 @@ class _DropSourceCTypes:
 
         def query_continue_drag(this, escape, keys):
             if escape:
-                return 1  # DRAGDROP_S_CANCEL
-            if not (keys & 0x0001):  # MK_LBUTTON
-                return 2  # DRAGDROP_S_DROP
-            return 0
+                return DRAGDROP_S_CANCEL
+            if not (keys & 0x0001):  # MK_LBUTTON 松开 = 放下
+                return DRAGDROP_S_DROP
+            return 0  # S_OK：继续拖
 
         def give_feedback(this, effect):
-            return 3  # DRAGDROP_S_USEDEFAULTCURSORS
+            return DRAGDROP_S_USEDEFAULTCURSORS
 
         self._callbacks = (QI(query_interface), ADDREF(add_ref), RELEASE(release),
                            QCD(query_continue_drag), GF(give_feedback))
@@ -3756,25 +3793,47 @@ def _shell_drag_data(paths: Sequence[Path]):
     shell32.SHCreateDataObject.restype = ctypes.c_long
 
     pidls = []
-    try:
-        for path in paths:
-            pidl = shell32.ILCreateFromPathW(str(Path(path).resolve()))
-            if pidl:
-                pidls.append(pidl)
-        if not pidls:
-            return None, shell32
-        array = (ctypes.c_void_p * len(pidls))(*pidls)
-        data = ctypes.c_void_p()
-        hr = shell32.SHCreateDataObject(
-            None, len(pidls), array, None,
-            ctypes.byref(iid_idataobject), ctypes.byref(data),
-        )
-        if hr != 0 or not data:
-            return None, shell32
-        return data, shell32
-    finally:
+    for path in paths:
+        pidl = shell32.ILCreateFromPathW(str(Path(path).resolve()))
+        if pidl:
+            pidls.append(pidl)
+    if not pidls:
+        return None, shell32, pidls
+    array = (ctypes.c_void_p * len(pidls))(*pidls)
+    data = ctypes.c_void_p()
+    hr = shell32.SHCreateDataObject(
+        None, len(pidls), array, None,
+        ctypes.byref(iid_idataobject), ctypes.byref(data),
+    )
+    # PIDL 必须活到 SHDoDragDrop 结束，不能在这里 ILFree（否则数据对象是悬空的）
+    if hr != 0 or not data:
         for pidl in pidls:
             shell32.ILFree(pidl)
+        return None, shell32
+    _PIDL_HOLD[int(data.value)] = (shell32, pidls)
+    return data, shell32
+
+
+#: 数据对象 -> 其持有的 PIDL，拖放结束后再释放（保持 _shell_drag_data 原签名）
+_PIDL_HOLD: dict = {}
+
+
+def _release_shell_drag_data(data) -> None:
+    if not data:
+        return
+    try:
+        key = int(data.value)
+    except (AttributeError, ValueError, TypeError):
+        key = 0
+    entry = _PIDL_HOLD.pop(key, None)
+    _release_com_object(data)
+    if entry:
+        shell32, pidls = entry
+        for pidl in pidls:
+            try:
+                shell32.ILFree(pidl)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _top_level_hwnd(root: tk.Misc) -> int:
@@ -3841,17 +3900,166 @@ def _drag_out_files(hwnd: int, paths: Sequence[Path]) -> bool:
             _LAST_DRAG_HRESULT = int(hr) & 0xffffffff
             return hr >= 0
         finally:
-            _release_com_object(data)
+            _release_shell_drag_data(data)
             if com_init >= 0:
                 ole32.OleUninitialize()
     except Exception:
         return False
 
 
+# ---------------------------------------------------------------- 队列拖出：Windows 规则
+#: 用系统自带 PowerShell 列出已打开的资源管理器窗口（HWND -> 当前目录）
+_PS_LIST_EXPLORER_WINDOWS = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$shell = New-Object -ComObject Shell.Application
+foreach ($w in $shell.Windows()) {
+    $p = $w.Document.Folder.Self.Path
+    if ($p) { Write-Output ("$($w.HWND)|$p") }
+}
+"""
+
+
+def _drive_of(path) -> str:
+    """取盘符 / UNC 根，作为同盘判定的依据。"""
+    p = Path(path)
+    try:
+        p = p.resolve()
+    except OSError:
+        pass
+    return (p.drive or str(p.anchor) or "").upper()
+
+
+def transfer_paths(paths: Sequence[Path], target_dir: Path,
+                   move: Optional[bool] = None) -> Tuple[list, list]:
+    """把文件/文件夹搬到目标目录：同盘移动、跨盘复制（Windows 资源管理器规则）。
+
+    move=None 时按每个源与目标的盘符自动判定；显式给 True/False 可强制。
+    批量搬运分散到有上限的线程池，I/O 与多核并用；单项失败不影响其它项。
+    返回 ([(源, 目标, 动作)], [错误])。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    dest = Path(target_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    jobs = []
+    for raw in paths:
+        src = Path(raw)
+        if not src.exists():
+            continue
+        target = dest / src.name
+        stem, suffix = os.path.splitext(src.name)
+        n = 1
+        while target.exists():
+            target = dest / f"{stem} ({n}){suffix}"
+            n += 1
+        same = _drive_of(src) == _drive_of(dest)
+        jobs.append((src, target, same if move is None else bool(move)))
+    if not jobs:
+        return [], []
+
+    def one(job):
+        src, dst, do_move = job
+        if do_move:
+            shutil.move(str(src), str(dst))
+        elif src.is_dir():
+            shutil.copytree(src, dst)
+        else:
+            shutil.copy2(src, dst)
+        return src, dst, "移动" if do_move else "复制"
+
+    results, errors = [], []
+    workers = min(4, max(1, (os.cpu_count() or 2) // 2), len(jobs))
+    with ThreadPoolExecutor(max_workers=workers,
+                            thread_name_prefix="queue-transfer") as pool:
+        futures = [pool.submit(one, job) for job in jobs]
+        for future in futures:
+            try:
+                results.append(future.result())
+            except Exception as exc:  # noqa: BLE001
+                errors.append(str(exc))
+    return results, errors
+
+
+def _drop_hit(x: int, y: int) -> Tuple[int, str]:
+    """返回鼠标落点的顶层窗口句柄与窗口类名（轻量，可在拖动中反复调用）。"""
+    if os.name != "nt":
+        return 0, ""
+    try:
+        from ctypes import wintypes
+
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.WindowFromPoint.argtypes = [POINT]
+        user32.WindowFromPoint.restype = wintypes.HWND
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR,
+                                         ctypes.c_int]
+        hwnd = int(user32.WindowFromPoint(POINT(int(x), int(y))) or 0)
+        if not hwnd:
+            return 0, ""
+        top = int(user32.GetAncestor(hwnd, 2) or hwnd)  # GA_ROOT
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(top, buf, 256)
+        return top, buf.value
+    except Exception:  # noqa: BLE001
+        return 0, ""
+
+
+def _desktop_dir() -> Path:
+    """系统桌面目录（考虑 OneDrive 重定向）。"""
+    try:
+        from ctypes import wintypes
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        shell32.SHGetFolderPathW.argtypes = [
+            wintypes.HWND, ctypes.c_int, wintypes.HANDLE,
+            wintypes.DWORD, wintypes.LPWSTR,
+        ]
+        shell32.SHGetFolderPathW.restype = ctypes.c_long
+        buf = ctypes.create_unicode_buffer(1024)
+        if shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf) == 0 and buf.value:
+            return Path(buf.value)
+    except Exception:  # noqa: BLE001
+        pass
+    return Path.home() / "Desktop"
+
+
+def _explorer_dir_for_hwnd(hwnd: int) -> Optional[Path]:
+    """查该资源管理器窗口当前显示的目录（Windows 自带 Shell COM）。"""
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             _PS_LIST_EXPLORER_WINDOWS],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=10, creationflags=0x08000000,  # CREATE_NO_WINDOW
+        )
+        for line in (proc.stdout or "").splitlines():
+            if "|" not in line:
+                continue
+            handle, path = line.split("|", 1)
+            if handle.strip() == str(hwnd) and path.strip():
+                return Path(path.strip())
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _drop_target_dir_at(x: int, y: int) -> Optional[Path]:
+    """落点目录：桌面 / 已打开的资源管理器窗口；识别不到返回 None。"""
+    top, cls = _drop_hit(x, y)
+    if cls in ("Progman", "WorkerW"):
+        return _desktop_dir()
+    if cls in ("CabinetWClass", "ExploreWClass"):
+        return _explorer_dir_for_hwnd(top)
+    return None
+
+
 class CanvasTreeView(tk.Canvas):
     """轻量 Canvas 版队列：水印画在最底层，行文字画在上面。"""
 
-    def __init__(self, master: tk.Misc, **kwargs) -> None:
+    def __init__(self, master: tk.Misc, row_h: int | None = None,
+                 header_h: int | None = None, font=None, **kwargs) -> None:
         super().__init__(master, highlightthickness=0, bd=0, bg="#ffffff", **kwargs)
         self.configure(takefocus=1)
         self._columns: List[str] = []
@@ -3864,17 +4072,116 @@ class CanvasTreeView(tk.Canvas):
         self._last_index: int | None = None
         self._yscroll = None
         self._offset = 0
-        self._row_h = 22
-        self._header_h = 26
+        self._row_h = int(row_h or 22)
+        self._header_h = int(header_h or 26)
+        self._font = font or FONT_UI
         self._tag_colors: dict = {}
         self._watermark_text = "" if _GM_ACTIVE else WATERMARK
         _WATERMARK_VIEWS.append(self)
+        spec = self._font if isinstance(self._font, (tuple, list)) else (str(self._font),)
+        self._measure_font = tkfont.Font(
+            root=self, family=spec[0],
+            size=spec[1] if len(spec) > 1 else 10,
+            weight=spec[2] if len(spec) > 2 else "normal")
+        self._visible_cells: list = []
+        self._tip = None
+        self._tip_job = None
+        self._tip_cell = None
+        self._tip_pos = (0, 0)
         self.bind("<Configure>", lambda _e: self._draw())
         self.bind("<MouseWheel>", self._on_wheel)
+        self.bind("<Motion>", self._on_cell_motion)
+        self.bind("<Leave>", lambda _e: self._hide_tip())
 
     def set_watermark(self, text: str) -> None:
         self._watermark_text = text
         self._draw()
+
+    # ---- 表格式列裁切 + 悬停全名 ----
+    def _clip_text(self, text: str, width: int) -> str:
+        """按列宽截断，超出部分不显示（末尾省略号），像资源管理器列表一样。"""
+        avail = max(0, int(width) - 12)
+        if avail <= 0 or not text:
+            return ""
+        font = self._measure_font
+        if font.measure(text) <= avail:
+            return text
+        ell = "…"
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if font.measure(text[:mid] + ell) <= avail:
+                lo = mid
+            else:
+                hi = mid - 1
+        return text[:lo] + ell
+
+    def _cell_at(self, x: int, y: int):
+        for cell in self._visible_cells:
+            if cell["x0"] <= x < cell["x1"] and cell["y0"] <= y < cell["y1"]:
+                return cell
+        return None
+
+    def _cancel_tip_job(self) -> None:
+        job = getattr(self, "_tip_job", None)
+        if job:
+            try:
+                self.after_cancel(job)
+            except tk.TclError:
+                pass
+            self._tip_job = None
+
+    def _hide_tip(self) -> None:
+        self._cancel_tip_job()
+        tip = getattr(self, "_tip", None)
+        if tip is not None:
+            try:
+                tip.destroy()
+            except tk.TclError:
+                pass
+            self._tip = None
+        self._tip_cell = None
+
+    def _show_tip(self) -> None:
+        self._tip_job = None
+        cell = getattr(self, "_tip_cell", None)
+        if not cell or not self.winfo_exists():
+            return
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except tk.TclError:
+                pass
+        tip = tk.Toplevel(self)
+        tip.overrideredirect(True)
+        try:
+            tip.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        tk.Label(tip, text=cell["full"], font=FONT_UI, bg="#ffffe0",
+                 fg="#222222", relief="solid", bd=1, padx=6, pady=3,
+                 justify="left", wraplength=520).pack()
+        x, y = getattr(self, "_tip_pos", (0, 0))
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        tip.geometry(f"+{max(0, min(x + 14, sw - 540))}"
+                     f"+{max(0, min(y + 18, sh - 90))}")
+        self._tip = tip
+
+    def _on_cell_motion(self, event) -> None:  # noqa: ANN001
+        # 按住左键是拖动，不弹提示（避免与拖影/拖放冲突）
+        if event.state & 0x0100:
+            self._hide_tip()
+            return
+        cell = self._cell_at(event.x, event.y)
+        if cell is None or not cell["clipped"]:
+            self._hide_tip()
+            return
+        if cell is self._tip_cell and self._tip is not None:
+            return
+        self._tip_cell = cell
+        self._tip_pos = (event.x_root, event.y_root)
+        self._cancel_tip_job()
+        self._tip_job = self.after(350, self._show_tip)
 
     # ---- Treeview-compatible API ----
     def heading(self, column: str, text: str = "") -> None:
@@ -4004,7 +4311,9 @@ class CanvasTreeView(tk.Canvas):
         return max(1, int((self.winfo_height() - self._header_h) / self._row_h))
 
     def _draw(self) -> None:
+        self._hide_tip()
         tk.Canvas.delete(self, "all")
+        self._visible_cells = []
         w, h = self.winfo_width(), self.winfo_height()
         if w <= 2 or h <= 2:
             return
@@ -4018,7 +4327,8 @@ class CanvasTreeView(tk.Canvas):
         for col in self._columns:
             width = self._widths.get(col, 100)
             self.create_text(x + 6, 5, text=self._heads.get(col, col),
-                             anchor="nw", font=("Microsoft YaHei UI", 9, "bold"),
+                             anchor="nw",
+                             font=(self._font[0], self._font[1], "bold"),
                              fill="#333333")
             x += width
 
@@ -4039,9 +4349,15 @@ class CanvasTreeView(tk.Canvas):
             for index, col in enumerate(self._columns):
                 width = self._widths.get(col, 100)
                 values = info["values"]
-                text = str(values[index]) if index < len(values) else ""
-                self.create_text(x + 6, y + 3, text=text, anchor="nw",
-                                 font=FONT_UI, fill=color)
+                full = str(values[index]) if index < len(values) else ""
+                shown = self._clip_text(full, width)
+                self.create_text(x + 6, y + 3, text=shown, anchor="nw",
+                                 font=self._font, fill=color)
+                self._visible_cells.append({
+                    "x0": x, "x1": x + width,
+                    "y0": y, "y1": y + self._row_h,
+                    "full": full, "clipped": shown != full,
+                })
                 x += width
         if self._yscroll:
             total = max(1, len(self._items))
@@ -4053,10 +4369,13 @@ class CanvasTreeView(tk.Canvas):
 class CanvasLogView(ttk.Frame):
     """轻量 Canvas 版日志：水印在最底层，日志文字在上层。"""
 
-    def __init__(self, master: tk.Misc, height: int = 10, **kwargs) -> None:
+    def __init__(self, master: tk.Misc, height: int = 10,
+                 line_h: int | None = None, font=None, **kwargs) -> None:
         super().__init__(master)
+        self._line_h = int(line_h or 16)
+        self._font = font or ("Consolas", 9)
         self._canvas = tk.Canvas(self, highlightthickness=0, bd=0, bg="#ffffff",
-                                 height=height * 16)
+                                 height=height * self._line_h)
         self._scroll = ttk.Scrollbar(self, orient="vertical",
                                      command=self.yview)
         self._canvas.pack(side="left", fill="both", expand=True)
@@ -4159,7 +4478,7 @@ class CanvasLogView(ttk.Frame):
         self.yview("scroll", -1 if event.delta > 0 else 1)
 
     def _visible_count(self) -> int:
-        return max(1, int(self._canvas.winfo_height() / 16))
+        return max(1, int(self._canvas.winfo_height() / self._line_h))
 
     def _draw(self) -> None:
         c = self._canvas
@@ -4174,8 +4493,8 @@ class CanvasLogView(ttk.Frame):
         start = max(0, min(self._offset, max(0, len(self._lines) - 1)))
         end = min(len(self._lines), start + self._visible_count() + 1)
         for row, line in enumerate(self._lines[start:end]):
-            c.create_text(6, row * 16 + 2, text=line, anchor="nw",
-                          font=("Consolas", 9), fill="#222222")
+            c.create_text(6, row * self._line_h + 2, text=line, anchor="nw",
+                          font=self._font, fill="#222222")
         total = max(1, len(self._lines))
         top = self._offset / total
         bottom = min(1.0, (self._offset + self._visible_count()) / total)
@@ -4184,26 +4503,57 @@ class CanvasLogView(ttk.Frame):
 
 # ---------------------------------------------------------------- 手机缓存目录
 
-#: 常见安卓 B 站缓存相对路径（U 盘/可移动盘符形态时可直接命中）
-PHONE_BIL_RELATIVE_DIRS = (
-    Path("Android/data/tv.danmaku.bili/download"),
-    Path("Android/data/com.bilibili.app.download/download"),
-    Path("Bilibili/download"),
-    Path("Download/Bilibili"),
+#: 国内 / 国际 B 站缓存目录。rel 用于盘符形态；packages 用于 MTP 形态找包名。
+PHONE_BIL_VARIANTS = {
+    "国内 bilibili": {
+        "rel": Path("Android/data/tv.danmaku.bili/download"),
+        "packages": ("tv.danmaku.bili",),
+    },
+    "国际 bilibili": {
+        "rel": Path("Android/data/com.bilbil.app.in/download"),
+        "packages": ("com.bilbil.app.in", "com.bilibili.app.in"),
+    },
+}
+DEFAULT_PHONE_BIL_VARIANT = "国内 bilibili"
+
+#: 手机被电脑识别时常套一层存储名（xx手机/内部存储/Android/data/...）
+PHONE_STORAGE_LAYERS = (
+    "", "内部存储", "内部存储空间", "手机存储", "Internal storage",
+    "Internal shared storage", "Phone storage", "sdcard",
 )
 
-#: Windows 自带 PowerShell 通过 Shell COM 找 MTP 手机里的缓存目录并打开。
-#: 只用系统组件，不装任何额外库；输出 ASCII 标记便于主程序解析。
-_PS_FIND_PHONE_BIL_CACHE = r"""
+#: 先确认设备管理器里确实有手机 / U 盘，再去找缓存目录（系统自带 PowerShell）
+_PS_LIST_PHONE_DEVICES = r"""
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'SilentlyContinue'
+try {
+    Get-CimInstance Win32_PnPEntity | Where-Object {
+        ($_.PNPClass -eq 'WPD' -or $_.Name -match 'Android|MTP|Portable|便携|手机')
+        -and $_.Name -notmatch 'Control device|Enumerator|Converted Portable|枚举|控制设备'
+    } | ForEach-Object { if ($_.Name) { Write-Output ('DEVICE|' + $_.Name) } }
+} catch {}
+try {
+    Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=2' | ForEach-Object {
+        Write-Output ('REMOVABLE|' + $_.DeviceID)
+    }
+} catch {}
+"""
+
+#: MTP 形态：递归找选定包名下的 download，支持设备/内部存储/Android/data/... 多层
+_PS_FIND_PHONE_BIL_CACHE = r"""
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'SilentlyContinue'
+$packages = @(__PACKAGES__)
 function Find-Cache($folder, $depth) {
-    if ($null -eq $folder -or $depth -gt 7) { return $null }
+    if ($null -eq $folder -or $depth -gt 9) { return $null }
     foreach ($item in $folder.Items()) {
         if (-not $item.IsFolder) { continue }
-        if ($item.Name -ieq 'tv.danmaku.bili' -or $item.Name -ieq 'com.bilibili.app.download') {
+        if ($packages -icontains $item.Name) {
             $inner = $item.GetFolder
             foreach ($child in $inner.Items()) {
-                if ($child.IsFolder -and $child.Name -ieq 'download') { return $child.GetFolder }
+                if ($child.IsFolder -and $child.Name -ieq 'download') {
+                    return $child.GetFolder
+                }
             }
         }
         $found = Find-Cache ($item.GetFolder) ($depth + 1)
@@ -4215,11 +4565,10 @@ $shell = New-Object -ComObject Shell.Application
 $thisPc = $shell.NameSpace(17)
 if ($null -ne $thisPc) {
     foreach ($device in $thisPc.Items()) {
-        $folder = $device.GetFolder
-        $target = Find-Cache $folder 0
+        $target = Find-Cache ($device.GetFolder) 0
         if ($null -ne $target) {
             $shell.Open($target.Self)
-            Write-Output 'FOUND'
+            Write-Output ('FOUND|' + $target.Title)
             exit 0
         }
     }
@@ -4227,33 +4576,67 @@ if ($null -ne $thisPc) {
 Write-Output 'NOTFOUND'
 """
 
+#: 最近一次 MTP 缓存目录的显示名（Shell 命名空间不是本地路径）
+LAST_PHONE_CACHE_DISPLAY = ""
 
-def find_phone_bil_cache_path() -> Path | None:
-    """盘符形态（U 盘 / 手机存储挂载）下直接找 B 站缓存目录。"""
+
+def _ps_run(script: str, timeout: int) -> str:
+    if os.name != "nt":
+        return ""
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, creationflags=0x08000000,  # CREATE_NO_WINDOW
+        )
+        return proc.stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def phone_devices_present() -> List[str]:
+    """设备管理器预检：返回检测到的手机 / 便携设备 / 可移动盘描述。"""
+    lines = [x.strip() for x in _ps_run(_PS_LIST_PHONE_DEVICES, 15).splitlines()]
+    skip = ("control device", "enumerator", "converted portable", "枚举", "控制设备")
+    return [x for x in lines
+            if x.startswith(("DEVICE|", "REMOVABLE|"))
+            and not any(word in x.lower() for word in skip)]
+
+
+def bil_cache_candidates(variant: str = DEFAULT_PHONE_BIL_VARIANT):
+    """盘符形态下所有候选路径：每个盘符 × 每种存储层（含"设备/内部存储"多套一层）。"""
+    info = PHONE_BIL_VARIANTS.get(variant, PHONE_BIL_VARIANTS[DEFAULT_PHONE_BIL_VARIANT])
+    rel = info["rel"]
     for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
         drive = Path(f"{letter}:\\")
-        if not drive.exists():
-            continue
-        for rel in PHONE_BIL_RELATIVE_DIRS:
-            candidate = drive / rel
+        for layer in PHONE_STORAGE_LAYERS:
+            yield drive / (Path(layer) / rel if layer else rel)
+
+
+def find_phone_bil_cache_path(variant: str = DEFAULT_PHONE_BIL_VARIANT) -> Path | None:
+    """盘符形态（U 盘 / 手机存储挂载）下按版本找 B 站缓存目录。"""
+    for candidate in bil_cache_candidates(variant):
+        try:
             if candidate.is_dir():
                 return candidate
+        except OSError:
+            continue
     return None
 
 
-def open_phone_bil_cache_shell() -> bool:
-    """MTP 形态：用 Windows 自带 PowerShell + Shell COM 打开手机里的缓存目录。"""
-    if os.name != "nt":
-        return False
-    try:
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-             _PS_FIND_PHONE_BIL_CACHE],
-            capture_output=True, text=True, encoding="utf-8", timeout=45,
-        )
-        return "FOUND" in (proc.stdout or "")
-    except (OSError, subprocess.SubprocessError):
-        return False
+def open_phone_bil_cache_shell(variant: str = DEFAULT_PHONE_BIL_VARIANT) -> bool:
+    """MTP 形态：按版本递归找缓存目录并打开资源管理器窗口。"""
+    global LAST_PHONE_CACHE_DISPLAY
+    LAST_PHONE_CACHE_DISPLAY = ""
+    info = PHONE_BIL_VARIANTS.get(variant, PHONE_BIL_VARIANTS[DEFAULT_PHONE_BIL_VARIANT])
+    packages = ",".join("'" + p + "'" for p in info["packages"])
+    script = _PS_FIND_PHONE_BIL_CACHE.replace("__PACKAGES__", packages)
+    out = _ps_run(script, 45)
+    for line in out.splitlines():
+        if line.strip().startswith("FOUND|"):
+            LAST_PHONE_CACHE_DISPLAY = line.strip().split("|", 1)[1]
+            return True
+    return False
 
 
 class App:
@@ -4336,19 +4719,18 @@ class App:
 
 
     # ---------------- 私有 GM 模式：只影响水印 ----------------
-    def _apate_gm_installed(self) -> bool:
-        """apate 私有插件存在且带 gm_secret 标记 => 本机 GM 模式。"""
+    def _gm_flag_present(self) -> bool:
+        """GM 唯一解锁条件：配置目录下有独立标记文件 gm.mode。
+
+        与插件完全解耦——装没装 apate、插件里有什么字段都不影响判定。
+        """
         try:
-            return any(
-                "apate" in str(info["manifest"].get("id", "")).lower()
-                and bool(info["manifest"].get("gm_secret"))
-                for info in self._scan_plugin_infos()
-            )
-        except (OSError, ValueError):
+            return (Path(self.settings.dir) / GM_FLAG_FILE).is_file()
+        except OSError:
             return False
 
     def _refresh_gm_mode(self) -> None:
-        gm = self._apate_gm_installed()
+        gm = self._gm_flag_present()
         self.settings.data["gm_mode"] = gm
         self.settings.save()
         apply_gm_watermark(gm)
@@ -4357,24 +4739,37 @@ class App:
     def _build_plugin_side_panel(self, root: tk.Tk) -> None:
         self._plugin_side_visible = False
         self._plugin_side_collapsed = False
+        self._plugin_base_width = 0      # 未开插件时的主界面宽度
+        self._plugin_base_geometry = ""  # 未开插件时的完整窗口几何
+        self._plugin_expanded = False    # 是否已因开启插件自动加宽窗口
+        self._plugin_auto_panel = 0      # 开启时按屏幕占比算出的面板宽度
         self.plugin_pages: dict = {}
         self._plugin_processing: set = set()
         self.current_plugin_page = "默认"
-        self.plugin_side = ttk.Frame(root, width=320, padding=(6, 6))
+        # ttk 的 Button/Checkbutton 不接受 -font，字号统一由具名样式控制
+        style = ttk.Style(root)
+        style.configure("Plugin.TButton", font=FONT_PLUGIN, padding=(5, 3))
+        style.configure("Plugin.TCheckbutton", font=FONT_PLUGIN)
+        self.plugin_side = ttk.Frame(root, width=420, padding=(10, 8))
         self.plugin_side_content = ttk.Frame(self.plugin_side)
         self.plugin_side_collapsed = ttk.Frame(self.plugin_side)
 
         head = ttk.Frame(self.plugin_side_content)
         head.pack(fill="x")
-        self.plugin_title_label = ttk.Label(head, text="插件面板", font=FONT_TITLE)
+        self.plugin_title_label = ttk.Label(head, text="插件面板", font=FONT_PLUGIN_TITLE)
         self.plugin_title_label.pack(side="left")
-        ttk.Button(head, text="◀ 收起", width=7,
+        self.btn_plugin_width = ttk.Button(
+            head, text="宽度 自动", width=11, style="Plugin.TButton",
+            command=self._cycle_plugin_side_width)
+        self.btn_plugin_width.pack(side="right", padx=(4, 0))
+        ttk.Button(head, text="◀ 收起", width=8, style="Plugin.TButton",
                    command=self._toggle_plugin_side_collapse).pack(side="right")
 
         ttk.Label(self.plugin_side_content, text="使用插件：",
-                  font=FONT_UI).pack(anchor="w", pady=(10, 2))
+                  font=FONT_PLUGIN).pack(anchor="w", pady=(10, 2))
         self.cmb_plugin_select = ttk.Combobox(
-            self.plugin_side_content, values=("默认",), state="readonly")
+            self.plugin_side_content, values=("默认",), state="readonly",
+            font=FONT_PLUGIN)
         self.cmb_plugin_select.current(0)
         self.cmb_plugin_select.pack(fill="x")
         self.cmb_plugin_select.bind("<<ComboboxSelected>>", self._on_plugin_page_changed)
@@ -4382,23 +4777,293 @@ class App:
         self.plugin_pages_container = ttk.Frame(self.plugin_side_content)
         self.plugin_pages_container.pack(fill="both", expand=True, pady=(8, 0))
 
-        ttk.Button(self.plugin_side_collapsed, text="插件 ▶",
+        ttk.Button(self.plugin_side_collapsed, text="插件 ▶", style="Plugin.TButton",
                    command=self._toggle_plugin_side_collapse).pack(fill="y", expand=True)
 
         self._build_default_plugin_page()
         self.plugin_side_content.pack(fill="both", expand=True)
         self.plugin_side.pack_propagate(False)
+        root.bind("<Configure>", self._on_root_configure_for_plugin, add="+")
         self._sync_plugin_side_panel()
+        self._apply_plugin_side_width()
+
+    def _root_geometry_size(self) -> Tuple[int, int]:
+        """取当前窗口宽高。窗口未映射时 geometry() 会返回 1x1，必须跳过。"""
+        candidates = (str(self.root.geometry()),
+                      str(self.settings.data.get("window_geometry") or ""),
+                      self._default_geometry())
+        for text in candidates:
+            try:
+                match = re.match(r"(\d+)x(\d+)", text)
+                if match and int(match.group(1)) > 200 and int(match.group(2)) > 100:
+                    return int(match.group(1)), int(match.group(2))
+            except (tk.TclError, ValueError):
+                continue
+        try:
+            w, h = int(self.root.winfo_width()), int(self.root.winfo_height())
+            if w > 200 and h > 100:
+                return w, h
+        except (tk.TclError, ValueError):
+            pass
+        return 900, 700
+
+    @staticmethod
+    def _geometry_position(geo: str) -> str:
+        match = re.match(r"\d+x\d+([+-]\d+[+-]\d+)", str(geo))
+        return match.group(1) if match else ""
+
+    def _plugin_side_width(self) -> int:
+        """面板宽度：自动档 = 未开插件时的主界面宽度（窗口整体加宽一份），
+        也可用「宽度」按钮锁档。
+        """
+        base = int(getattr(self, "_plugin_base_width", 0) or 0)
+        if base <= 0:
+            base, _ = self._root_geometry_size()
+        auto = max(PLUGIN_WIDTH_MIN, min(PLUGIN_WIDTH_MAX, base))
+        # 屏幕放不下"再加一份"时，面板就用实际能分到的新增宽度
+        auto = int(getattr(self, "_plugin_auto_panel", 0) or auto)
+        try:
+            chosen = int(self.settings.data.get("plugin_panel_width", 0) or 0)
+        except (TypeError, ValueError):
+            chosen = 0
+        if chosen not in PLUGIN_WIDTH_CHOICES:
+            chosen = 0
+        return chosen or auto
+
+    def _apply_plugin_side_width(self) -> None:
+        if not getattr(self, "plugin_side", None) or not self.plugin_side.winfo_exists():
+            return
+        width = 36 if self._plugin_side_collapsed else self._plugin_side_width()
+        self.plugin_side.configure(width=width)
+        btn = getattr(self, "btn_plugin_width", None)
+        if btn is not None:
+            try:
+                chosen = int(self.settings.data.get("plugin_panel_width", 0) or 0)
+            except (TypeError, ValueError):
+                chosen = 0
+            btn.configure(text="宽度 自动" if chosen == 0 else f"宽度 {chosen}")
+
+    def _cycle_plugin_side_width(self) -> None:
+        try:
+            current = int(self.settings.data.get("plugin_panel_width", 0) or 0)
+        except (TypeError, ValueError):
+            current = 0
+        if current not in PLUGIN_WIDTH_CHOICES:
+            current = 0
+        nxt = PLUGIN_WIDTH_CHOICES[(PLUGIN_WIDTH_CHOICES.index(current) + 1)
+                                   % len(PLUGIN_WIDTH_CHOICES)]
+        self.settings.data["plugin_panel_width"] = nxt
+        self.settings.save()
+        self._apply_plugin_side_width()
+        self.log(f"插件面板宽度：{'随窗口自动' if nxt == 0 else str(nxt) + ' 像素'}")
+
+    def _on_root_configure_for_plugin(self, event=None) -> None:  # noqa: ANN001
+        """主窗口拉大时插件面板同步变宽（子控件不缩成一团）。"""
+        if getattr(self, "_plugin_side_visible", False):
+            self._apply_plugin_side_width()
 
     def _build_default_plugin_page(self) -> None:
         page = ttk.Frame(self.plugin_pages_container)
-        ttk.Label(page, text="失败 / 跳过：", font=FONT_UI).pack(anchor="w")
-        text = ScrolledText(page, width=32, height=12, font=("Consolas", 9), wrap="word")
+        ttk.Label(page, text="失败 / 跳过：", font=FONT_PLUGIN).pack(anchor="w")
+        text = ScrolledText(page, width=48, height=16,
+                            font=FONT_PLUGIN_LOG, wrap="word")
         text.pack(fill="both", expand=True)
         text.configure(state="disabled")
         self.plugin_failed_text = text
         self.plugin_pages["默认"] = {
             "frame": page, "kind": "default", "text": text}
+
+    def _build_bil_options(self, parent: tk.Misc) -> None:
+        """bil 插件页 = 独立软件的选项面板（重新封装，不是只留两个下拉）。"""
+        saved = self.settings.data.get("bil_options") or {}
+        if not isinstance(saved, dict):
+            saved = {}
+        mode_map = {"0": "0 只音频", "1": "1 合成视频", "3": "3 音频+视频"}
+        dup_map = {"bracket": "自动重命名", "overwrite": "覆盖",
+                   "skip_keep": "跳过", "skip_delete": "跳过"}
+        self.bil_mode_var = tk.StringVar(
+            value=mode_map.get(str(saved.get("mode") or "3"), "3 音频+视频"))
+        self.bil_video_ext_var = tk.StringVar(
+            value=str(saved.get("video_ext") or "m4s"))
+        self.bil_output_mode_var = tk.StringVar(
+            value="自定义目录" if saved.get("output_mode") == "custom" else "源目录旁")
+        self.bil_output_dir_var = tk.StringVar(
+            value=str(saved.get("output_dir") or ""))
+        self.bil_excel_var = tk.BooleanVar(value=bool(saved.get("use_excel")))
+        self.bil_dup_var = tk.StringVar(
+            value=dup_map.get(str(saved.get("duplicates") or "bracket"), "自动重命名"))
+        variant = str(saved.get("variant") or DEFAULT_PHONE_BIL_VARIANT)
+        self.bil_variant_var = tk.StringVar(
+            value=variant if variant in PHONE_BIL_VARIANTS else DEFAULT_PHONE_BIL_VARIANT)
+        self.bil_phone_input_var = tk.StringVar(value="当前输入：（拖入或点手机缓存）")
+        self.bil_status_var = tk.StringVar(value="就绪")
+
+        # 一行一个选择项：Label 在左、控件在右并随面板宽度伸缩。
+        # 旧版一行塞两组，右半边会被挤出面板（"后缀"/"输出位"/"输出目"被截断）。
+        parent.columnconfigure(1, weight=1)
+
+        def add_row(index, label, widget):
+            ttk.Label(parent, text=label, font=FONT_PLUGIN).grid(
+                row=index, column=0, sticky="w", padx=(0, 6), pady=3)
+            widget.grid(row=index, column=1, sticky="ew", pady=3)
+
+        add_row(0, "输出模式：", ttk.Combobox(
+            parent, values=("0 只音频", "1 合成视频", "3 音频+视频"),
+            state="readonly", width=14, font=FONT_PLUGIN,
+            textvariable=self.bil_mode_var))
+        add_row(1, "视频后缀：", ttk.Combobox(
+            parent, values=("m4s", "mp4"), state="readonly", width=14,
+            font=FONT_PLUGIN, textvariable=self.bil_video_ext_var))
+        add_row(2, "重复项：", ttk.Combobox(
+            parent, values=("自动重命名", "覆盖", "跳过"), state="readonly",
+            width=14, font=FONT_PLUGIN, textvariable=self.bil_dup_var))
+        add_row(3, "输出位置：", ttk.Combobox(
+            parent, values=("源目录旁", "自定义目录"), state="readonly",
+            width=14, font=FONT_PLUGIN, textvariable=self.bil_output_mode_var))
+
+        dir_row = ttk.Frame(parent)
+        dir_row.columnconfigure(0, weight=1)
+        self.ent_bil_output_dir = ttk.Entry(
+            dir_row, textvariable=self.bil_output_dir_var, font=FONT_PLUGIN)
+        self.ent_bil_output_dir.grid(row=0, column=0, sticky="ew")
+        ttk.Button(dir_row, text="浏览…", width=7, style="Plugin.TButton",
+                   command=self._bil_pick_output_dir).grid(
+                       row=0, column=1, padx=(4, 0))
+        add_row(4, "输出目录：", dir_row)
+        add_row(5, "B 站版本：", ttk.Combobox(
+            parent, values=tuple(PHONE_BIL_VARIANTS), state="readonly",
+            width=14, font=FONT_PLUGIN, textvariable=self.bil_variant_var))
+
+        ttk.Checkbutton(parent, text="保留视频来源（Excel 索引存软件目录）",
+                        variable=self.bil_excel_var,
+                        style="Plugin.TCheckbutton").grid(
+                            row=6, column=0, columnspan=2,
+                            sticky="w", pady=(8, 2))
+
+        # 按钮分两行：默认自动宽度下也不会把最后一个按钮文字截断
+        btns = ttk.Frame(parent)
+        btns.columnconfigure(0, weight=1)
+        btns.columnconfigure(1, weight=1)
+        btns.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        items = (("手机缓存", self._open_phone_bil_cache),
+                 ("完整工具", self._bil_open_full_tool),
+                 ("输出目录", self._bil_open_output_dir))
+        for index, (text, command) in enumerate(items):
+            if index < 2:
+                ttk.Button(btns, text=text, style="Plugin.TButton",
+                           command=command).grid(
+                               row=0, column=index, sticky="ew",
+                               padx=(0 if index == 0 else 4, 0), pady=2)
+            else:
+                ttk.Button(btns, text=text, style="Plugin.TButton",
+                           command=command).grid(
+                               row=1, column=0, columnspan=2,
+                               sticky="ew", pady=(2, 0))
+
+        ttk.Label(parent, textvariable=self.bil_phone_input_var,
+                  font=FONT_PLUGIN, style="Hint.TLabel").grid(
+                      row=8, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.bil_progress = ttk.Progressbar(parent, mode="determinate", maximum=100)
+        self.bil_progress.grid(row=9, column=0, columnspan=2,
+                               sticky="ew", pady=(8, 0))
+        ttk.Label(parent, textvariable=self.bil_status_var, font=FONT_PLUGIN,
+                  style="Hint.TLabel").grid(row=10, column=0, columnspan=2,
+                                           sticky="w", pady=(2, 0))
+        # 选项一改就落盘：插件页重建（刷新下拉/开关插件）不会丢用户选择
+        for var in (self.bil_mode_var, self.bil_video_ext_var,
+                    self.bil_output_mode_var, self.bil_output_dir_var,
+                    self.bil_excel_var, self.bil_dup_var, self.bil_variant_var):
+            var.trace_add("write", self._save_bil_options)
+
+    def _save_bil_options(self, *_args) -> None:
+        if getattr(self, "_saving_bil_options", False):
+            return
+        self._saving_bil_options = True
+        try:
+            self.settings.data["bil_options"] = self._bil_options()
+            self.settings.save()
+        finally:
+            self._saving_bil_options = False
+
+    def _bil_pick_output_dir(self) -> None:
+        from tkinter import filedialog
+        choice = filedialog.askdirectory(parent=self.root, title="bil 输出文件夹")
+        if not choice:
+            return
+        self.bil_output_dir_var.set(choice)
+        self.bil_output_mode_var.set("自定义目录")
+        saved = self.settings.data.get("bil_options") or {}
+        if not isinstance(saved, dict):
+            saved = {}
+        saved["output_dir"] = choice
+        saved["output_mode"] = "custom"
+        self.settings.data["bil_options"] = saved
+        self.settings.save()
+
+    def _bil_open_output_dir(self) -> None:
+        custom = self.bil_output_dir_var.get().strip()
+        target = Path(custom) if custom else None
+        if target is None or not target.is_dir():
+            self.log("还没有可打开的输出目录：请先用「浏览…」选择，或处理一次缓存")
+            return
+        self._os_open(target)
+
+    def _bil_open_full_tool(self) -> None:
+        """「完整工具」= 双击插件 exe 的主机模式（不带 --serve 就进独立 GUI）。"""
+        name = self.cmb_plugin_select.get()
+        entry = self._find_plugin_adapter(name)
+        if entry is None:
+            self.log("未找到 bil 插件")
+            return
+        if entry.suffix.lower() != ".zip":
+            # 目录形态：exe 与 ffmpeg 同目录，直接双击即可
+            try:
+                os.startfile(str(entry))
+            except OSError as exc:
+                self.log(f"打开完整工具失败：{exc}")
+            return
+        cache = Path(self.settings.dir) / "tmp" / "bil_standalone"
+
+        def work() -> None:
+            try:
+                cache.mkdir(parents=True, exist_ok=True)
+                exe = cache / "bil.exe"
+                if not exe.is_file():
+                    with zipfile.ZipFile(entry) as zf:
+                        for member in ("bil.exe", "ffmpeg.exe"):
+                            if member in zf.namelist() and not (cache / member).is_file():
+                                with zf.open(member) as src, \
+                                        (cache / member).open("wb") as dst:
+                                    shutil.copyfileobj(src, dst)
+                if exe.is_file():
+                    os.startfile(str(exe))
+                else:
+                    self.ui_q.put(("log", "插件包里没有 bil.exe"))
+            except Exception as exc:  # noqa: BLE001
+                self.ui_q.put(("log", f"打开完整工具失败：{exc}"))
+
+        threading.Thread(target=work, name="bil-standalone", daemon=True).start()
+
+    def _bil_interrupt_current(self) -> None:
+        ctx = self.plugin_pages.get(self.cmb_plugin_select.get())
+        workdir = ctx.get("current_work") if ctx else ""
+        if not workdir:
+            self._plugin_log(self.cmb_plugin_select.get(), "当前没有正在处理的任务")
+            return
+        self._write_bil_control(Path(workdir) / "control.json", "stop")
+        self._plugin_log(self.cmb_plugin_select.get(), "已请求中断当前任务")
+
+    @staticmethod
+    def _write_bil_control(path: Path, action: str) -> None:
+        """纯文件控制通道：adapter 轮询它决定继续 / 暂停 / 中断。"""
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps({"action": action, "ts": time.time()},
+                                      ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
 
     def _rebuild_plugin_pages(self) -> None:
         for name, page in list(self.plugin_pages.items()):
@@ -4406,6 +5071,7 @@ class App:
                 continue
             page["frame"].destroy()
             self.plugin_pages.pop(name, None)
+        panel_w = self._plugin_side_width()
         for info in self._scan_plugin_infos():
             name = info["manifest"].get("name", info["path"].stem)
             ident = str(info["manifest"].get("id", "")).lower()
@@ -4415,49 +5081,47 @@ class App:
             page = ttk.Frame(self.plugin_pages_container)
             ctx: dict = {"frame": page, "kind": kind, "plugin": name,
                          "row_info": {}, "processing": False, "paused": False,
-                         "stop": False, "done": set()}
+                         "stop": False, "done": set(), "current_work": ""}
+
+            # ---- 专属选项区：固定高度，先 pack ----
+            opts = ttk.Frame(page)
+            opts.pack(fill="x")
             if kind == "restoreab":
-                ttk.Label(page, text="restoreab 密码：", font=FONT_UI).pack(anchor="w")
+                ttk.Label(opts, text="restoreab 密码：", font=FONT_PLUGIN).pack(anchor="w")
                 self.var_plugin_password = tk.StringVar(value="")
                 self.ent_plugin_password = ttk.Entry(
-                    page, textvariable=self.var_plugin_password, show="")
+                    opts, textvariable=self.var_plugin_password, show="",
+                    font=FONT_PLUGIN)
                 self.ent_plugin_password.pack(fill="x")
                 self.var_plugin_password.trace_add("write", self._on_plugin_password_changed)
                 self._load_plugin_password_from_rule()
             elif kind == "apate":
-                ttk.Label(page, text="解除方式：", font=FONT_UI).pack(anchor="w")
-                self.apate_mode_var = tk.StringVar(value="复制体一键解除")
+                ttk.Label(opts, text="解除方式：", font=FONT_PLUGIN).pack(anchor="w")
+                self.apate_mode_var = tk.StringVar(
+                    value=str(self.settings.data.get("apate_mode") or "复制体一键解除"))
                 ttk.Combobox(
-                    page, values=("复制体一键解除", "正常解除一次"),
+                    opts, values=("复制体一键解除", "正常解除一次"),
                     state="readonly", textvariable=self.apate_mode_var,
+                    font=FONT_PLUGIN,
                 ).pack(fill="x")
             elif kind == "bil":
-                ttk.Label(page, text="输出模式：", font=FONT_UI).pack(anchor="w")
-                self.bil_mode_var = tk.StringVar(value="3 音频+视频")
-                ttk.Combobox(
-                    page, values=("0 只音频", "1 合成视频", "3 音频+视频"),
-                    state="readonly", textvariable=self.bil_mode_var,
-                ).pack(fill="x")
-                ttk.Label(page, text="视频后缀：", font=FONT_UI).pack(anchor="w", pady=(4, 0))
-                self.bil_video_ext_var = tk.StringVar(value="m4s")
-                ttk.Combobox(
-                    page, values=("m4s", "mp4"), state="readonly",
-                    textvariable=self.bil_video_ext_var,
-                ).pack(fill="x")
-                ttk.Button(
-                    page, text="打开手机B站缓存",
-                    command=self._open_phone_bil_cache,
-                ).pack(fill="x", pady=(6, 0))
-            ttk.Label(page, text="插件队列（拖入文件）：", font=FONT_UI).pack(
-                anchor="w", pady=(8, 2))
-            tree = CanvasTreeView(page, height=7)
+                self._build_bil_options(opts)
+
+            # ---- 队列区：包一层 Frame，避免 side=left/right 与后面的
+            #      side=top 控件混 pack（旧版会把按钮、日志全挤成 1x1）----
+            ttk.Label(page, text="插件队列（拖入文件）：",
+                      font=FONT_PLUGIN).pack(anchor="w", pady=(8, 2))
+            queue_frame = ttk.Frame(page)
+            queue_frame.pack(fill="both", expand=True)
+            tree = CanvasTreeView(queue_frame, height=6, row_h=28,
+                                  header_h=32, font=FONT_PLUGIN)
             tree.heading("name", text="文件")
             tree.heading("status", text="状态")
             tree.heading("detail", text="说明")
-            tree.column("name", width=150, anchor="w")
-            tree.column("status", width=60, anchor="center")
-            tree.column("detail", width=110, anchor="w")
-            scroll = ttk.Scrollbar(page, orient="vertical", command=tree.yview)
+            tree.column("name", width=max(150, int(panel_w * 0.44)), anchor="w")
+            tree.column("status", width=max(64, int(panel_w * 0.16)), anchor="center")
+            tree.column("detail", width=max(110, int(panel_w * 0.38)), anchor="w")
+            scroll = ttk.Scrollbar(queue_frame, orient="vertical", command=tree.yview)
             tree.configure(yscrollcommand=scroll.set)
             tree.pack(side="left", fill="both", expand=True)
             scroll.pack(side="right", fill="y")
@@ -4476,19 +5140,28 @@ class App:
             )
             for seq, handler in bind_map:
                 tree.bind(seq, lambda e, h=handler, n=name: self._plugin_event(n, h, e))
+
+            # ---- 按钮行：固定高度 ----
             buttons = ttk.Frame(page)
-            buttons.pack(fill="x", pady=(4, 0))
+            buttons.pack(fill="x", pady=(6, 0))
             toggle_btn = ttk.Button(
-                buttons, text="开始", width=12,
+                buttons, text="开始", width=10, style="Plugin.TButton",
                 command=lambda n=name: self._toggle_plugin_queue(n))
             toggle_btn.pack(side="left")
             ctx["toggle_btn"] = toggle_btn
-            ttk.Button(buttons, text="清空队列", width=10,
+            if kind == "bil":
+                ttk.Button(buttons, text="中断当前", width=10, style="Plugin.TButton",
+                           command=self._bil_interrupt_current).pack(side="left", padx=(6, 0))
+            ttk.Button(buttons, text="清空队列", width=10, style="Plugin.TButton",
                        command=lambda n=name: self._clear_plugin_queue(n)).pack(side="right")
-            ttk.Label(page, text="插件日志：", font=FONT_UI).pack(anchor="w", pady=(8, 2))
-            log_view = CanvasLogView(page, height=6)
+
+            # ---- 日志区：固定高度，不与队列抢空间 ----
+            ttk.Label(page, text="插件日志：", font=FONT_PLUGIN).pack(
+                anchor="w", pady=(8, 2))
+            log_view = CanvasLogView(page, height=8, line_h=18,
+                                     font=FONT_PLUGIN_LOG)
             log_view.configure(state="disabled")
-            log_view.pack(fill="both", expand=True)
+            log_view.pack(fill="both")
             ctx["log_view"] = log_view
             self.plugin_pages[name] = ctx
 
@@ -4527,17 +5200,90 @@ class App:
         log_view.see("end")
         log_view.configure(state="disabled")
 
+    def _plugin_target_geometry(self) -> Tuple[int, int, int]:
+        """按屏幕占比等比算出开启插件时的窗口尺寸，返回 (总宽, 总高, 面板宽)。
+
+        基准：屏幕 2560x1600、缩放 150% 时窗口 (800+700)x1000；
+        主界面 / 面板按 8:7 分配；换屏幕或改缩放时按屏幕占比等比放大缩小，
+        不拉伸比例、不超出屏幕。只在开启插件那一刻算一次。
+        """
+        scale = self.ui_scale()
+        try:
+            screen_w = int(self.root.winfo_screenwidth())
+            screen_h = int(self.root.winfo_screenheight())
+        except (tk.TclError, ValueError):
+            screen_w, screen_h = PLUGIN_BASE_SCREEN
+        ratio = (min(screen_w / PLUGIN_BASE_SCREEN[0],
+                     screen_h / PLUGIN_BASE_SCREEN[1])
+                 * (scale / PLUGIN_BASE_SCALE))
+        ratio = round(ratio, 2)          # 消除 DPI 采样误差，基准屏上正好 1500x1000
+        ratio = max(0.5, min(2.0, ratio))
+        total_w = int((PLUGIN_BASE_MAIN_W + PLUGIN_BASE_SIDE_W) * ratio)
+        total_h = int(PLUGIN_BASE_H * ratio)
+        total_w = min(total_w, max(640, screen_w - 20))
+        total_h = min(total_h, max(420, screen_h - 40))
+        panel = int(total_w * PLUGIN_BASE_SIDE_W /
+                    (PLUGIN_BASE_MAIN_W + PLUGIN_BASE_SIDE_W))
+        panel = max(PLUGIN_WIDTH_MIN, min(panel, total_w - PLUGIN_WIDTH_MIN))
+        return total_w, total_h, panel
+
+    def _restore_plugin_window(self) -> None:
+        """关闭插件时完整还原开启前的窗口几何（宽、高、位置）。"""
+        geo = str(getattr(self, "_plugin_base_geometry", "") or "")
+        if re.match(r"\d+x\d+[+-]", geo):
+            try:
+                self.root.geometry(geo)
+            except tk.TclError:
+                pass
+        else:
+            width, height = self._root_geometry_size()
+            base = int(getattr(self, "_plugin_base_width", 0) or 0)
+            if base and width > base:
+                pos = self._geometry_position(str(self.root.geometry()))
+                self.root.geometry(f"{base}x{height}{pos}")
+        self._plugin_expanded = False
+        self._plugin_auto_panel = 0
+
     def _sync_plugin_side_panel(self) -> None:
         enabled = bool(self.settings.data.get("plugin_enable", False))
-        if enabled and not getattr(self, "_ball_mode", False):
+        want = enabled and not getattr(self, "_ball_mode", False)
+        if want and not self._plugin_side_visible and not self._plugin_expanded:
+            # 关 -> 开：按屏幕占比等比设定窗口 (800+700)x1000（150% 基准），
+            # 主界面与面板 8:7；只在开启时算一次，之后用户自由调整。
+            geo = str(self.root.geometry())
+            match = re.match(r"(\d+)x(\d+)(.*)", geo)
+            if not match or int(match.group(1)) <= 200 or int(match.group(2)) <= 100:
+                # 窗口尚未映射时 geometry() 返回 1x1，用默认几何构造有效基准
+                base_w, base_h = self._root_geometry_size()
+                geo = f"{base_w}x{base_h}{self._geometry_position(geo)}"
+            self._plugin_base_geometry = geo
+            self._plugin_base_width, _ = self._root_geometry_size()
+            total_w, total_h, panel = self._plugin_target_geometry()
+            self._plugin_auto_panel = panel
+            try:
+                screen_w = int(self.root.winfo_screenwidth())
+                screen_h = int(self.root.winfo_screenheight())
+            except (tk.TclError, ValueError):
+                screen_w, screen_h = PLUGIN_BASE_SCREEN
+            pos = re.match(r"\d+x\d+([+-]\d+)([+-]\d+)",
+                           self._plugin_base_geometry)
+            x, y = (int(pos.group(1)), int(pos.group(2))) if pos else (0, 0)
+            x = max(0, min(x, max(0, screen_w - total_w)))
+            y = max(0, min(y, max(0, screen_h - total_h)))
+            self.root.geometry(f"{total_w}x{total_h}+{x}+{y}")
+            self._plugin_expanded = True
+        if want:
             if not self.plugin_side.winfo_manager():
                 self.plugin_side.pack(side="right", fill="y")
             self._plugin_side_visible = True
+            self._apply_plugin_side_width()
             self._refresh_plugin_choices()
             self._refresh_failed_list()
         else:
             self.plugin_side.pack_forget()
             self._plugin_side_visible = False
+            if self._plugin_expanded:
+                self._restore_plugin_window()
 
     def _toggle_plugin_side_collapse(self) -> None:
         self._plugin_side_collapsed = not self._plugin_side_collapsed
@@ -4547,8 +5293,8 @@ class App:
             self.plugin_side.configure(width=36)
             self.plugin_side_collapsed.pack(fill="both", expand=True)
         else:
-            self.plugin_side.configure(width=300)
             self.plugin_side_content.pack(fill="both", expand=True)
+            self._apply_plugin_side_width()
 
     def _scan_plugin_infos(self) -> List[dict]:
         infos: List[dict] = []
@@ -4572,7 +5318,15 @@ class App:
                 manifest = None
             if isinstance(manifest, dict):
                 infos.append({"path": path, "manifest": manifest})
-        return infos
+        # zip 与目录常同时存在（开发者目录里就是），按 id 去重，避免下拉里
+        # 出现两个同名插件、页面字典互相覆盖。目录形态优先（不用每次解压）。
+        unique: dict = {}
+        for info in infos:
+            ident = str(info["manifest"].get("id") or info["path"].stem).lower()
+            old = unique.get(ident)
+            if old is None or (info["path"].is_dir() and not old["path"].is_dir()):
+                unique[ident] = info
+        return sorted(unique.values(), key=lambda i: i["path"].name.lower())
 
     def _refresh_plugin_choices(self) -> None:
         if not getattr(self, "cmb_plugin_select", None):
@@ -4601,33 +5355,69 @@ class App:
         self.plugin_failed_text.configure(state="disabled")
 
     # ---- 插件队列（拖入插件面板）----
-    def _plugin_candidate_passwords(self, source: Path) -> List[str]:
+    def _plugin_ui_snapshot(self, kind: str) -> dict:
+        """主线程在启动 worker 前调用：把 UI 值拍成普通 Python 值。
+
+        Tk 变量与控件**只能**在主线程访问。插件 worker 线程一律只读这份快照，
+        否则 StringVar.get() 会抛 "main thread is not in main loop" 把整个
+        worker 线程打崩，队列行永远停在「排队中」。
+        """
+        snap: dict = {"kind": kind, "password": "",
+                      "apate_mode": "复制体一键解除", "bil": {}}
+        pwd = getattr(self, "var_plugin_password", None)
+        if pwd is not None:
+            snap["password"] = pwd.get()
+        mode = getattr(self, "apate_mode_var", None)
+        if mode is not None:
+            snap["apate_mode"] = mode.get()
+        snap["bil"] = self._bil_options()
+        # 插件页被重建（开关插件 / 刷新下拉）后要恢复用户刚选的设置
+        self.settings.data["bil_options"] = dict(snap["bil"])
+        self.settings.data["apate_mode"] = snap["apate_mode"]
+        self.settings.save()
+        return snap
+
+    def _plugin_candidate_passwords(self, source: Path,
+                                    plugin_password: Optional[str] = None) -> List[str]:
+        """密码候选（可从后台线程调用：绝不读 Tk 变量）。
+
+        plugin_password 由主线程在启动 worker 前快照传入；不给时从规则文件读，
+        规则文件是普通文件 IO，线程安全。
+        """
+        # restoreab 只跑自己的还原逻辑：设定密码 -> 空密码 -> 密码组从上到下。
+        # 刻意不用 build_candidates / known_passwords / 优先规则 / 强转那套流程。
         result: List[str] = []
-        plugin_pwd = getattr(self, "var_plugin_password", None)
-        if plugin_pwd is not None and plugin_pwd.get():
-            result.append(plugin_pwd.get())
-        priority = []
+        seen: set = set()
+
+        def add(value: str) -> None:
+            if value not in seen:
+                seen.add(value)
+                result.append(value)
+
+        pwd = plugin_password if plugin_password is not None else self._read_restoreab_password()
+        if pwd:
+            add(pwd)
+        add("")
         try:
-            for cond, pwd in load_priority_rules(self.settings.priority_rules_file):
-                if cond.endswith(":restoreab") or "restoreab" in cond:
-                    priority.append(pwd)
+            for item in load_password_file(self.settings.password_file):
+                add(item)
         except OSError:
             pass
-        normal = build_candidates(
-            load_password_file(self.settings.password_file),
-            self.settings.known_passwords,
-            priority,
-        )
-        for pwd in normal:
-            if pwd not in result:
-                result.append(pwd)
         return result
 
     def _plugin_archive_result(self, name: str, source: Path,
                                restored: Path, workdir: str) -> None:
         folder = source.parent / f"{source.stem}_解压"
         folder.mkdir(parents=True, exist_ok=True)
-        target = folder / restored.name
+        # 适配器输出叫 "output"，没有后缀；按真实文件头补扩展名，主队列才认得。
+        ext = KIND_EXT.get(sniff_kind(restored), "") or restored.suffix or ".zip"
+        base = folder / f"{source.stem}_还原{ext}"
+        target = base
+        index = 1
+        while target.exists():
+            stem, suffix = os.path.splitext(base.name)
+            target = base.parent / f"{stem} ({index}){suffix}"
+            index += 1
         if restored.resolve() != target.resolve():
             shutil.move(str(restored), str(target))
         shutil.rmtree(workdir, ignore_errors=True)
@@ -4639,48 +5429,155 @@ class App:
         folder = source.parent / source.stem
         folder.mkdir(parents=True, exist_ok=True)
         dest_src = folder / source.name
-        if source.resolve() != dest_src.resolve() and source.exists():
-            shutil.move(str(source), str(dest_src))
+        # 只复制，不移动用户原文件（插件执行约束：原文件永不改动）
+        if source.resolve() != dest_src.resolve() and source.exists() and source.is_file():
+            shutil.copy2(str(source), str(dest_src))
         dest_restored = folder / f"解除_{source.stem}{restored.suffix or '.bin'}"
         shutil.move(str(restored), str(dest_restored))
         shutil.rmtree(workdir, ignore_errors=True)
         self.ui_q.put(("plugin_log", name,
                        f"解除结果不是压缩包，已与源文件一起放入：{folder}"))
 
-    def _run_apate_flow(self, name: str, plugin: str, source: Path, iid: str) -> None:
-        ctx = self.plugin_pages.get(name, {})
-        mode = getattr(self, "apate_mode_var", None)
-        loop = bool(mode and mode.get() == "复制体一键解除")
+    @staticmethod
+    def _cleanup_plugin_work(workdir: str) -> None:
+        # onefile 插件 exe 退出后 Windows 可能短暂仍占用文件（杀软扫描 / 子进程收尾），
+        # 重试几次再放弃，避免 tmp/plugin_work_* 残留。
+        if not workdir:
+            return
+        for _ in range(3):
+            shutil.rmtree(workdir, ignore_errors=True)
+            if not Path(workdir).exists():
+                return
+            time.sleep(0.2)
+
+    @staticmethod
+    def _parallel_io(items, fn, limit: Optional[int] = None):
+        """批量文件搬运分散到多个线程：I/O 与外部进程并行，不把负载压在单核。
+
+        线程数有上限（最多 4），避免机械盘/网络盘被并发拖垮；异常逐个向上抛，
+        由调用方决定如何记账。
+        """
+        items = list(items)
+        if not items:
+            return []
+        from concurrent.futures import ThreadPoolExecutor
+        workers = limit or min(4, max(1, (os.cpu_count() or 2) // 2), len(items))
+        with ThreadPoolExecutor(max_workers=workers,
+                               thread_name_prefix="plugin-io") as pool:
+            return list(pool.map(fn, items))
+
+    def _deliver_restoreab_result(self, name: str, source: Path,
+                                  result: dict, iid: str,
+                                  pwd_text: str = "") -> None:
+        """restoreab：把 B 层产物搬出临时目录交到用户手上。
+
+        适配器返回的是"已解压出来的文件"（或还原出的 rar/7z 容器），旧实现只写
+        一行日志就把产物留在 tmp/plugin_work_* 里，用户什么也拿不到。
+        """
+        workdir = result.get("workdir", "")
+        try:
+            produced = [Path(p) for p in (result.get("files") or []) if p]
+            if not produced:
+                self.ui_q.put(("plugin_log", name, f"还原失败：{source.name}（没有产物）"))
+                self.ui_q.put(("plugin_row_status", name, iid, "失败", "没有产物"))
+                return
+            out_dir = Path(result.get("output") or "")
+            base = source.parent / f"{source.stem}_还原"
+            target = base
+            index = 1
+            while target.exists():
+                target = base.parent / f"{base.name}({index})"
+                index += 1
+            target.mkdir(parents=True, exist_ok=True)
+
+            moves: List[Tuple[Path, Path]] = []
+            for item in produced:
+                if not item.is_file():
+                    continue
+                try:
+                    rel = item.relative_to(out_dir) if str(out_dir) else Path(item.name)
+                except ValueError:
+                    rel = Path(item.name)
+                dest = target / rel
+                stem, suffix = os.path.splitext(dest.name)
+                n = 1
+                while dest.exists():
+                    dest = dest.parent / f"{stem} ({n}){suffix}"
+                    n += 1
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                moves.append((item, dest))
+
+            def one(pair):
+                src, dst = pair
+                shutil.move(str(src), str(dst))
+                return dst
+
+            delivered = self._parallel_io(moves, one)
+            archives = [p for p in delivered if is_probably_archive(p)]
+            for arc in archives:
+                self.ui_q.put(("add_plugin_archive", str(arc)))
+            self.ui_q.put(("plugin_row_output", name, iid, str(target)))
+            suffix = f"（密码：{pwd_text}）" if pwd_text else ""
+            self.ui_q.put(("plugin_log", name,
+                           f"还原成功：{len(delivered)} 个文件 -> {target}{suffix}"))
+            self.ui_q.put(("plugin_row_status", name, iid, "成功",
+                           f"{len(delivered)} 个文件" + ("/已投递解压" if archives else "")))
+        except Exception as exc:  # noqa: BLE001
+            self.ui_q.put(("plugin_log", name, f"还原交付异常：{source.name} - {exc}"))
+            self.ui_q.put(("plugin_row_status", name, iid, "失败", str(exc)[:120]))
+        finally:
+            self._cleanup_plugin_work(workdir)
+
+    def _run_apate_flow(self, name: str, plugin: str, source: Path, iid: str,
+                        mode: str = "") -> None:
+        """解除伪装。mode 由主线程快照传入，worker 里绝不读 Tk 变量。
+
+        循环解除时中间产物常常不是压缩包（例如又套了一层伪装），此时让适配器
+        跳过"必须是压缩包"的校验，把中间文件交回给下一轮继续解。
+        """
+        loop = (mode or "复制体一键解除") == "复制体一键解除"
         current = source
         max_rounds = 5 if loop else 1
         revealed = False
-        for _round in range(max_rounds):
-            result = self._run_plugin_on_copy(plugin, current, "")
-            workdir = result.get("workdir", "")
-            if not result.get("ok"):
-                shutil.rmtree(workdir, ignore_errors=True)
-                self.ui_q.put(("plugin_log", name,
-                               f"解除失败：{source.name} - {result.get('error', '')}"))
-                self.ui_q.put(("plugin_row_status", name, iid, "跳过", "解除失败"))
+        workdirs: List[str] = []
+        try:
+            for _round in range(max_rounds):
+                last = _round == max_rounds - 1
+                opts = {"allow_non_archive": True} if (loop and not last) else {}
+                result = self._run_plugin_on_copy(plugin, current, "", options=opts)
+                workdir = result.get("workdir", "")
+                if workdir:
+                    workdirs.append(workdir)
+                if not result.get("ok"):
+                    self.ui_q.put(("plugin_log", name,
+                                   f"解除失败：{source.name} - {result.get('error', '')}"))
+                    self.ui_q.put(("plugin_row_status", name, iid, "跳过", "解除失败"))
+                    return
+                restored = Path(result.get("output", ""))
+                if not restored.is_file():
+                    continue
+                revealed = True
+                if header_is_archive(restored):
+                    self._plugin_archive_result(name, source, restored, workdir)
+                    self.ui_q.put(("plugin_row_status", name, iid, "成功", "已还原并解压"))
+                    return
+                if not last:
+                    # 适配器的输出文件名就是主程序分配的 "output"。若直接拿它当
+                    # 下一轮的源，src_copy 与 output 会撞成同一个文件（WinError 32）。
+                    # 在同一个 work 目录里换个名字再交给下一轮，收尾时自动清理。
+                    mid = Path(workdir) / f"mid_{_round + 1}.bin"
+                    shutil.copy2(str(restored), str(mid))
+                    current = mid
+                    continue
+                self._plugin_nonarchive_result(name, source, restored, workdir)
+                self.ui_q.put(("plugin_row_status", name, iid, "跳过", "非压缩包"))
                 return
-            restored = Path(result.get("output", ""))
-            if not restored.is_file():
-                shutil.rmtree(workdir, ignore_errors=True)
-                continue
-            revealed = True
-            if header_is_archive(restored):
-                self._plugin_archive_result(name, source, restored, workdir)
-                self.ui_q.put(("plugin_row_status", name, iid, "成功", "已还原并解压"))
-                return
-            if loop and _round < max_rounds - 1:
-                current = restored
-                continue
-            self._plugin_nonarchive_result(name, source, restored, workdir)
-            self.ui_q.put(("plugin_row_status", name, iid, "跳过", "非压缩包"))
-            return
-        if not revealed:
-            self.ui_q.put(("plugin_log", name, f"跳过：{source.name}（最多 5 次仍未解除）"))
-            self.ui_q.put(("plugin_row_status", name, iid, "跳过", "解除次数用尽"))
+            if not revealed:
+                self.ui_q.put(("plugin_log", name, f"跳过：{source.name}（最多 5 次仍未解除）"))
+                self.ui_q.put(("plugin_row_status", name, iid, "跳过", "解除次数用尽"))
+        finally:
+            for work in workdirs:
+                shutil.rmtree(work, ignore_errors=True)
 
     @staticmethod
     def _open_folder(target) -> bool:
@@ -4694,22 +5591,54 @@ class App:
             return False
 
     def _open_phone_bil_cache(self) -> None:
-        """直达已连接手机的 B 站缓存；找不到时退回「此电脑」。"""
-        folder = find_phone_bil_cache_path()
-        if folder is not None and self._open_folder(folder):
-            self.log(f"已打开手机 B 站缓存：{folder}")
+        """先做设备管理器预检，再按国内/国际版本定位缓存目录并作为输入。"""
+        variant_var = getattr(self, "bil_variant_var", None)
+        variant = (variant_var.get() if variant_var is not None
+                   else DEFAULT_PHONE_BIL_VARIANT)
+        if variant not in PHONE_BIL_VARIANTS:
+            variant = DEFAULT_PHONE_BIL_VARIANT
+        # 1) 设备管理器里确实有手机 / U 盘才继续
+        devices = phone_devices_present()
+        if not devices:
+            self.log("未检测到手机或 U 盘：请先在设备管理器确认设备已识别，"
+                     "手机还需开启「文件传输 / MTP」模式")
             return
-        if open_phone_bil_cache_shell():
-            self.log("已打开手机 B 站缓存（MTP 设备）")
+        self.log(f"已检测到 {len(devices)} 个便携 / 可移动设备，"
+                 f"按「{variant}」查找缓存目录…")
+        # 2) 盘符形态：本地路径，可直接作为 bil 的输入
+        folder = find_phone_bil_cache_path(variant)
+        if folder is not None:
+            if hasattr(self, "bil_phone_input_var"):
+                self.bil_phone_input_var.set(f"当前输入：{folder}")
+            self._open_folder(folder)
+            self.log(f"已打开并设为输入：{folder}")
+            name = self.cmb_plugin_select.get()
+            ctx = self.plugin_pages.get(name)
+            if ctx is not None and ctx.get("kind") == "bil":
+                self._add_plugin_queue([str(folder)])
+            else:
+                self.log("已记录输入目录；切到 bil 插件页后可拖入或再次点击本按钮加入队列")
             return
-        if self._open_folder("shell:MyComputerFolder"):
-            self.log("未找到手机缓存目录，已打开「此电脑」；请确认手机已连接并处于文件传输模式")
-        else:
-            self.log("未找到手机缓存目录，且无法打开资源管理器")
+        # 3) MTP 形态：Shell 命名空间不是本地路径，只能打开窗口
+        if open_phone_bil_cache_shell(variant):
+            display = LAST_PHONE_CACHE_DISPLAY or "download"
+            if hasattr(self, "bil_phone_input_var"):
+                self.bil_phone_input_var.set(f"MTP 缓存（{variant}）：{display}")
+            self.log(f"已打开 MTP 缓存目录（{variant} / {display}）；"
+                     "MTP 不是本地路径，请把 download 文件夹复制到电脑后再拖入插件面板")
+            return
+        rel = PHONE_BIL_VARIANTS[variant]["rel"]
+        self.log(f"未找到 {variant} 缓存目录（应位于 …/{rel}）；"
+                 "请确认设备已连接、目录存在，或切换 B 站版本")
 
     def _bil_options(self) -> dict:
+        """主线程快照 bil 页全部选项（独立软件的能力都以选项形式透传给适配器）。"""
         mode_var = getattr(self, "bil_mode_var", None)
         ext_var = getattr(self, "bil_video_ext_var", None)
+        out_var = getattr(self, "bil_output_mode_var", None)
+        dir_var = getattr(self, "bil_output_dir_var", None)
+        excel_var = getattr(self, "bil_excel_var", None)
+        dup_var = getattr(self, "bil_dup_var", None)
         mode = mode_var.get()[:1] if mode_var is not None else "0"
         ext = (ext_var.get().lower().lstrip(".")
                if ext_var is not None else "m4s")
@@ -4717,15 +5646,48 @@ class App:
             mode = "0"
         if ext not in ("m4s", "mp4"):
             ext = "m4s"
-        return {"mode": mode, "video_ext": ext}
+        output_mode = "custom" if (out_var is not None
+                                   and out_var.get() == "自定义目录") else "sibling"
+        output_dir = dir_var.get().strip() if dir_var is not None else ""
+        use_excel = bool(excel_var is not None and excel_var.get())
+        dup_map = {"自动重命名": "bracket", "覆盖": "overwrite", "跳过": "skip_keep"}
+        duplicates = dup_map.get(dup_var.get() if dup_var is not None else "", "bracket")
+        variant_var = getattr(self, "bil_variant_var", None)
+        variant = (variant_var.get() if variant_var is not None
+                   else DEFAULT_PHONE_BIL_VARIANT)
+        if variant not in PHONE_BIL_VARIANTS:
+            variant = DEFAULT_PHONE_BIL_VARIANT
+        return {"mode": mode, "video_ext": ext, "output_mode": output_mode,
+                "output_dir": output_dir, "use_excel": use_excel,
+                "duplicates": duplicates, "variant": variant}
 
-    def _run_bil_flow(self, name: str, plugin: str, source: Path, iid: str) -> None:
-        """bil 插件：只处理副本，输出放到源文件夹旁边的 <原名>_bil。"""
+    def _run_bil_flow(self, name: str, plugin: str, source: Path, iid: str,
+                      options: Optional[dict] = None) -> None:
+        """bil 插件：只处理副本，输出放到源文件夹旁边的 <原名>_bil。
+
+        options 必须由主线程快照后传入（worker 不能读 Tk 变量）；缺省值仅供
+        主线程下的诊断/测试直接调用。
+        """
         workdir = ""
+        ctx = self.plugin_pages.get(name)
+        opts = dict(options if options is not None else self._bil_options())
+        # 纯文件双通道：状态文件给主程序读进度/日志，控制文件给主程序写暂停/中断。
+        opts["status_file"] = "%WORKDIR%/status.json"
+        opts["control_file"] = "%WORKDIR%/control.json"
+        # Excel 索引固定保存在主程序 exe 同目录，不随产物搬走
+        opts["app_dir"] = str(_app_root())
+
+        def on_work(work: str) -> None:
+            if ctx is not None:
+                ctx["current_work"] = work
+                ctx["status_lines"] = 0
+            self._write_bil_control(Path(work) / "control.json", "run")
+
         try:
             result = self._run_plugin_on_copy(
-                plugin, source, "", options=self._bil_options())
+                plugin, source, "", options=opts, on_workdir=on_work)
             workdir = result.get("workdir", "")
+            status_ok = bool(workdir) and (Path(workdir) / "status.json").is_file()
             if not result.get("ok"):
                 self.ui_q.put(("plugin_log", name,
                                f"整理失败：{source.name} - {result.get('error', '')}"))
@@ -4733,44 +5695,78 @@ class App:
                                str(result.get("error", ""))[:120]))
                 return
             produced = [Path(p) for p in (result.get("files") or []) if p]
-            if not produced or not all(p.is_file() for p in produced):
+            produced = [p for p in produced if p.is_file()]
+            if not produced:
                 self.ui_q.put(("plugin_log", name, f"整理失败：{source.name}（无输出文件）"))
                 self.ui_q.put(("plugin_row_status", name, iid, "失败", "无输出文件"))
                 return
 
-            base = source.parent / f"{source.name}_bil"
-            target = base
-            index = 1
-            while target.exists():
-                target = base.parent / f"{base.name}({index})"
-                index += 1
-            target.mkdir(parents=True, exist_ok=True)
-            moved = 0
-            for src in produced:
-                dest = target / src.name
-                if dest.exists():
-                    stem, suffix = os.path.splitext(src.name)
-                    n = 1
-                    while dest.exists():
-                        dest = target / f"{stem} ({n}){suffix}"
-                        n += 1
-                shutil.move(str(src), str(dest))
-                moved += 1
+            custom = opts.get("output_mode") == "custom" and opts.get("output_dir")
+            if custom:
+                target = Path(str(opts["output_dir"]))
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                base = source.parent / f"{source.name}_bil"
+                target = base
+                index = 1
+                while target.exists():
+                    target = base.parent / f"{base.name}({index})"
+                    index += 1
+                target.mkdir(parents=True, exist_ok=True)
+            out_dir = Path(result.get("output") or "")
+            overwrite = opts.get("duplicates") == "overwrite"
 
-            ctx = self.plugin_pages.get(name)
-            info = ctx.get("row_info", {}).get(iid) if ctx else None
-            if isinstance(info, dict):
-                info["output"] = target
-            self.ui_q.put(("plugin_log", name, f"已整理 {moved} 个文件：{target}"))
-            for line in (result.get("log") or [])[-10:]:
-                self.ui_q.put(("plugin_log", name, str(line)))
-            self.ui_q.put(("plugin_row_status", name, iid, "成功", f"{moved} 个文件"))
+            moves: List[Tuple[Path, Path]] = []
+            for item in produced:
+                try:
+                    rel = item.relative_to(out_dir) if str(out_dir) else Path(item.name)
+                except ValueError:
+                    rel = Path(item.name)
+                dest = target / rel
+                if dest.exists():
+                    if overwrite:
+                        try:
+                            dest.unlink()
+                        except OSError:
+                            pass
+                    else:
+                        stem, suffix = os.path.splitext(dest.name)
+                        n = 1
+                        while dest.exists():
+                            dest = dest.parent / f"{stem} ({n}){suffix}"
+                            n += 1
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                moves.append((item, dest))
+
+            def one(pair):
+                src, dst = pair
+                shutil.move(str(src), str(dst))
+                return dst
+
+            delivered = self._parallel_io(moves, one)
+            self.ui_q.put(("plugin_row_output", name, iid, str(target)))
+            self.ui_q.put(("plugin_log", name, f"已整理 {len(delivered)} 个文件：{target}"))
+            if not status_ok:
+                for line in (result.get("log") or [])[-30:]:
+                    self.ui_q.put(("plugin_log", name, str(line)))
+            self.ui_q.put(("plugin_row_status", name, iid, "成功", f"{len(delivered)} 个文件"))
+            self.ui_q.put(("bil_status", "整理完成", 100))
         except Exception as exc:  # noqa: BLE001
             self.ui_q.put(("plugin_log", name, f"整理异常：{source.name} - {exc}"))
             self.ui_q.put(("plugin_row_status", name, iid, "失败", str(exc)[:120]))
         finally:
+            # 收尾前把最后一份状态交给主线程，避免 800ms 轮询漏掉尾部日志。
             if workdir:
-                shutil.rmtree(workdir, ignore_errors=True)
+                try:
+                    data = json.loads((Path(workdir) / "status.json").read_text(
+                        encoding="utf-8"))
+                    if isinstance(data, dict):
+                        self.ui_q.put(("bil_status_data", name, data))
+                except (OSError, ValueError):
+                    pass
+            if ctx is not None:
+                ctx["current_work"] = ""
+            self._cleanup_plugin_work(workdir)
 
     def _set_plugin_button(self, name: str, text: str) -> None:
         ctx = self.plugin_pages.get(name)
@@ -4816,6 +5812,8 @@ class App:
             return
         ctx["stop"] = True
         ctx["paused"] = False
+        if ctx.get("kind") == "bil" and ctx.get("current_work"):
+            self._write_bil_control(Path(ctx["current_work"]) / "control.json", "stop")
         for iid in ctx["tree"].get_children():
             ctx["tree"].delete(iid)
         ctx["row_info"].clear()
@@ -4834,10 +5832,14 @@ class App:
             ctx["paused"] = True
             self._set_plugin_button(name, "继续")
             self._plugin_log(name, "已暂停（当前文件处理完后停下）")
+            if ctx.get("kind") == "bil" and ctx.get("current_work"):
+                self._write_bil_control(Path(ctx["current_work"]) / "control.json", "pause")
         else:
             ctx["paused"] = False
             self._set_plugin_button(name, "暂停")
             self._plugin_log(name, "已继续")
+            if ctx.get("kind") == "bil" and ctx.get("current_work"):
+                self._write_bil_control(Path(ctx["current_work"]) / "control.json", "resume")
 
     def _process_plugin_queue(self, name: str | None = None) -> None:
         name = name or self.cmb_plugin_select.get()
@@ -4851,6 +5853,8 @@ class App:
         ctx["stop"] = False
         ctx["done"] = set()
         self._set_plugin_button(name, "暂停")
+        # 关键：所有 UI 值必须在主线程拍快照，worker 只读普通值。
+        snapshot = self._plugin_ui_snapshot(ctx.get("kind"))
 
         def worker() -> None:
             try:
@@ -4872,27 +5876,28 @@ class App:
                     self.ui_q.put(("plugin_log", name, f"处理：{source.name}"))
                     if ctx.get("kind") == "restoreab":
                         succeeded = False
-                        for pwd in self._plugin_candidate_passwords(source):
+                        for pwd in self._plugin_candidate_passwords(
+                                source, snapshot.get("password")):
                             result = self._run_plugin_on_copy(
                                 ctx["plugin"], source, pwd)
                             if result.get("ok"):
-                                self.ui_q.put((
-                                    "plugin_log", name,
-                                    f"还原成功：{result.get('output', '')} "
-                                    f"（密码：{display_password(pwd)}）"))
-                                self.ui_q.put(("plugin_row_status", name, iid,
-                                               "成功", display_password(pwd)))
+                                self._deliver_restoreab_result(
+                                    name, source, result, iid,
+                                    display_password(pwd))
                                 succeeded = True
                                 break
+                            self._cleanup_plugin_work(result.get("workdir", ""))
                         if not succeeded:
                             self.ui_q.put(("plugin_log", name,
                                            f"失败：{source.name}（所有密码均失败）"))
                             self.ui_q.put(("plugin_row_status", name, iid,
                                            "失败", "密码失败"))
                     elif ctx.get("kind") == "apate":
-                        self._run_apate_flow(name, ctx["plugin"], source, iid)
+                        self._run_apate_flow(name, ctx["plugin"], source, iid,
+                                             snapshot.get("apate_mode", ""))
                     elif ctx.get("kind") == "bil":
-                        self._run_bil_flow(name, ctx["plugin"], source, iid)
+                        self._run_bil_flow(name, ctx["plugin"], source, iid,
+                                           dict(snapshot.get("bil") or {}))
                     else:
                         result = self._run_plugin_on_copy(ctx["plugin"], source, "")
                         status = "成功" if result.get("ok") else "失败"
@@ -4992,11 +5997,50 @@ class App:
         if panel is not None and getattr(panel, "var_priority_rules", None) and panel.var_priority_rules.get():
             panel._reload_rules_text()
 
+    def _apply_bil_status(self, ctx: dict, data: dict) -> None:
+        """主线程：把一份状态快照反映到进度条、状态文字与增量日志。"""
+        try:
+            done = int(data.get("done") or 0)
+            total = int(data.get("total") or 0)
+        except (TypeError, ValueError):
+            done, total = 0, 0
+        pct = int(done * 100 / total) if total else 0
+        state = str(data.get("state") or "running")
+        label = {"paused": "已暂停", "stopping": "正在中断", "pausing": "正在暂停",
+                 "done": "整理完成"}.get(state, "处理中")
+        var = getattr(self, "bil_status_var", None)
+        if var is not None:
+            var.set(f"{label}  {done}/{total or '?'} 项")
+        bar = getattr(self, "bil_progress", None)
+        if bar is not None and bar.winfo_exists():
+            bar.configure(value=pct)
+        logs = data.get("logs") or []
+        seen = int(ctx.get("status_lines") or 0)
+        if len(logs) > seen:
+            for line in logs[seen:]:
+                self._plugin_log(ctx["plugin"], str(line))
+            ctx["status_lines"] = len(logs)
+
+    def _poll_bil_status(self) -> None:
+        """读适配器写出的状态文件：实时进度 + 增量日志（纯文件通道，跨进程可靠）。"""
+        for ctx in self.plugin_pages.values():
+            if ctx.get("kind") != "bil" or not ctx.get("current_work"):
+                continue
+            path = Path(ctx["current_work"]) / "status.json"
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict):
+                self._apply_bil_status(ctx, data)
+            break
+
     def _periodic_plugin_refresh(self) -> None:
         if self._shutdown.is_set():
             return
         if self._plugin_side_visible and not self._plugin_side_collapsed:
             self._refresh_failed_list()
+        self._poll_bil_status()
         self.root.after(800, self._periodic_plugin_refresh)
 
     # ---------------- 插件调用：始终复制副本 ----------------
@@ -5038,7 +6082,8 @@ class App:
 
     def _run_plugin_on_copy(self, plugin_name: str, source: Path,
                             password: str = "",
-                            options: Optional[dict] = None) -> dict:
+                            options: Optional[dict] = None,
+                            on_workdir: Optional[Callable[[str], None]] = None) -> dict:
         """插件只处理临时副本，绝不改动原文件。"""
         adapter = self._find_plugin_adapter(plugin_name)
         if adapter is None:
@@ -5057,6 +6102,11 @@ class App:
         tmp_root = Path(self.settings.dir) / "tmp"
         tmp_root.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix="plugin_work_", dir=str(tmp_root)))
+        if on_workdir is not None:
+            try:
+                on_workdir(str(work))
+            except Exception:  # noqa: BLE001 - 通知失败不影响插件执行
+                pass
         try:
             src_copy = work / source.name
             if source.is_dir():
@@ -5087,22 +6137,31 @@ class App:
             if entry is None or not entry.is_file():
                 return {"ok": False, "error": f"插件包缺少入口：{entry_name}",
                         "workdir": str(work)}
+            # %WORKDIR% 让插件可以把状态/控制文件放进本次临时目录，主程序
+            # 无需预知 work 路径就能做实时进度与暂停/中断。
+            resolved = {}
+            for key, value in (options or {}).items():
+                if isinstance(value, str):
+                    value = value.replace("%WORKDIR%", str(work))
+                resolved[key] = value
             req = json.dumps({
                 "action": "reveal",
                 "path": str(src_copy),
                 "output": str(work / "output"),
                 "password": password,
-                "options": options or {},
+                "options": resolved,
             }, ensure_ascii=False)
             if entry.suffix.lower() == ".py":
-                cmd = [self._plugin_python(), "-X", "utf8", str(entry)]
+                cmd = [self._plugin_python(), "-X", "utf8", str(entry), "--serve"]
             else:
-                # 自包含插件：入口是可执行文件，整机不需要 Python。
-                cmd = [str(entry)]
+                # 双模插件 exe：带 --serve 进从机模式（双击才是独立 GUI 主机）
+                cmd = [str(entry), "--serve"]
+            # 静默：Windows 下不弹控制台黑框（py 解释器与 console exe 都需要）
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
             proc = subprocess.run(
                 cmd,
                 input=req, text=True, capture_output=True, encoding="utf-8",
-                timeout=timeout,
+                timeout=timeout, creationflags=flags,
             )
             try:
                 res = json.loads(proc.stdout)
@@ -6020,7 +7079,7 @@ class App:
         src = info.get("src")
         output = info.get("output")
         status = info.get("status", "")
-        if status == "success" and output is not None:
+        if status in ("success", "成功") and output is not None:
             output = Path(output)
             if output.is_file():
                 return output, output.parent
@@ -6042,14 +7101,15 @@ class App:
         status = info.get("status", "")
         output = info.get("output")
         file_path, folder_path = self._row_paths(iid)
-        if status == "success" and output is not None:
+        if status in ("success", "成功") and output is not None:
             # 解压成功：落点是单文件 → 开文件；多文件/文件夹 → 开文件夹
             out = Path(output)
             is_file = out.is_file()
             target = file_path if is_file else folder_path
         else:
-            # 未解压 / 处理中 / 失败 / 跳过 / 取消：打开原压缩包本身
-            target = file_path
+            # 未解压 / 处理中 / 失败 / 跳过 / 取消：打开原包；
+            # 若队列项是文件夹（如 bil 缓存目录），就打开它所在的文件夹
+            target = file_path or folder_path
         what = "文件" if target and Path(target).is_file() else "文件夹"
         if target is None or not self._os_open(target):
             name = self.tree.item(iid, "values")[0] if self.tree.exists(iid) else "该项"
@@ -6119,7 +7179,7 @@ class App:
     # ---- Windows 风格选择 / 拖出 / 右键 / 快捷键 ----
     def _operation_path_for_iid(self, iid: str) -> Optional[Path]:
         info = self._row_info.get(iid, {})
-        if info.get("status") == "success" and info.get("output"):
+        if info.get("status") in ("success", "成功") and info.get("output"):
             out = Path(info["output"])
             if out.exists():
                 return out
@@ -6158,28 +7218,156 @@ class App:
         self._queue_drag_state = {
             "x": event.x_root, "y": event.y_root, "started": False}
 
+    # ---- 拖出软件界面：同盘移动、跨盘复制 ----
+    def _ensure_external_drag(self, paths: List[Path], x: int, y: int) -> None:
+        ext = getattr(self, "_ext_drag", None)
+        if ext is None:
+            tip = tk.Toplevel(self.root)
+            tip.overrideredirect(True)
+            try:
+                tip.attributes("-topmost", True)
+                tip.attributes("-alpha", 0.92)
+            except tk.TclError:
+                pass
+            label = tk.Label(tip, text="", font=FONT_PLUGIN, bg="#f2f7ff",
+                             fg="#204a87", relief="solid", bd=1, padx=10, pady=6)
+            label.pack()
+            ext = {"tip": tip, "label": label, "paths": list(paths),
+                   "target": None}
+            self._ext_drag = ext
+            self._drag_dir_cache = {}  # 本次拖动的落点解析缓存（按顶层 HWND）
+        ext["paths"] = list(paths) or ext["paths"]
+        top, cls = _drop_hit(x, y)
+        cache = getattr(self, "_drag_dir_cache", None)
+        if cache is None:
+            cache = {}
+            self._drag_dir_cache = cache
+        if top in cache:
+            folder = cache[top]
+        else:
+            # 只对每个窗口解析一次，避免 motion 里反复启动 PowerShell
+            folder = _drop_target_dir_at(x, y)
+            cache[top] = folder
+        if cls in ("Progman", "WorkerW"):
+            hint = "桌面"
+        elif cls in ("CabinetWClass", "ExploreWClass"):
+            hint = folder.name if folder else "资源管理器窗口"
+        else:
+            hint = "目标文件夹"
+        if folder is not None:
+            same = all(_drive_of(p) == _drive_of(folder) for p in ext["paths"])
+            action = "移动" if same else "复制"
+        else:
+            action = "移动/复制"
+        ext["target"] = folder
+        ext["label"].configure(
+            text=f"{action} {len(ext['paths'])} 个项目 → {hint}")
+        ext["tip"].geometry(f"+{int(x) + 16}+{int(y) + 16}")
+
+    def _stop_external_drag(self) -> None:
+        ext = getattr(self, "_ext_drag", None)
+        if ext is not None:
+            try:
+                ext["tip"].destroy()
+            except tk.TclError:
+                pass
+            self._ext_drag = None
+
+    def _finish_external_drag(self, x: int, y: int, ext: dict,
+                              tree, row_info: dict) -> None:
+        """松开在软件外：解析落点后按盘符规则执行，后台线程搬运不卡界面。"""
+        # 优先复用拖动过程中已解析并显示在拖影上的落点，保证"显示=实际执行"
+        target = ext.get("target")
+        if target is None:
+            target = _drop_target_dir_at(x, y)
+        if target is None:
+            from tkinter import filedialog
+            choice = filedialog.askdirectory(parent=self.root,
+                                            title="拖放目标：请选择文件夹")
+            if not choice:
+                self.log("拖放已取消：未识别到可放置的文件夹")
+                return
+            target = Path(choice)
+        paths = list(ext["paths"])
+        self.log(f"拖出中：{len(paths)} 个项目 → {target}（同盘移动 / 跨盘复制）")
+
+        def work() -> None:
+            results, errors = transfer_paths(paths, target)
+            self.ui_q.put(("drag_done", str(target), results, errors,
+                           tree, row_info))
+
+        threading.Thread(target=work, name="queue-drag-transfer", daemon=True).start()
+
+    def _remove_queue_iids(self, iids, tree=None, row_info=None) -> int:
+        """只移动队列信息（删行），不动磁盘文件；活动中的任务不动。"""
+        tree = tree or self.tree
+        row_info = self._row_info if row_info is None else row_info
+        removed = 0
+        for iid in iids:
+            if not tree.exists(iid):
+                continue
+            values = tree.item(iid, "values")
+            status = str(values[1]) if len(values) > 1 else ""
+            if status in ("排队中", "处理中"):
+                continue  # 已投递给 worker，删行会造成"行没了但仍在解压"
+            info = row_info.get(iid) or {}
+            src = info.get("src")
+            tree.delete(iid)
+            row_info.pop(iid, None)
+            if src is not None:
+                self._release_path(Path(src))
+            removed += 1
+        return removed
+
     def _on_queue_motion(self, event) -> None:  # noqa: ANN001
         state = getattr(self, "_queue_drag_state", None)
         if not state:
             return
-        if state.get("started"):
-            self._set_plugin_drop_hint(bool(self._plugin_drop_target()))
-            return
-        if abs(event.x_root - state["x"]) + abs(event.y_root - state["y"]) < 8:
-            return
-        state["started"] = True
-        state["paths"] = self._selected_target_paths()
+        if not state.get("started"):
+            if abs(event.x_root - state["x"]) + abs(event.y_root - state["y"]) < 8:
+                return
+            state["started"] = True
+            # 已投递给 worker 的"排队中/处理中"项不参与拖动，否则行与磁盘
+            # 文件会不同步（行被移走、解压任务却还在跑）。
+            pairs = []
+            for iid in self._selected_iids():
+                values = self.tree.item(iid, "values")
+                status = str(values[1]) if len(values) > 1 else ""
+                if status in ("排队中", "处理中"):
+                    continue
+                path = self._operation_path_for_iid(iid)
+                if path is not None:
+                    pairs.append((iid, path))
+            state["iids"] = tuple(i for i, _ in pairs)
+            state["paths"] = [p for _, p in pairs]
         self._set_plugin_drop_hint(bool(self._plugin_drop_target()))
+        paths = state.get("paths") or []
+        top, _cls = _drop_hit(event.x_root, event.y_root)
+        own = _top_level_hwnd(self.root)
+        if paths and top and top != own and not self._plugin_drop_target():
+            self._ensure_external_drag(paths, event.x_root, event.y_root)
+        else:
+            self._stop_external_drag()
 
     def _on_queue_button_release(self, event) -> None:  # noqa: ANN001
         state = getattr(self, "_queue_drag_state", None)
+        ext = getattr(self, "_ext_drag", None)
         if state and state.get("started"):
-            name = self._plugin_drop_target()
             paths = state.get("paths") or []
-            if name and paths:
+            iids = list(state.get("iids") or ())
+            name = self._plugin_drop_target()
+            if ext is not None and paths:
+                self._finish_external_drag(event.x_root, event.y_root, ext,
+                                           self.tree, self._row_info)
+            elif name and paths:
+                # 软件内：只把队列信息搬到插件队列，磁盘文件一律不动
                 self.cmb_plugin_select.set(name)
                 self._on_plugin_page_changed()
                 self._add_plugin_queue([str(p) for p in paths])
+                moved = self._remove_queue_iids(iids)
+                self.log(f"已把 {moved} 条队列信息移到插件「{name}」"
+                         f"（源文件/文件夹未移动）")
+        self._stop_external_drag()
         self._set_plugin_drop_hint(False)
         self._queue_drag_state = None
 
@@ -6492,6 +7680,58 @@ class App:
                         page["tree"].item(iid, values=(name, message[3], message[4]),
                                           tags=(tag,))
                         old["status"] = message[3]
+                elif kind == "drag_done":
+                    _, dest, results, errs, tree, row_info = message
+                    moves = sum(1 for r in results if r[2] == "移动")
+                    copies = len(results) - moves
+                    self.log(f"拖出完成：移动 {moves} 项、复制 {copies} 项 → {dest}")
+                    if errs:
+                        self.log(f"拖放失败 {len(errs)} 项：{str(errs[0])[:120]}")
+                    # 移动后不删行，而是把行的 src / output 同步到新落点，
+                    # 这样双击仍能在新位置打开（用户要的"队列同步一下"）。
+                    updates = {str(r[0]).lower(): r[1] for r in results
+                               if r[2] == "移动"}
+                    changed = 0
+                    for iid, info in list(row_info.items()):
+                        hit = None
+                        for key in ("src", "output"):
+                            value = info.get(key)
+                            if value and str(value).lower() in updates:
+                                hit = (key, str(value).lower())
+                                break
+                        if not hit:
+                            continue
+                        key, old = hit
+                        new = updates[old]
+                        self._release_path(Path(old))
+                        info[key] = new
+                        if key == "src":
+                            out = info.get("output")
+                            if (out and str(out).lower() not in updates
+                                    and not Path(out).exists()):
+                                info["output"] = None  # 旧落点已失效
+                            if tree.exists(iid):
+                                values = tree.item(iid, "values")
+                                tree.item(iid, values=(new.name, *values[1:]))
+                        changed += 1
+                    if changed:
+                        self.log(f"队列已同步到新落点：{changed} 行")
+                elif kind == "bil_status_data":
+                    page = self.plugin_pages.get(message[1])
+                    if page is not None and isinstance(message[2], dict):
+                        self._apply_bil_status(page, message[2])
+                elif kind == "bil_status":
+                    var = getattr(self, "bil_status_var", None)
+                    if var is not None:
+                        var.set(str(message[1]))
+                    bar = getattr(self, "bil_progress", None)
+                    if bar is not None and bar.winfo_exists():
+                        bar.configure(value=int(message[2]))
+                elif kind == "plugin_row_output":
+                    page = self.plugin_pages.get(message[1])
+                    info = page.get("row_info", {}).get(message[2]) if page else None
+                    if isinstance(info, dict):
+                        info["output"] = Path(message[3])
                 elif kind == "plugin_queue_refresh":
                     pass
         except queue.Empty:
@@ -6852,7 +8092,17 @@ class App:
                 return
         if not self._ball_mode:
             try:
-                self.settings.data["window_geometry"] = self.root.geometry()
+                geo = str(self.root.geometry())
+                # 插件开启时窗口被自动加宽过；保存未加宽的基准尺寸，避免下次启动累加
+                if getattr(self, "_plugin_expanded", False):
+                    base = str(getattr(self, "_plugin_base_geometry", "") or "")
+                    if re.match(r"\d+x\d+[+-]", base):
+                        geo = base
+                    elif self._plugin_base_width:
+                        match = re.match(r"(\d+)x(\d+)(.*)", geo)
+                        if match:
+                            geo = f"{self._plugin_base_width}x{match.group(2)}{match.group(3)}"
+                self.settings.data["window_geometry"] = geo
             except tk.TclError:
                 pass
         self._shutdown.set()
