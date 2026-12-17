@@ -1,0 +1,4 @@
+D:\HZ\data\my\自动解压软件\AutoUnzip.Kernel\obj\Debug\net8.0\AutoUnzip.Kernel.GeneratedMSBuildEditorConfig.editorconfig
+D:\HZ\data\my\自动解压软件\AutoUnzip.Kernel\obj\Debug\net8.0\AutoUnzip.Kernel.AssemblyInfoInputs.cache
+D:\HZ\data\my\自动解压软件\AutoUnzip.Kernel\obj\Debug\net8.0\AutoUnzip.Kernel.AssemblyInfo.cs
+D:\HZ\data\my\自动解压软件\AutoUnzip.Kernel\obj\Debug\net8.0\AutoUnzip.Kernel.csproj.CoreCompileInputs.cache

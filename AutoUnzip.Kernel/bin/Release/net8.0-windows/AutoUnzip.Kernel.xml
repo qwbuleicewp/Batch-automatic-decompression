@@ -1,0 +1,266 @@
+<?xml version="1.0"?>
+<doc>
+    <assembly>
+        <name>AutoUnzip.Kernel</name>
+    </assembly>
+    <members>
+        <member name="T:AutoUnzip.Kernel.AppInfo">
+            <summary>全局常量与默认配置（对应 auto_unzip.py 顶部的常量区）。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.AppInfo.License">
+            <summary>MIT 开源许可（完整文本见项目 LICENSE 文件）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.FileTypes">
+            <summary>默认不解压的安装包/驱动类后缀（强转模式关闭时跳过）。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.FileTypes.StrongSuffixes">
+            <summary>强转模式依次追加的后缀（顺序即尝试顺序）。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.FileTypes.KindSuffix">
+            <summary>文件头识别出的真实格式 → 强转时优先试的后缀。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.FileTypes.KindExt">
+            <summary>真实格式 → 还原成文件时该补的后缀。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.DefaultSettings">
+            <summary>默认设置（对应 DEFAULT_SETTINGS）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.AppPaths">
+            <summary>程序路径工具（对应 _app_root / _res_root / _pick_data_dir）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.AppPaths.AppRoot">
+            <summary>程序自身所在目录（exe 所在目录）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.AppPaths.PickDataDir">
+            <summary>配置目录：优先程序目录（绿色便携），不可写时退回 %APPDATA%。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.ArchiveSniff">
+            <summary>文件类型识别（对应 sniff_kind / header_is_archive / is_probably_archive 等）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ArchiveSniff.SniffKind(System.String)">
+            <summary>按文件头识别真实格式，返回 zip/rar/7z/gzip/bzip2/xz/cab/zstd/tar/""。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ArchiveSniff.SniffKindDeep(System.String)">
+            <summary>识别"双格式"文件：文件头是视频/图片，尾部还挂着 zip 目录。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ArchiveSniff.IsProbablyArchive(System.String)">
+            <summary>按后缀判断是否压缩包（含带编号的分卷名）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ArchiveSniff.CleanPathText(System.String)">
+            <summary>把用户给的路径洗干净：去空白、去首尾引号（中英文引号都处理）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ArchiveSniff.IterFiles(System.String,System.Int32)">
+            <summary>递归列出文件（跳过 STAGE_PREFIX 前缀目录），上限 limit。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ArchiveSniff.CollectArchives(System.String,System.Int32)">
+            <summary>在一个文件夹里（含子文件夹）找出所有压缩包。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ArchiveSniff.CollectFolderJobs(System.String,System.Boolean,System.Int32,System.Collections.Generic.IEnumerable{System.String})">
+            <summary>列出拖入文件夹里"要处理"的文件（含子文件夹）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ArchiveSniff.PickFirstVolumes(System.Collections.Generic.IEnumerable{System.String})">
+            <summary>同一组分卷只保留编号最小的那一卷。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.FileOps">
+            <summary>文件系统操作（对应 make_stage_dir / merge_tree / 去壳整理 / 回收站 / 哈希等）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.NextStageCounter">
+            <summary>取下一个临时名计数器（供分卷改名等临时命名用）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.RenameFailedStage(System.String,System.String)">
+            <summary>把"解压成功但移动失败"的暂存目录改成易识别的名字。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.MakeStageDir(System.String)">
+            <summary>在 parent 下建一个临时解压目录。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.ClearDir(System.String)">
+            <summary>清空目录内容（保留目录本身）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.ListEntries(System.String)">
+            <summary>列出目录下的直接子项（失败返回空）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.SingleFilePayload(System.String,System.Int32)">
+            <summary>解压结果里"只有一个文件"时返回这个文件，否则返回 null。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.UniqueTarget(System.String,System.String)">
+            <summary>在 folder 下得到一个不冲突的名字：a.txt → a(2).txt → …</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.MergeTree(System.String,System.String,System.Boolean)">
+            <summary>把 src 下的内容合并进 dst。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.MoveInto(System.String,System.String,System.Boolean)">
+            <summary>把 entry 移到 folder 下（同名按 overwrite 决定覆盖/改名）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.MoveDirAs(System.String,System.String,System.Boolean)">
+            <summary>把目录 src 整个搬到 dst。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.HoistSingleFileChildren(System.String)">
+            <summary>把"每个子文件夹里都只有一个文件"的文件提到 container 里。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.CollapseSingleChain(System.String)">
+            <summary>省略套娃：只要 container 里"只有一个文件夹"，就把它的内容提到 container。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.MergeUpSafe(System.String,System.String)">
+            <summary>把 inner 里的内容合并进 parent，同名不覆盖（冲突改名 xx(2)）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.FlattenSameNameNesting(System.String,System.Int32)">
+            <summary>省略"同名套娃"：任何目录里若还有同名的子目录，就把子目录内容合并上来。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.FlattenFilesInto(System.String,System.String)">
+            <summary>把 source 下所有文件摊到 target 根，目录只留空骨架。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.PruneEmptyDirs(System.String)">
+            <summary>删掉 root 内部所有空目录（root 自己保留）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.ArchiveStem(System.String,System.Boolean)">
+            <summary>压缩包名去掉分卷号与压缩后缀，用作解压出来的文件夹名。</summary>
+            [v3.0.0+] stripPasswordBracket：成功后清理名称中的密码括号（兼容 ()/（） 及混用）。
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.FileSha256(System.String)">
+            <summary>计算文件 SHA-256（失败返回空字符串）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.FileReport">
+            <summary>单个文件处理结果（对应 FileReport dataclass）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.FileReport.Status">
+            <summary>success / skipped / failed / cancelled</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.FileReport.OutputPath">
+            <summary>解压成功的最终落点。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.FileReport.MatchedPassword">
+            <summary>解压成功时命中的密码（空 = 无密码）。供队列「密码」列明文显示。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.NameSimilar">
+            <summary>名字相似度（长名字规则，对应 names_are_similar / pick_longer_name）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.NameSimilar.SequenceRatio(System.String,System.String)">
+            <summary>difflib.SequenceMatcher.ratio 的等价实现（最长公共子序列比例）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.PasswordRules">
+            <summary>密码与优先规则（对应 load_password_file / load_priority_rules / build_candidates 等）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PasswordRules.LoadPasswordFile(System.String)">
+            <summary>读取密码 txt（一行一个；空行与 # 开头的行忽略），自动兼容 UTF-8/GBK/UTF-16。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PasswordRules.DecodeText(System.Byte[])">
+            <summary>自动识别编码解码（utf-8-sig / gb18030 / utf-16）。</summary>
+            [v3.0.0+] 修复：旧实现两个错误——
+              ① new UTF8Encoding(true) 的 throwOnInvalidBytes 为 false，GBK 字节不会抛异常，
+                 导致永远走第一个分支返回乱码，后面 GB18030/UTF-16 回退是死代码；
+              ② Encoding.GetEncoding("gb18030") 在未注册 CodePagesEncodingProvider 的环境
+                 （.NET 8 默认即如此）构造数组时就抛 ArgumentException，直接打断整个解码。
+            新实现：用严格 UTF-8 探测（失败抛 DecoderFallbackException），逐个编码尝试，
+            每个编码都在 try 内惰性构造并吞掉"不支持该编码"的异常；注册提供程序放在 App 启动处。
+        </member>
+        <member name="M:AutoUnzip.Kernel.PasswordRules.LoadPriorityRules(System.String)">
+            <summary>读取优先规则 txt，返回 [(条件表达式, 密码)] 列表。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PasswordRules.ExtractNamePasswords(System.String)">
+            <summary>从文件名及父文件夹名里提取密码：() / （）里的内容。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PasswordRules.BuildCandidates(System.Collections.Generic.IEnumerable{System.String},System.Collections.Generic.IEnumerable{System.String},System.Collections.Generic.IEnumerable{System.String})">
+            <summary>候选密码顺序：空密码 > 优先规则 > 上次成功 > 已记住的成功密码 > 密码组。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.Processor">
+            <summary>单个文件从"判断 → 试密码 → 解压 → 合并 → 删源"的完整流程（对应 Processor）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.VolumeDetect">
+            <summary>分卷识别（对应 split_volume_info / find_volume_group / resolve_archive_path 等）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.VolumeDetect.FindVolumeGroup(System.String,System.Collections.Generic.IEnumerable{System.String})">
+            <summary>找出 path 所在的分卷组（至少 2 个不同编号），按编号排序返回。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.VolumeDetect.ResolveArchivePath(System.String)">
+            <summary>把分卷的任意一卷，解析成"应当交给解压工具的那一卷"。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.BuiltinEngine">
+            <summary>内置 .NET 引擎（zip / tar / gz / bz2 / xz，对应 PythonEngine）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.IExtractEngine">
+            <summary>解压引擎公共接口（对应 CliEngine / PythonEngine 的统一抽象）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.IExtractEngine.Cancel">
+            <summary>中断当前解压。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.IExtractEngine.Extract(System.String,System.String,System.String)">
+            <summary>解压。返回 (成功, 是否带警告, 消息)。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.CliEngine">
+            <summary>命令行解压引擎公共部分（进程管理 / 取消 / 隐藏窗口）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.BandizipEngine">
+            <summary>Bandizip 引擎（bz.exe）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.SevenZipEngine">
+            <summary>7-Zip 引擎（7z.exe）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.EngineFactory">
+            <summary>引擎选择（Bandizip 优先，其次 7-Zip，最后内置）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.ShellInterop">
+            <summary>Shell 互操作：回收站删除、文件属性、刷新资源管理器、打开文件。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ShellInterop.RecyclePaths(System.Collections.Generic.IEnumerable{System.String})">
+            <summary>删除到回收站。成功返回 null，失败返回错误描述。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ShellInterop.DeleteFile(System.String,System.Boolean)">
+            <summary>删除单个文件，返回错误描述（成功为空字符串）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ShellInterop.ShowProperties(System.String)">
+            <summary>显示文件属性对话框。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ShellInterop.OpenPath(System.String)">
+            <summary>用系统默认方式打开文件或文件夹。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ShellInterop.RefreshExplorer(System.String)">
+            <summary>通知 Windows Shell 刷新资源管理器窗口。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.PluginInfo">
+            <summary>插件清单（plugin.json）与扫描信息。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.PluginProtocol">
+            <summary>插件协议（stdin/stdout 单行 JSON），跨语言通用：C# 与 Python 插件都遵守。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PluginProtocol.BuildRequest(System.String,System.String,System.String,System.String,System.Collections.Generic.Dictionary{System.String,System.Object})">
+            <summary>
+            请求结构。主程序发给插件的 stdin（单行 UTF-8 JSON）：
+            {action, path, output, password, options}
+            插件 stdout 回复单行 JSON：{ok, files[], output, changed, reason, log[], error}
+            </summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.PluginScanner">
+            <summary>插件扫描器（对应 _scan_plugin_infos）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PluginScanner.Scan(AutoUnzip.Kernel.SettingsStore)">
+            <summary>扫 mod/ 下目录(zip 或 文件夹 或 单个 .exe)，读 plugin.json，按 id 去重（目录优先）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.PluginResult">
+            <summary>插件执行结果。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.PluginRunner">
+            <summary>插件调用器（对应 _run_plugin_on_copy 等）。兼容 .py 与 .exe 双模插件。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PluginRunner.FindAdapter(AutoUnzip.Kernel.PluginInfo)">
+            <summary>按插件显示名找入口文件。目录/zip 返回入口，裸 exe 返回自身。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PluginRunner.RunOnCopy(System.String,System.String,System.String,System.Collections.Generic.Dictionary{System.String,System.Object},System.Action{System.String})">
+            <summary>插件只处理临时副本，绝不改动原文件。返回执行结果。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PluginRunner.ParallelIo``1(System.Collections.Generic.IEnumerable{``0},System.Func{``0,``0},System.Nullable{System.Int32})">
+            <summary>批量文件搬运分散到多个线程（最多 4）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.RunLogger">
+            <summary>磁盘日志，按档位决定写什么（0 不保存 / 1 简易 / 2 完整）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.RunLogger.Write(System.String)">
+            <summary>完整日志（仅 2 档）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.RunLogger.WriteSuccess(System.String)">
+            <summary>简易日志（仅 1 档）：一行 = 时间 + 成功解压的文件。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.SettingsStore">
+            <summary>settings.json 读写（原子写入）。对应 Python 的 SettingsStore。</summary>
+        </member>
+    </members>
+</doc>

@@ -1,0 +1,11 @@
+D:\HZ\data\my\自动解压软件\AutoUnzip.Kernel\bin\Release\net8.0-windows\AutoUnzip.Kernel.deps.json
+D:\HZ\data\my\自动解压软件\AutoUnzip.Kernel\bin\Release\net8.0-windows\AutoUnzip.Kernel.dll
+D:\HZ\data\my\自动解压软件\AutoUnzip.Kernel\bin\Release\net8.0-windows\AutoUnzip.Kernel.xml
+D:\HZ\data\my\自动解压软件\AutoUnzip.Kernel\obj\Release\net8.0-windows\AutoUnzip.Kernel.GeneratedMSBuildEditorConfig.editorconfig
+D:\HZ\data\my\自动解压软件\AutoUnzip.Kernel\obj\Release\net8.0-windows\AutoUnzip.Kernel.AssemblyInfoInputs.cache
+D:\HZ\data\my\自动解压软件\AutoUnzip.Kernel\obj\Release\net8.0-windows\AutoUnzip.Kernel.AssemblyInfo.cs
+D:\HZ\data\my\自动解压软件\AutoUnzip.Kernel\obj\Release\net8.0-windows\AutoUnzip.Kernel.csproj.CoreCompileInputs.cache
+D:\HZ\data\my\自动解压软件\AutoUnzip.Kernel\obj\Release\net8.0-windows\AutoUnzip.Kernel.dll
+D:\HZ\data\my\自动解压软件\AutoUnzip.Kernel\obj\Release\net8.0-windows\refint\AutoUnzip.Kernel.dll
+D:\HZ\data\my\自动解压软件\AutoUnzip.Kernel\obj\Release\net8.0-windows\AutoUnzip.Kernel.xml
+D:\HZ\data\my\自动解压软件\AutoUnzip.Kernel\obj\Release\net8.0-windows\ref\AutoUnzip.Kernel.dll
