@@ -1,0 +1,27 @@
+﻿<Window x:Class="AutoUnzip.PluginWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="插件面板" Height="600" Width="460"
+        MinWidth="320" MinHeight="300"
+        FontFamily="Microsoft YaHei UI" FontSize="13"
+        Background="#fafbfc" UseLayoutRounding="True" SnapsToDevicePixels="True"
+        AllowDrop="True" Drop="OnDrop" DragOver="OnDragOver"
+        Closing="OnClosing">
+    <DockPanel>
+        <!-- 顶部工具行：插件选择下拉（左） + 五按钮（右） -->
+        <DockPanel DockPanel.Dock="Top" Margin="8,6,8,8">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                <Button x:Name="BtnAttach" Content="拆开" Click="OnAttach" Padding="8,2" Margin="0,0,4,0" ToolTip="吸附到主窗口右侧 / 拆开为独立窗口"/>
+                <Button x:Name="BtnTopmost" Content="置顶：关" Click="OnTopmost" Padding="8,2" Margin="0,0,4,0" ToolTip="是否始终置顶"/>
+                <Button x:Name="BtnMin" Content="─" Click="OnMinimize" Padding="10,2" Margin="0,0,4,0" ToolTip="最小化"/>
+                <Button x:Name="BtnMax" Content="□" Click="OnMaximize" Padding="10,2" Margin="0,0,4,0" ToolTip="最大化（仅非吸附态）"/>
+                <Button x:Name="BtnClose" Content="✕" Click="OnClose" Padding="10,2" ToolTip="关闭"/>
+            </StackPanel>
+            <ComboBox x:Name="PluginCombo" VerticalContentAlignment="Center" Margin="0,0,8,0"
+                      ToolTip="选择插件页面"/>
+        </DockPanel>
+
+        <!-- 插件页内容宿主（由 MainWindow 构建并塞入） -->
+        <ContentControl x:Name="PageHost" Margin="8,0,8,8"/>
+    </DockPanel>
+</Window>
