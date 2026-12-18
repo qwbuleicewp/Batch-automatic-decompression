@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="AutoUnzip.Kernel/AutoUnzip.Kernel.csproj" />
+  <Project Path="AutoUnzip/AutoUnzip.csproj" />
+</Solution>

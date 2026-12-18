@@ -1,0 +1,66 @@
+﻿<Window x:Class="AutoUnzip.PluginWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="插件面板" Height="600" Width="460"
+        MinWidth="320" MinHeight="300"
+        FontFamily="Microsoft YaHei UI" FontSize="13"
+        Background="#fafbfc" UseLayoutRounding="True" SnapsToDevicePixels="True"
+        TextOptions.TextFormattingMode="Display"
+        AllowDrop="True" Drop="OnDrop" DragOver="OnDragOver"
+        Closing="OnClosing">
+    <!-- [v3.1.0+] 插件页面由主程序控制（三-〇-2 第 0 节）：
+         去掉窗口内插件下拉与独立工具行，控制按钮（拆开/合并、置顶、最小化、最大化、关闭）
+         用 WindowChrome 集成进系统标题栏那一行；页面切换唯一入口 = 主窗口队列行的插件下拉。 -->
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="36" ResizeBorderThickness="6"
+                      GlassFrameThickness="0" CornerRadius="0"
+                      UseAeroCaptionButtons="False"/>
+    </WindowChrome.WindowChrome>
+    <Border x:Name="RootPad" BorderThickness="0">
+        <DockPanel>
+            <!-- 标题栏（一行）：窗口名 + 当前插件页 · 右侧无缝分段按钮条 -->
+            <Border x:Name="TitleBar" DockPanel.Dock="Top" Height="36" Background="#eef1f4"
+                    BorderBrush="#c8cdd4" BorderThickness="0,0,0,1">
+                <DockPanel>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal"
+                                VerticalAlignment="Stretch" Margin="0,2,4,2">
+                        <!-- 拆开/合并：两态切换；合并(吸附)态=绿底+合并图标 ◫，拆开(独立)态=灰底+拆开图标 ⧉；
+                             与相邻按钮 Margin=0 共边框（无缝分段控件） -->
+                        <Button x:Name="BtnAttach" Click="OnAttach" Width="46" Margin="0"
+                                BorderThickness="1,1,0,1" BorderBrush="#b0b8c0" Padding="0,3"
+                                WindowChrome.IsHitTestVisibleInChrome="True"
+                                FontFamily="Segoe UI Symbol, Microsoft YaHei UI" FontSize="14"
+                                ToolTip="合并到主窗口右侧 / 拆开为独立窗口"/>
+                        <!-- 置顶：开=绿底+白字+垂直向下图钉；关=灰底+黑字+斜 45° 图钉（与主程序一致） -->
+                        <Button x:Name="BtnTopmost" Click="OnTopmost" Width="46" Margin="0"
+                                BorderThickness="1,1,0,1" BorderBrush="#b0b8c0" Padding="0,3"
+                                WindowChrome.IsHitTestVisibleInChrome="True"
+                                FontFamily="Segoe UI Symbol, Microsoft YaHei UI" FontSize="14"
+                                ToolTip="锁定置顶（开=始终在最前）"/>
+                        <Button x:Name="BtnMin" Content="─" Click="OnMinimize" Width="40" Margin="0"
+                                BorderThickness="1,1,0,1" BorderBrush="#b0b8c0" Padding="0,3"
+                                WindowChrome.IsHitTestVisibleInChrome="True"
+                                FontSize="13" ToolTip="最小化"/>
+                        <Button x:Name="BtnMax" Content="□" Click="OnMaximize" Width="40" Margin="0"
+                                BorderThickness="1,1,0,1" BorderBrush="#b0b8c0" Padding="0,3"
+                                WindowChrome.IsHitTestVisibleInChrome="True"
+                                FontSize="13" ToolTip="最大化（仅非吸附态）"/>
+                        <Button x:Name="BtnClose" Content="✕" Click="OnClose" Width="40" Margin="0"
+                                BorderThickness="1" BorderBrush="#b0b8c0" Padding="0,3"
+                                WindowChrome.IsHitTestVisibleInChrome="True"
+                                FontSize="13" ToolTip="关闭"/>
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
+                        <TextBlock Text="插件面板" FontWeight="Bold" Foreground="#333333"/>
+                        <TextBlock x:Name="PageTitle" Text="" Foreground="#66707a" Margin="8,0,0,0"
+                                   TextTrimming="CharacterEllipsis" MaxWidth="240"
+                                   VerticalAlignment="Center"/>
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+
+            <!-- 插件页内容宿主（由 MainWindow 构建并塞入；吸附态/独立态共用同一页面与布局） -->
+            <ContentControl x:Name="PageHost" Margin="8,6,8,8"/>
+        </DockPanel>
+    </Border>
+</Window>
