@@ -5,7 +5,7 @@ public static class AppInfo
 {
     public const string AppName = "自动解压软件";
     public const string WindowTitle = "批量自动解压";
-    public const string AppVersion = "3.4.4";   // [v3.4.4+] 插件页新增拖放安装：拖入带插件接口的 *.exe 自动在 mod/<exe名>/ 生成 plugin.json 并复制 exe；[v3.4.3+] 修复无密码压缩包被显示成规则命中密码（规则/文件名密码排在无密码前时先空密码预试，未加密按无密码处理，不误记密码/不误加密码组）；[v3.4.2+] apate 插件转 GPL-3.0 开源（重建 apate.exe、plugin.json visibility=public）；apate 还原产物直接命名为主干名（剥掉伪装后缀与残留压缩包后缀，不再拼 _还原）；含 3.4.1 全部功能
+    public const string AppVersion = "3.5.0";   // [v3.5.0+] 设置面板收起时先提示保存未保存的密码组/规则编辑，再刷新一次设置页与主界面插件下拉（外部新增插件关闭设置后即识别，无需开关「启用插件」）；[v3.4.5+] apate 插件按上游 apate 伪装结构准确识别（尾部长度标记 + 面具头 + 原始文件头），支持还原普通文件（如 新建文本文档.txt.mp4 → 新建文本文档.txt）与多层伪装；apate 插件页拖入非 apate 文件（如仅改名的 新建3.zip.jpg）自动转回主队列；插件页另含回收站选项；[v3.4.4+] 插件页新增拖放安装：拖入带插件接口的 *.exe 自动在 mod/<exe名>/ 生成 plugin.json 并复制 exe；[v3.4.3+] 修复无密码压缩包被显示成规则命中密码（规则/文件名密码排在无密码前时先空密码预试，未加密按无密码处理，不误记密码/不误加密码组）；[v3.4.2+] apate 插件转 GPL-3.0 开源（重建 apate.exe、plugin.json visibility=public）；apate 还原产物直接命名为主干名（剥掉伪装后缀与残留压缩包后缀，不再拼 _还原）；含 3.4.1 全部功能（apate / restoreab 插件页另含回收站选项，随插件界面单独调整，不计入主程序版本号）
 
     // [v3.4.2+] apate 插件页两行地址提示：原软件（上游）与插件自身仓库
     // 独立 GUI 的同一地址在 mod/apate_reveal/plugin_host.py 的 PLUGIN_PROJECT_URL
@@ -109,9 +109,13 @@ public static class DefaultSettings
         ["apate_mode"] = "复制体一键解除",
         // [v3.1.0+] 插件页选项持久化（三-一/三-四）：apate 轮数、平摊整理模式
         ["apate_rounds"] = 5,
+        // [v3.4.5+] apate：解除伪装成功后把原伪装文件移入回收站（默认开启，可撤销）
+        ["apate_recycle"] = true,
         ["flatten_mode"] = "模式一·正常平摊",
         // [v3.2.0+] imgzip 文件夹打包伪装：压缩成功后删除原文件夹（移入回收站），默认开
         ["imgzip_delete_source"] = true,
+        // [v3.4.5+] restoreab：解除伪装成功后把原伪装文件移入回收站，默认关
+        ["restoreab_recycle_source"] = false,
         ["engine_bandizip"] = "",
         ["engine_7z"] = "",
     };

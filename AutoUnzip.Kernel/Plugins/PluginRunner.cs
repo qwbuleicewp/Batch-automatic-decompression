@@ -14,6 +14,9 @@ public class PluginResult
     public List<string> Files { get; set; } = new();
     public string Output { get; set; } = "";
     public bool Changed { get; set; }
+    // [v3.4.5+] apate 插件响应字段：intermediate=还原结果仍是伪装层（继续下一轮）；archive=还原结果是压缩包
+    public bool Intermediate { get; set; }
+    public bool Archive { get; set; }
     public string Reason { get; set; } = "";
     public List<string> Log { get; set; } = new();
     public string Workdir { get; set; } = "";
@@ -187,6 +190,8 @@ public class PluginRunner
             if (resp.TryGetValue("error", out var errEl)) result.Error = errEl.GetString() ?? "";
             if (resp.TryGetValue("output", out var outEl)) result.Output = outEl.GetString() ?? "";
             if (resp.TryGetValue("changed", out var chEl)) result.Changed = chEl.ValueKind == JsonValueKind.True;
+            if (resp.TryGetValue("intermediate", out var imEl)) result.Intermediate = imEl.ValueKind == JsonValueKind.True;
+            if (resp.TryGetValue("archive", out var arEl)) result.Archive = arEl.ValueKind == JsonValueKind.True;
             if (resp.TryGetValue("reason", out var rEl)) result.Reason = rEl.GetString() ?? "";
             if (resp.TryGetValue("files", out var fEl) && fEl.ValueKind == JsonValueKind.Array)
             {
