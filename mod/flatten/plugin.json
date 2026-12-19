@@ -1,0 +1,17 @@
+{
+  "id": "flatten-folders",
+  "name": "批量文件夹平摊整理",
+  "version": "1.0.0",
+  "author": "批量自动解压 (Batch-automatic-decompression) 作者",
+  "upstream": "本地实现（主程序 C# 专属流程直接整理原目录）",
+  "license": "MIT",
+  "min_app_version": "3.1.0",
+  "visibility": "public",
+  "enabled_default": false,
+  "capabilities": [
+    "organize"
+  ],
+  "entrypoint": "adapter.py",
+  "timeout_ms": 600000,
+  "max_size_mb": 8192
+}

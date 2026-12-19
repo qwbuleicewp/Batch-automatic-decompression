@@ -1,0 +1,18 @@
+{
+  "id": "imgzip-cover",
+  "name": "图片封面压缩包伪装",
+  "version": "1.2.0",
+  "author": "批量自动解压 (Batch-automatic-decompression) 作者",
+  "upstream": "本地实现",
+  "license": "MIT",
+  "min_app_version": "2.1.0",
+  "visibility": "public",
+  "enabled_default": false,
+  "capabilities": [
+    "disguise",
+    "extract"
+  ],
+  "entrypoint": "imgzip.exe",
+  "timeout_ms": 600000,
+  "max_size_mb": 8192
+}

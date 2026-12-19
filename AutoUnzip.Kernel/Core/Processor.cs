@@ -327,14 +327,64 @@ public class Processor
         var reasons = new List<string>();
         int triedIndex = 0;
 
+        // [v3.4.1+] 修复「无密码压缩包被显示成规则命中密码」：
+        // 规则命中 / 文件名提取密码排在「无密码」之前时，部分解压工具（Bandizip / 7-Zip 等）
+        // 对未加密压缩包会直接忽略传入的密码并返回成功，旧实现就把第一个候选（规则密码）
+        // 当成真正命中的密码，写进队列「密码」列、记住密码列表甚至密码组。
+        // 这里先悄悄用空密码试一次：能解开 = 压缩包本身没加密，按「无密码」处理；
+        // 失败则缓存结果，循环到「无密码」候选时直接复用（不重复调用引擎）并按原顺序补记日志，
+        // 保持「规则命中 → 无密码 → 密码组」的日志与候选顺序不变。
+        var emptyIndex = candidates.IndexOf("");
+        var preTriedEmpty = emptyIndex > 0;
+        (bool ok, bool warning, string message)? emptyProbe = null;
+        if (preTriedEmpty)
+        {
+            if (_abort())
+            {
+                TryDeleteDir(stage);
+                return (false, false, "已取消");
+            }
+            var probe = _engine.Extract(archive, stage, "");
+            emptyProbe = probe;
+            if (probe.ok)
+            {
+                found = true;
+                warning = probe.warning;
+                successPassword = "";
+                message = probe.message;
+            }
+            else
+            {
+                message = probe.message;
+                FileOps.ClearDir(stage);
+            }
+        }
+
         foreach (var password in candidates)
         {
+            if (found) break;
             triedIndex++;
             if (_abort())
             {
                 TryDeleteDir(stage);
                 return (false, false, "已取消");
             }
+
+            // 空密码已预试过：直接复用预试结果，只照常记一条失败日志，不再调用引擎
+            if (preTriedEmpty && password.Length == 0 && emptyProbe.HasValue)
+            {
+                message = emptyProbe.Value.message;
+                var probeReason = ClassifyFailure(message);
+                reasons.Add(probeReason);
+                _log($"    - 第 {triedIndex} 个密码（{PasswordRules.DisplayPassword(password)}）失败：{probeReason}");
+                if (IsStructuralError(probeReason))
+                {
+                    _log("    - 结构性错误，停止尝试其余密码");
+                    break;
+                }
+                continue;
+            }
+
             var (ok, warn, msg) = _engine.Extract(archive, stage, password);
             if (ok)
             {

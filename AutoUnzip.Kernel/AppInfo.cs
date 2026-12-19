@@ -5,7 +5,12 @@ public static class AppInfo
 {
     public const string AppName = "自动解压软件";
     public const string WindowTitle = "批量自动解压";
-    public const string AppVersion = "3.4.0";   // [v3.4.0+] 功能新增：拖入分卷后台校验完整性 + 同批/同目录补找分卷 + 缺卷显示「分卷不完整」；含 3.3.0 全部功能
+    public const string AppVersion = "3.4.4";   // [v3.4.4+] 插件页新增拖放安装：拖入带插件接口的 *.exe 自动在 mod/<exe名>/ 生成 plugin.json 并复制 exe；[v3.4.3+] 修复无密码压缩包被显示成规则命中密码（规则/文件名密码排在无密码前时先空密码预试，未加密按无密码处理，不误记密码/不误加密码组）；[v3.4.2+] apate 插件转 GPL-3.0 开源（重建 apate.exe、plugin.json visibility=public）；apate 还原产物直接命名为主干名（剥掉伪装后缀与残留压缩包后缀，不再拼 _还原）；含 3.4.1 全部功能
+
+    // [v3.4.2+] apate 插件页两行地址提示：原软件（上游）与插件自身仓库
+    // 独立 GUI 的同一地址在 mod/apate_reveal/plugin_host.py 的 PLUGIN_PROJECT_URL
+    public const string ApateUpstreamUrl = "https://github.com/rippod/apate";
+    public const string ApatePluginUrl = "https://github.com/qwbuleicewp/apate_reveal";
     public const string ProjectUrl = "https://github.com/qwbuleicewp/Batch-automatic-decompression";
     public const string Watermark = "开源免费，仅供学习交流；商用侵权后果自负。";
     public const string GmFlagFile = "gm.mode";
@@ -83,6 +88,8 @@ public static class DefaultSettings
         ["log_mode"] = 0,
         ["filter_delete"] = false,
         ["filter_hashes"] = new List<object>(),
+        // [v3.4.1+] 过滤哈希外部记录文件（与 passwords.txt 同风格：一行一个，独立于 settings.json）
+        ["filter_file"] = "filter_hashes.txt",
         ["ball_mode"] = false,
         ["ball_size"] = 64,
         ["window_geometry"] = "",

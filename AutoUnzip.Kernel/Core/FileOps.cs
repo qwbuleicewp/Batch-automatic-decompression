@@ -424,6 +424,34 @@ public static class FileOps
         return result.Length > 0 ? result : System.IO.Path.GetFileNameWithoutExtension(path);
     }
 
+    /// <summary>
+    /// [v3.4.2+] apate 还原产物（压缩包/文件夹）的主干名：先去掉最外层伪装后缀，再剥掉残留的压缩包后缀。
+    /// 例：xxx.7Z.mp4 → xxx.7Z → xxx；abc.zip.mp4 → abc；普通单后缀 xxx.mp4 → xxx。
+    /// 与 <see cref="ArchiveStem"/> 同口径（不区分大小写、最多连剥 3 层），但不读磁盘。
+    /// </summary>
+    public static string RestoredArchiveStem(string sourcePath)
+    {
+        var raw = System.IO.Path.GetFileNameWithoutExtension(sourcePath) ?? "";
+        var name = raw;
+        var exts = FileTypes.ArchiveExts.OrderByDescending(e => e.Length).ToList();
+        for (int i = 0; i < 3; i++)
+        {
+            bool stripped = false;
+            foreach (var ext in exts)
+            {
+                if (name.Length > ext.Length && name.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
+                {
+                    name = name[..^ext.Length];
+                    stripped = true;
+                    break;
+                }
+            }
+            if (!stripped) break;
+        }
+        name = name.Trim();
+        return name.Length > 0 ? name : raw;
+    }
+
     /// <summary>计算文件 SHA-256（失败返回空字符串）。</summary>
     public static string FileSha256(string path)
     {

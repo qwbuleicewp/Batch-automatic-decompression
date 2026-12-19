@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>AutoUnzip.Kernel</RootNamespace>
     <AssemblyName>AutoUnzip.Kernel</AssemblyName>
-    <Version>3.4.0</Version>
+    <Version>3.4.4</Version>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591</NoWarn>

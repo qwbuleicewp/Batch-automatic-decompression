@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 
@@ -7,6 +8,15 @@ namespace AutoUnzip.Kernel;
 /// <summary>settings.json 读写（原子写入）。对应 Python 的 SettingsStore。</summary>
 public class SettingsStore
 {
+    public const string DefaultFilterFileName = "filter_hashes.txt";
+
+    // [v3.4.1+] 过滤哈希外部文件（与 passwords.txt 同风格：UTF-8 纯文本，一行一条，# 开头为注释）
+    private const string FilterFileHeader =
+        "# 过滤删除记录：一行一个 SHA-256 哈希（可选 TAB + 原文件名）；# 开头为注释行\n" +
+        "# 与 passwords.txt 一样独立存放在程序目录，更新/重置 settings.json 不会丢失；可在「设置 → 过滤」中增删。\n";
+
+    private readonly object _filterLock = new();
+
     public string Dir { get; }
     public string Path { get; }
     public Dictionary<string, object?> Data { get; private set; }
@@ -73,30 +83,37 @@ public class SettingsStore
         }
         Data["known_passwords"] = cleanPasswords;
 
-        // filter_hashes 按哈希值去重
-        var rawHashes = (List<object>)Data["filter_hashes"]!;
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var cleaned = new List<object>();
-        foreach (var item in rawHashes)
+        // [v3.4.1+] 修复过滤哈希被重置的根因：
+        // v3.2.1 起 Normalize 已经把 JSON 对象转成 Dictionary<string, object?>，但旧去重逻辑只认
+        // JsonElement 对象，Dictionary 落到 else 分支被 `item.ToString()` 变成类型名
+        // "system.collections.generic.dictionary`2[system.string,system.object]"，于是每次启动
+        // 所有有效哈希都被这一条脏数据替换，随后任何一次 Save 又把它写回 settings.json。
+        // 现在统一交给 TryParseFilterEntry：兼容 Dictionary / JsonElement / 纯哈希字符串，
+        // 并只接受合法的 64 位十六进制 SHA-256，脏数据直接丢弃。
+        var legacyHashes = new List<object>();
+        var seenHashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in (List<object>)Data["filter_hashes"]!)
         {
-            string digest;
-            if (item is JsonElement je && je.ValueKind == JsonValueKind.Object)
-            {
-                var d = je.TryGetProperty("h", out var h) ? h.ToString() : "";
-                digest = d.Trim().ToLowerInvariant();
-                if (string.IsNullOrEmpty(digest) || seen.Contains(digest)) continue;
-                seen.Add(digest);
-                cleaned.Add(je);
-            }
-            else
-            {
-                digest = (item?.ToString() ?? "").Trim().ToLowerInvariant();
-                if (string.IsNullOrEmpty(digest) || seen.Contains(digest)) continue;
-                seen.Add(digest);
-                cleaned.Add(new Dictionary<string, object?> { ["h"] = digest, ["n"] = "" });
-            }
+            if (!TryParseFilterEntry(item, out var digest, out var name)) continue;
+            if (!seenHashes.Add(digest)) continue;
+            legacyHashes.Add(NewFilterEntry(digest, name));
+            if (legacyHashes.Count >= 1000) break;
         }
-        Data["filter_hashes"] = cleaned;
+
+        // [v3.4.1+] 过滤哈希外部化（像密码组 passwords.txt 一样独立记录，避免更新/重置丢数据）：
+        //   外部文件存在 → 以它为准恢复（即使 settings.json 被覆盖或改坏也能找回）；
+        //   外部文件不存在 → 首次升级，把 settings.json 里仍有效的旧哈希迁移写入外部文件。
+        var filterPath = FilterFile;
+        if (File.Exists(filterPath))
+        {
+            Data["filter_hashes"] = ReadFilterFile(filterPath).Cast<object>().ToList();
+        }
+        else
+        {
+            Data["filter_hashes"] = legacyHashes;
+            WriteFilterFileLocked((List<object>)Data["filter_hashes"]!);
+        }
+
         Data["log_mode"] = ClampLogMode(Data["log_mode"]);
     }
 
@@ -148,6 +165,146 @@ public class SettingsStore
         return new List<object>();
     }
 
+    // ---- 过滤哈希记录（[v3.4.1+] 外部文件 + settings.json 镜像）----
+
+    public static bool IsValidSha256(string? value)
+    {
+        if (value is null || value.Length != 64) return false;
+        foreach (var c in value)
+        {
+            var hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) return false;
+        }
+        return true;
+    }
+
+    private static Dictionary<string, object?> NewFilterEntry(string hash, string name) =>
+        new() { ["h"] = hash, ["n"] = name ?? "" };
+
+    private static string SanitizeFilterName(string? name) =>
+        (name ?? "").Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim();
+
+    /// <summary>解析单条过滤记录（Dictionary / JsonElement 对象 / 纯哈希字符串），非法返回 false。</summary>
+    private static bool TryParseFilterEntry(object? item, out string hash, out string name)
+    {
+        hash = "";
+        name = "";
+        string? rawHash = null;
+        string? rawName = null;
+        if (item is Dictionary<string, object?> dict)
+        {
+            if (dict.TryGetValue("h", out var hv) && hv is not null) rawHash = hv.ToString();
+            if (dict.TryGetValue("n", out var nv) && nv is not null) rawName = nv.ToString();
+        }
+        else if (item is JsonElement je)
+        {
+            if (je.ValueKind == JsonValueKind.Object)
+            {
+                if (je.TryGetProperty("h", out var hp) && hp.ValueKind == JsonValueKind.String)
+                    rawHash = hp.GetString();
+                if (je.TryGetProperty("n", out var np) && np.ValueKind == JsonValueKind.String)
+                    rawName = np.GetString();
+            }
+            else if (je.ValueKind == JsonValueKind.String)
+            {
+                rawHash = je.GetString();
+            }
+        }
+        else if (item is string s)
+        {
+            rawHash = s;
+        }
+        if (rawHash is null) return false;
+        var normalized = rawHash.Trim().ToLowerInvariant();
+        if (!IsValidSha256(normalized)) return false;
+        hash = normalized;
+        name = SanitizeFilterName(rawName);
+        return true;
+    }
+
+    /// <summary>读取外部过滤哈希文件；跳过注释/空行/非法哈希，按首次出现去重并保序。</summary>
+    private static List<Dictionary<string, object?>> ReadFilterFile(string path)
+    {
+        var entries = new List<Dictionary<string, object?>>();
+        byte[] raw;
+        try { raw = File.ReadAllBytes(path); }
+        catch (Exception) { return entries; }
+        var text = PasswordRules.DecodeText(raw);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rawLine in text.Split('\n'))
+        {
+            var line = rawLine.TrimEnd('\r').Trim().TrimStart('\uFEFF');
+            if (line.Length == 0 || line.StartsWith('#')) continue;
+
+            // 标准写法：哈希[TAB文件名]；同时兼容手工编辑时的「哈希 空格 文件名」或仅哈希
+            string hashPart;
+            string namePart = "";
+            var tab = line.IndexOf('\t');
+            if (tab >= 0)
+            {
+                hashPart = line[..tab].Trim();
+                namePart = line[(tab + 1)..].Trim();
+            }
+            else
+            {
+                var sp = line.IndexOf(' ');
+                if (sp >= 0)
+                {
+                    hashPart = line[..sp].Trim();
+                    namePart = line[(sp + 1)..].Trim();
+                }
+                else
+                {
+                    hashPart = line;
+                }
+            }
+            var hash = hashPart.ToLowerInvariant();
+            if (!IsValidSha256(hash) || !seen.Add(hash)) continue;
+            entries.Add(NewFilterEntry(hash, namePart));
+            if (entries.Count >= 1000) break;
+        }
+        return entries;
+    }
+
+    /// <summary>把当前过滤记录原子写入外部文件（调用方需持有 _filterLock，或处于启动单线程阶段）。</summary>
+    private void WriteFilterFileLocked(List<object>? entries = null)
+    {
+        try
+        {
+            var path = FilterFile;
+            var dir = System.IO.Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            entries ??= AsObjectList(Data.TryGetValue("filter_hashes", out var v) ? v : null);
+            var sb = new StringBuilder();
+            sb.Append(FilterFileHeader);
+            foreach (var item in entries)
+            {
+                if (!TryParseFilterEntry(item, out var digest, out var name)) continue;
+                sb.Append(digest);
+                if (name.Length > 0) sb.Append('\t').Append(name);
+                sb.Append('\n');
+            }
+            var tmp = path + ".tmp";
+            File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch (Exception)
+        {
+            // 静默忽略（与 Save 一致）；内存与 settings.json 镜像仍可用
+        }
+    }
+
+    /// <summary>过滤哈希外部记录文件路径（默认程序目录下 filter_hashes.txt，可在 settings.json 用 filter_file 改）。</summary>
+    public string FilterFile
+    {
+        get
+        {
+            var raw = GetStr("filter_file", DefaultFilterFileName).Trim();
+            if (raw.Length == 0) raw = DefaultFilterFileName;
+            return System.IO.Path.IsPathRooted(raw) ? raw : System.IO.Path.Combine(Dir, raw);
+        }
+    }
+
     // ---- 写 ----
     public void Save()
     {
@@ -196,46 +353,102 @@ public class SettingsStore
         get
         {
             var result = new List<string>();
-            var raw = (Data["filter_hashes"] as List<object>) ?? new List<object>();
-            foreach (var item in raw)
+            lock (_filterLock)
             {
-                string? text = null;
-                if (item is JsonElement je)
+                var raw = AsObjectList(Data.TryGetValue("filter_hashes", out var v) ? v : null);
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var item in raw)
                 {
-                    text = je.TryGetProperty("h", out var h) ? h.ToString() : je.ToString();
+                    if (!TryParseFilterEntry(item, out var digest, out _)) continue;
+                    if (seen.Add(digest)) result.Add(digest);
                 }
-                else if (item is Dictionary<string, object?> d && d.TryGetValue("h", out var hv))
-                {
-                    text = hv?.ToString();
-                }
-                else
-                {
-                    text = item?.ToString();
-                }
-                var t = (text ?? "").Trim().ToLowerInvariant();
-                if (!string.IsNullOrEmpty(t)) result.Add(t);
             }
             return result;
         }
     }
 
+    /// <summary>[v3.4.1+] 过滤页列表数据（校验后的完整哈希 + 原文件名，按记录顺序）。</summary>
+    public List<(string Hash, string Name)> GetFilterEntries()
+    {
+        var result = new List<(string, string)>();
+        lock (_filterLock)
+        {
+            var raw = AsObjectList(Data.TryGetValue("filter_hashes", out var v) ? v : null);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in raw)
+            {
+                if (!TryParseFilterEntry(item, out var digest, out var name)) continue;
+                if (!seen.Add(digest)) continue;
+                result.Add((digest, name));
+            }
+        }
+        return result;
+    }
+
     public bool AddFilterHash(string digest, string name = "")
     {
         digest = (digest ?? "").Trim().ToLowerInvariant();
-        if (digest.Length == 0) return false;
-        var values = (Data["filter_hashes"] as List<object>) ?? new List<object>();
-        foreach (var item in values)
+        if (!IsValidSha256(digest)) return false;
+        lock (_filterLock)
         {
-            string? h = null;
-            if (item is JsonElement je && je.TryGetProperty("h", out var hp)) h = hp.ToString();
-            else if (item is Dictionary<string, object?> d && d.TryGetValue("h", out var hv)) h = hv?.ToString();
-            if (string.Equals(h, digest, StringComparison.OrdinalIgnoreCase)) return false;
+            var values = AsObjectList(Data.TryGetValue("filter_hashes", out var v) ? v : null);
+            var kept = new List<object>();
+            var exists = false;
+            foreach (var item in values)
+            {
+                if (!TryParseFilterEntry(item, out var existing, out var existingName)) continue;
+                if (string.Equals(existing, digest, StringComparison.OrdinalIgnoreCase)) exists = true;
+                kept.Add(NewFilterEntry(existing, existingName));
+            }
+            if (exists) return false;
+            kept.Insert(0, NewFilterEntry(digest, SanitizeFilterName(name)));
+            if (kept.Count > 1000) kept.RemoveRange(1000, kept.Count - 1000);
+            Data["filter_hashes"] = kept;
+            WriteFilterFileLocked(kept);
+            Save();
+            return true;
         }
-        values.Insert(0, new Dictionary<string, object?> { ["h"] = digest, ["n"] = name ?? "" });
-        if (values.Count > 1000) values.RemoveRange(1000, values.Count - 1000);
-        Data["filter_hashes"] = values;
-        Save();
-        return true;
+    }
+
+    /// <summary>[v3.4.1+] 按完整 SHA-256 删除过滤记录，返回删除条数；同步写回外部文件与 settings 镜像。</summary>
+    public int RemoveFilterHashes(IEnumerable<string> digests)
+    {
+        var targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var d in digests ?? Enumerable.Empty<string>())
+        {
+            var t = (d ?? "").Trim().ToLowerInvariant();
+            if (IsValidSha256(t)) targets.Add(t);
+        }
+        if (targets.Count == 0) return 0;
+        lock (_filterLock)
+        {
+            var values = AsObjectList(Data.TryGetValue("filter_hashes", out var v) ? v : null);
+            var kept = new List<object>();
+            int removed = 0;
+            foreach (var item in values)
+            {
+                if (!TryParseFilterEntry(item, out var hash, out var name)) continue;
+                if (targets.Contains(hash)) { removed++; continue; }
+                kept.Add(NewFilterEntry(hash, name));
+            }
+            if (removed == 0) return 0;
+            Data["filter_hashes"] = kept;
+            WriteFilterFileLocked(kept);
+            Save();
+            return removed;
+        }
+    }
+
+    /// <summary>[v3.4.1+] 清空全部过滤记录（外部文件保留说明头，写入空记录）。</summary>
+    public void ClearFilterHashes()
+    {
+        lock (_filterLock)
+        {
+            var empty = new List<object>();
+            Data["filter_hashes"] = empty;
+            WriteFilterFileLocked(empty);
+            Save();
+        }
     }
 
     public List<string> KnownPasswords

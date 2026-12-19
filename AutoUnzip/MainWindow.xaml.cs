@@ -1037,52 +1037,39 @@ public partial class MainWindow : Window
         var delBtn = new Button { Content = "删除选中", Width = 80 };
         delBtn.Click += (_, _) =>
         {
-            var values = (Controller.Settings.Data["filter_hashes"] as List<object>) ?? new List<object>();
-            var kept = new List<object>();
-            var victims = list.SelectedItems.Cast<string>().ToList();
-            foreach (var item in values)
-            {
-                string? h = null;
-                if (item is JsonElement je && je.TryGetProperty("h", out var hp)) h = hp.GetString();
-                else if (item is Dictionary<string, object?> d && d.TryGetValue("h", out var hv)) h = hv?.ToString();
-                if (victims.Any(v => v.StartsWith((h ?? "").Substring(0, Math.Min(16, (h ?? "").Length)))) ) continue;
-                kept.Add(item);
-            }
-            Controller.Settings.Data["filter_hashes"] = kept;
-            Controller.Settings.Save();
-            RefreshHashList(list);
+            // [v3.4.1+] 列表项 Tag 保存完整哈希，按完整哈希删除并同步外部文件（不再用 16 位前缀截断匹配）
+            var victims = new List<string>();
+            foreach (var item in list.SelectedItems)
+                if (item is ListBoxItem lbi && lbi.Tag is string h) victims.Add(h);
+            if (Controller.Settings.RemoveFilterHashes(victims) > 0)
+                RefreshHashList(list);
         };
         var clearBtn = new Button { Content = "清空记录", Width = 80, Margin = new Thickness(6, 0, 0, 0) };
         clearBtn.Click += (_, _) =>
         {
-            Controller.Settings.Data["filter_hashes"] = new List<object>();
-            Controller.Settings.Save();
+            Controller.Settings.ClearFilterHashes();
             RefreshHashList(list);
         };
         btnRow.Children.Add(delBtn);
         btnRow.Children.Add(clearBtn);
         panel.Children.Add(btnRow);
+        panel.Children.Add(new TextBlock
+        {
+            Text = "哈希记录独立保存在程序目录的 filter_hashes.txt（一行一条，与 passwords.txt 类似），更新程序或重置 settings.json 都不会丢失。",
+            Margin = new Thickness(0, 6, 0, 0),
+            TextWrapping = TextWrapping.Wrap,
+        });
         return new TabItem { Header = "过滤", Content = panel };
     }
 
     private void RefreshHashList(ListBox list)
     {
         list.Items.Clear();
-        var values = (Controller.Settings.Data["filter_hashes"] as List<object>) ?? new List<object>();
-        foreach (var item in values)
+        // [v3.4.1+] 直接读外部文件同步后的记录（含完整哈希），Tag 用于精确删除
+        foreach (var (hash, name) in Controller.Settings.GetFilterEntries())
         {
-            string? h = null, n = "";
-            if (item is JsonElement je)
-            {
-                if (je.TryGetProperty("h", out var hp)) h = hp.GetString();
-                if (je.TryGetProperty("n", out var np)) n = np.GetString() ?? "";
-            }
-            else if (item is Dictionary<string, object?> d)
-            {
-                if (d.TryGetValue("h", out var hv)) h = hv?.ToString();
-                if (d.TryGetValue("n", out var nv)) n = nv?.ToString() ?? "";
-            }
-            list.Items.Add($"{(h ?? "").Substring(0, Math.Min(16, (h ?? "").Length))}…  {(string.IsNullOrEmpty(n) ? "(未命名)" : n)}");
+            var display = $"{(hash.Length > 16 ? hash[..16] : hash)}…  {(string.IsNullOrEmpty(name) ? "(未命名)" : name)}";
+            list.Items.Add(new ListBoxItem { Content = display, Tag = hash });
         }
     }
 
@@ -1156,20 +1143,107 @@ public partial class MainWindow : Window
 
     private TabItem BuildPluginTab()
     {
-        var panel = new StackPanel { Margin = new Thickness(8) };
+        var panel = new StackPanel
+        {
+            Margin = new Thickness(8),
+            AllowDrop = true,
+            Background = Brushes.Transparent,
+        };
         var enable = new CheckBox { Content = "启用插件", IsChecked = Controller.Settings.Data.TryGetValue("plugin_enable", out var v) && v is true };
         enable.Checked += (_, _) => { SetPluginEnable(true); };
         enable.Unchecked += (_, _) => { SetPluginEnable(false); };
         panel.Children.Add(enable);
-        var info = new TextBlock { Text = "插件规则见 docs/插件接口交接文档.md", Foreground = (Brush)FindResource("MutedBrush"), Margin = new Thickness(0, 4, 0, 0) };
+        var info = new TextBlock { Text = "插件规则见 docs/插件接口交接文档.md；也可把带插件接口的 *.exe 拖到下方安装。", Foreground = (Brush)FindResource("MutedBrush"), Margin = new Thickness(0, 4, 0, 0), TextWrapping = TextWrapping.Wrap };
         panel.Children.Add(info);
+
+        // [v3.4.4+] 插件安装拖放区：拖入 *.exe → 复制到 mod/<exe名>/ 并自动生成 plugin.json
+        var normalBg = new SolidColorBrush(Color.FromRgb(0xF2, 0xF6, 0xF9));
+        var hoverBg = new SolidColorBrush(Color.FromRgb(0xE1, 0xEF, 0xFC));
+        var dropZone = new Border
+        {
+            AllowDrop = true,
+            Background = normalBg,
+            BorderBrush = new SolidColorBrush(Color.FromRgb(0xC5, 0xD2, 0xDE)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(5),
+            Padding = new Thickness(10, 9, 10, 9),
+            Margin = new Thickness(0, 6, 0, 0),
+            Child = new TextBlock
+            {
+                Text = "安装插件：把带插件接口的 *.exe 拖到这里\n自动生成 plugin.json，并把 exe 复制一份到 mod/<插件名>/（原文件不动）",
+                Foreground = (Brush)FindResource("MutedBrush"),
+                TextWrapping = TextWrapping.Wrap,
+                TextAlignment = TextAlignment.Center,
+            },
+        };
+        panel.Children.Add(dropZone);
+        var installStatus = new TextBlock
+        {
+            Text = "",
+            Foreground = (Brush)FindResource("MutedBrush"),
+            Margin = new Thickness(0, 4, 0, 0),
+            TextWrapping = TextWrapping.Wrap,
+        };
+        panel.Children.Add(installStatus);
+
         var list = new TextBox { IsReadOnly = true, Height = 160, FontFamily = new FontFamily("Consolas"), FontSize = 11, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         panel.Children.Add(list);
+
+        async Task InstallDroppedExesAsync(string[] files)
+        {
+            var exes = files.Where(p => p.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(p)).ToList();
+            var ignored = files.Length - exes.Count;
+            if (exes.Count == 0)
+            {
+                installStatus.Text = "未检测到 *.exe 文件（只支持带插件接口的 exe）";
+                return;
+            }
+            installStatus.Text = $"正在识别并安装 {exes.Count} 个插件 exe…";
+            var lines = new List<string>();
+            foreach (var exe in exes)
+            {
+                var res = await Task.Run(() => PluginInstaller.InstallExe(Controller.Settings, exe));
+                lines.Add(res.Message);
+                Log("插件安装：" + res.Message);
+            }
+            if (ignored > 0) lines.Add($"已忽略 {ignored} 个非 exe 文件");
+            installStatus.Text = string.Join("\n", lines);
+            RefreshPluginList(list);
+            RefreshQueuePluginChoices();
+        }
+
+        void OnInstallDragOver(object sender, DragEventArgs e)
+        {
+            var ok = e.Data.GetDataPresent(DataFormats.FileDrop);
+            e.Effects = ok ? DragDropEffects.Copy : DragDropEffects.None;
+            if (ok) dropZone.Background = hoverBg;
+            e.Handled = true;
+        }
+        void OnInstallDragLeave(object sender, DragEventArgs e) => dropZone.Background = normalBg;
+        async void OnInstallDrop(object sender, DragEventArgs e)
+        {
+            dropZone.Background = normalBg;
+            if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            if (e.Data.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
+            {
+                e.Handled = true;
+                await InstallDroppedExesAsync(files);
+            }
+        }
+        dropZone.DragEnter += OnInstallDragOver;
+        dropZone.DragOver += OnInstallDragOver;
+        dropZone.DragLeave += OnInstallDragLeave;
+        dropZone.Drop += OnInstallDrop;
+        panel.DragEnter += OnInstallDragOver;
+        panel.DragOver += OnInstallDragOver;
+        panel.DragLeave += OnInstallDragLeave;
+        panel.Drop += OnInstallDrop;
+
         var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
         var refresh = new Button { Content = "刷新插件列表", Width = 100 };
         refresh.Click += (_, _) => RefreshPluginList(list);
         btnRow.Children.Add(refresh);
-        // [v3.0.4+] 打开插件独立窗口（替代原占半页的分屏面板）
+        // [v3.0.4+] 打开插件独立窗口（替代原占半屏的分屏面板）
         var openWin = new Button { Content = "打开插件窗口", Width = 110, Margin = new Thickness(6, 0, 0, 0) };
         openWin.Click += (_, _) => OpenPluginWindow();
         btnRow.Children.Add(openWin);
@@ -1467,6 +1541,9 @@ public partial class MainWindow : Window
             modeRow.Children.Add(cmbMode);
             roundsRow.Children.Add(cmbRounds);
             top.Children.Add(MutedHint("还原出压缩包会自动加入主队列解压；产物默认落在源文件旁。"));
+            // [v3.4.2+] 两行项目地址提示：原软件（上游）+ 本插件仓库
+            top.Children.Add(MutedHint($"原软件项目地址：{AppInfo.ApateUpstreamUrl}"));
+            top.Children.Add(MutedHint($"本插件项目地址：{AppInfo.ApatePluginUrl}"));
         }
         else if (kind == "bil")
         {
@@ -2058,8 +2135,11 @@ public partial class MainWindow : Window
                 if (ArchiveSniff.HeaderIsArchive(restored))
                 {
                     // 还原出的压缩包投递主队列
+                    // [v3.4.2+] 不再拼「_还原」，并剥掉源文件名里残留的原压缩包后缀（如 xxx.7Z.mp4 → xxx）：
+                    // 还原包命名为 xxx.7z，主队列解压出的文件夹/单文件自然就是 xxx（重名由 UniqueTarget 避让）。
                     var ext = FileTypes.KindExt.GetValueOrDefault(ArchiveSniff.SniffKind(restored), System.IO.Path.GetExtension(restored));
-                    var dest = FileOps.UniqueTarget(sourceDir, $"{System.IO.Path.GetFileNameWithoutExtension(source)}_还原{ext}");
+                    var stem = FileOps.RestoredArchiveStem(source);
+                    var dest = FileOps.UniqueTarget(sourceDir, $"{stem}{ext}");
                     File.Move(restored, dest);
                     Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"已还原为压缩包：{dest}"));
                     Controller.UiQueue.Enqueue(new UiMessage.AddPluginArchive(dest));
@@ -2075,11 +2155,13 @@ public partial class MainWindow : Window
                     continue;
                 }
                 // 非压缩包：与源一起放入文件夹（仅「正常解除一次」会出现）
-                var folder = System.IO.Path.Combine(sourceDir, System.IO.Path.GetFileNameWithoutExtension(source));
+                // [v3.4.2+] 文件夹与中间产物同样用清理后的主干名（不再带伪装后缀/原压缩包后缀与 _还原）
+                var plainStem = FileOps.RestoredArchiveStem(source);
+                var folder = FileOps.UniqueTarget(sourceDir, plainStem);
                 Directory.CreateDirectory(folder);
                 if (File.Exists(source) && !File.Exists(System.IO.Path.Combine(folder, System.IO.Path.GetFileName(source))))
                     File.Copy(source, System.IO.Path.Combine(folder, System.IO.Path.GetFileName(source)));
-                var destRestored = System.IO.Path.Combine(folder, $"解除_{System.IO.Path.GetFileNameWithoutExtension(source)}{System.IO.Path.GetExtension(restored)}");
+                var destRestored = FileOps.UniqueTarget(folder, $"解除_{plainStem}{System.IO.Path.GetExtension(restored)}");
                 File.Move(restored, destRestored);
                 Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"解除结果不是压缩包，已与源文件一起放入：{folder}"));
                 Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, "成功", $"解除结果不是压缩包，已放入：{System.IO.Path.GetFileName(folder)}"));
