@@ -234,8 +234,12 @@ public class Processor
             string detail;
             try
             {
+                // [v3.2.7+] 强转重命名不再带伪装后缀：用「去掉伪装后缀的原主干」作命名基准。
+                // 旧实现把 f.mp4 改成 f.mp4.zip 后，PlaceExtracted 用 ArchiveStem 只剥 .zip，
+                // 残留伪装后缀 .mp4 → 产物 f.mp4.txt / 文件夹 f.mp4；这里显式传 f 覆盖。
+                var strongStem = System.IO.Path.GetFileNameWithoutExtension(path);
                 (ok, _, detail) = ExtractAndFinish(candidate, placeMode,
-                    System.IO.Path.GetFileNameWithoutExtension(path), System.IO.Path.GetFileName(path));
+                    strongStem, System.IO.Path.GetFileName(path), stemOverride: strongStem);
             }
             catch (Exception ex)
             {
@@ -272,8 +276,9 @@ public class Processor
         return new FileReport(path, "skipped", "各后缀尝试均失败");
     }
 
+    // [v3.2.7+] stemOverride：强转时传入「去掉伪装后缀的原主干」，覆盖 ArchiveStem 的推导结果
     private (bool ok, bool warning, string detail) ExtractAndFinish(string archive,
-        string placeMode, string avoidName, string originalName)
+        string placeMode, string avoidName, string originalName, string? stemOverride = null)
     {
         var parent = System.IO.Path.GetDirectoryName(archive) ?? "";
         LastOutput = null;
@@ -304,10 +309,13 @@ public class Processor
                      string.Join("、", priority.Select(PasswordRules.DisplayPassword)));
         }
 
+        // [v3.3.0+] 候选顺序改为：规则命中 → 无密码 → [上次成功密码(勾选时)] → 记住的成功密码 → 密码组。
+        // 新增设置 last_password_first（默认关）：勾选后把「上一次成功的密码」提到无密码之后优先试。
+        var lastFirst = _settings.Data.TryGetValue("last_password_first", out var lpf) && lpf is true;
         var candidates = PasswordRules.BuildCandidates(
             _passwordProvider(), _settings.KnownPasswords,
-            priority.Concat(_namePasswords));
-        _log($"  · 候选密码 {candidates.Count} 个（首个为空密码）");
+            priority.Concat(_namePasswords), lastFirst);
+        _log($"  · 候选密码 {candidates.Count} 个（规则命中 → 无密码{(lastFirst ? " → 上次成功" : "")} → 密码组 1~20）");
         _lastTried = new List<string>(candidates);
         _lastMatched = "";
         _lastReason = "";
@@ -396,7 +404,7 @@ public class Processor
             else _log("  · 已删除压缩包");
         }
 
-        var (placed, detail) = PlaceExtracted(stage, archive, placeMode, avoidName);
+        var (placed, detail) = PlaceExtracted(stage, archive, placeMode, avoidName, stemOverride);
         if (!placed)
         {
             var failedDir = FileOps.RenameFailedStage(stage, parent);
@@ -422,7 +430,9 @@ public class Processor
         return longer;
     }
 
-    private (bool placed, string detail) PlaceExtracted(string stage, string archive, string placeMode, string avoidName)
+    // [v3.2.7+] stemOverride：强转时指定命名主干，避免残留伪装后缀
+    private (bool placed, string detail) PlaceExtracted(string stage, string archive, string placeMode, string avoidName,
+        string? stemOverride = null)
     {
         var parent = System.IO.Path.GetDirectoryName(archive) ?? "";
         LastOutput = null;
@@ -441,7 +451,11 @@ public class Processor
         }
 
         // [v3.0.0+] 成功命中文件名密码时，容器名去掉密码括号（()/（）及混用）
-        var stem = (FileOps.ArchiveStem(archive, _stripPwdBracketOnName) ?? "解压结果").Trim();
+        // [v3.2.7+] 强转时改用调用方传入的「去掉伪装后缀的原主干」：
+        // 旧实现 ArchiveStem("f.mp4.zip") 只剥 .zip，残留 .mp4 → 产物 f.mp4.txt / 文件夹 f.mp4。
+        var stem = (!string.IsNullOrEmpty(stemOverride)
+            ? stemOverride
+            : FileOps.ArchiveStem(archive, _stripPwdBracketOnName) ?? "解压结果").Trim();
 
         // ---- 单包直铺 ----
         if (placeMode is "into_parent" or "into_root")

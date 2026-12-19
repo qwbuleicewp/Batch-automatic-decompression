@@ -128,6 +128,37 @@ public static class PasswordRules
         return rules;
     }
 
+    // [v3.3.0+] 简单图片伪装后缀：xxx.7z.001.jpg 末尾的 .jpg 只是伪装头，
+    // 剥掉一层后按真实末后缀（.001）匹配优先规则。只剥一层，且仅限图片类，避免误伤真实媒体文件。
+    private static readonly HashSet<string> DisguiseImageExts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".jfif",
+    };
+
+    // [v3.3.0+] 三位纯数字后缀视为分卷号（001/002/…），同组分卷共用一条优先规则
+    private static bool IsVolumePart(string ext) =>
+        ext.Length == 3 && ext.All(c => c is >= '0' and <= '9');
+
+    /// <summary>[v3.3.0+] 返回可用于「后缀」规则匹配的后缀集合（不含点，小写，保序去重）：
+    /// 末后缀优先，若为图片伪装则再补剥掉一层后的真实后缀。</summary>
+    private static List<string> CandidateExtensions(string fileName)
+    {
+        var result = new List<string>();
+        void Add(string ext)
+        {
+            ext = ext.TrimStart('.').ToLowerInvariant();
+            if (ext.Length > 0 && !result.Contains(ext)) result.Add(ext);
+        }
+        var last = System.IO.Path.GetExtension(fileName);
+        Add(last);
+        if (DisguiseImageExts.Contains(last))
+        {
+            var stem = System.IO.Path.GetFileNameWithoutExtension(fileName);
+            Add(System.IO.Path.GetExtension(stem));
+        }
+        return result;
+    }
+
     private static bool MatchOneRule(string cond, string path)
     {
         var bare = cond.Trim().Trim('\'', '"').ToLowerInvariant();
@@ -152,9 +183,18 @@ public static class PasswordRules
             return lowName.Contains(lowValue);
         if (op is "ext" or "extension" or "后缀" or "扩展名")
         {
-            var ext = System.IO.Path.GetExtension(path).ToLowerInvariant();
-            var want = lowValue.StartsWith('.') ? lowValue : "." + lowValue;
-            return ext == want;
+            // [v3.3.0+] 复合后缀/简单伪装支持：规则「后缀:001」要命中 d.7z.001.jpg
+            // （末尾 .jpg 是简单图片伪装，剥掉后末后缀是 .001）；「后缀:7z」只认末后缀，
+            // 所以分卷 d.7z.001 不会命中（满足默认规则「.7z 后缀不包括分卷」）。
+            // 仅剥一层图片伪装后缀，避免把 .mp4 等真实媒体后缀误当伪装。
+            var want = lowValue.StartsWith('.') ? lowValue[1..] : lowValue;
+            var exts = CandidateExtensions(name);
+            foreach (var ext in exts)
+                if (ext == want) return true;
+            // [v3.3.0+] 分卷号通配：规则写「后缀:001」时，同一分卷组的 .001/.002/… 都命中同一密码
+            // （验收例 d.7z.001.jpg 与 d.7z.002 都用 369）。仅三位纯数字后缀参与，不影响 .7z 规则。
+            if (IsVolumePart(want) && exts.Any(IsVolumePart)) return true;
+            return false;
         }
         if (op is "name" or "文件名" or "文件名通配")
         {
@@ -209,18 +249,44 @@ public static class PasswordRules
         return found;
     }
 
-    /// <summary>候选密码顺序：空密码 > 优先规则 > 上次成功 > 已记住的成功密码 > 密码组。</summary>
+    /// <summary>
+    /// 候选密码顺序（[v3.3.0+] 按任务二/三 + 用户补充例子重排）：
+    ///   优先规则命中(按规则文件从上到下) → 无密码 → 密码组(1~20)。
+    /// [v3.2.7 旧实现]：空密码 → 优先规则 → 上次成功/记住成功 → 密码组，即空密码总在第一位、
+    ///   规则命中排在空密码之后；本次改为规则命中排最前，空密码退到规则之后。
+    /// 勾选「优先尝试上一次解压的密码」后，密码组的起点改为「上一次成功的密码」在组中的位置，
+    ///   从它开始按 1~20 顺序往后试、到末尾绕回开头（如上次成功 7 → 7→8→…→20→1→…→6）。
+    /// </summary>
+    /// <param name="passwords">密码组（passwords.txt，按文件顺序 1~20）。</param>
+    /// <param name="known">已记住的成功密码（最近在前）；仅 lastSuccessFirst 时取第一项作为「上次成功密码」定位起点。</param>
+    /// <param name="priority">优先规则命中的密码（已按规则文件顺序），通常还会 Concat 文件名括号提取密码。</param>
+    /// <param name="lastSuccessFirst">[v3.3.0+] 勾选「优先尝试上一次解压的密码」时置 true：密码组以上次成功密码为起点循环。</param>
     public static List<string> BuildCandidates(IEnumerable<string> passwords, IEnumerable<string> known,
-        IEnumerable<string>? priority = null)
+        IEnumerable<string>? priority = null, bool lastSuccessFirst = false)
     {
-        var seen = new HashSet<string>(StringComparer.Ordinal) { "" };
-        var ordered = new List<string> { "" };
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var ordered = new List<string>();
+        // 1) 优先规则命中（保序，规则文件从上到下）；文件名括号提取密码由调用方 Concat 在此之后
         foreach (var item in priority ?? Array.Empty<string>())
             AddIfNew(item, seen, ordered);
-        foreach (var item in known)
-            AddIfNew(item, seen, ordered);
-        foreach (var item in passwords)
-            AddIfNew(item, seen, ordered);
+        // 2) 无密码（空串）显式排在第二位；用单独插入而非 AddIfNew（后者会跳过空串）
+        if (!seen.Contains("")) { seen.Add(""); ordered.Add(""); }
+        // 3) 密码组：默认 1~20 原序；勾选时以上次成功密码为起点，往后循环（末尾绕回头）
+        var group = passwords.ToList();
+        var last = known.FirstOrDefault(k => !string.IsNullOrEmpty(k)) ?? "";
+        var start = lastSuccessFirst && last.Length > 0 ? group.IndexOf(last) : -1;
+        if (start >= 0)
+        {
+            for (var k = 0; k < group.Count; k++)
+                AddIfNew(group[(start + k) % group.Count], seen, ordered);
+        }
+        else
+        {
+            // 未勾选，或上次成功密码不在密码组里：原序；若勾选且不在组内则把上次成功密码补到最前
+            if (lastSuccessFirst && last.Length > 0) AddIfNew(last, seen, ordered);
+            foreach (var item in group)
+                AddIfNew(item, seen, ordered);
+        }
         return ordered;
     }
 

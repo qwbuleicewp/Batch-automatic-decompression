@@ -18,6 +18,8 @@ public abstract record UiMessage
     // [v3.0.0+] 新增行消息：AddPaths 接受文件后通知 UI 建队列行。
     // 旧实现只有 Controller.RowInfo 入库、UI 的 _queueRows 从不新增，导致队列永远空白。
     public sealed record QueueAdded(string Iid, string Path) : UiMessage;
+    // [v3.4.0+] 分卷预检补全首卷后同步占位行显示名
+    public sealed record QueueSrc(string Iid, string Path) : UiMessage;
 
     // 插件相关
     public sealed record PluginButton(string Name, string Text) : UiMessage;
@@ -73,9 +75,13 @@ public class AppController
         ["success"] = 0, ["skipped"] = 0, ["failed"] = 0, ["cancelled"] = 0,
     };
 
+    private readonly object _queueLock = new();
     private readonly HashSet<string> _activePaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _volumeGroups = new(StringComparer.OrdinalIgnoreCase);
     private int _pending;
+    // [v3.4.0+] 分卷完整性后台预检：有上限线程池，待检组计数归零时收尾批次
+    private int _pendingChecks;
+    private static readonly int PrecheckMaxParallel = Math.Max(1, Math.Min(4, Environment.ProcessorCount / 2));
 
     public Dictionary<string, RowData> RowInfo { get; } = new();
 
@@ -131,20 +137,23 @@ public class AppController
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             File.WriteAllText(path,
                 "# 优先规则：一行一条「部位:形式:密码」；# 开头为注释\n" +
-                "# 从上到下优先级由高到低；命中后该密码在「空密码」之后优先尝试。\n" +
+                "# [v3.3.0+] 命中规则的密码排在最前，先于「无密码」和「密码组」尝试；多条命中按本文件从上到下顺序。\n" +
                 "# 需要在设置面板勾选「启用优先规则」才生效。\n" +
                 "#\n" +
                 "# 部位（写中文）：\n" +
-                "#   文件名结尾    形式写 ~ 等，例：文件名结尾:~:888888\n" +
-                "#   文件名开头    例：文件名开头:报告:123456\n" +
-                "#   文件名包含    例：文件名包含:加密:abc\n" +
-                "#   后缀名        例：后缀名:zip:123456（写 *.zip 或 .zip 也行）\n" +
+                "#   文件名结尾    形式写 ~ 等，例：结尾:~:123\n" +
+                "#   文件名开头    例：开头:报告:123456\n" +
+                "#   文件名包含    例：包含:加密:abc\n" +
+                "#   后缀名        例：后缀:zip:111（写 *.zip 或 .zip 也行；分卷 xxx.7z.001 不算 .7z）\n" +
                 "#   文件名        完整文件名，支持 * ? 通配，例：文件名:*.rar:***\n" +
                 "#   全部          匹配所有文件，例：全部:*:888888\n" +
                 "#\n" +
-                "# 示例（去掉行首 # 即可启用）：\n" +
-                "# 文件名结尾:~:888888\n" +
-                "# 后缀名:zip:123456\n",
+                "# 示例（去掉行首 # 即可直接使用）：\n" +
+                "# 结尾:~:123\n" +
+                "# 后缀:rar:456\n" +
+                "# 后缀:zip:111\n" +
+                "# 后缀:7z:0000\n" +
+                "# 后缀:001:369\n",
                 new System.Text.UTF8Encoding(false));
         }
         catch (Exception) { }
@@ -189,7 +198,7 @@ public class AppController
         while (_queue.TryTake(out var item))
         {
             dropped++;
-            _pending = Math.Max(0, _pending - 1);
+            lock (_queueLock) _pending = Math.Max(0, _pending - 1);
             _batchCounts["cancelled"] = _batchCounts.GetValueOrDefault("cancelled") + 1;
             Stats["cancelled"] = Stats.GetValueOrDefault("cancelled") + 1;
             ReleasePath(item.Path);
@@ -211,10 +220,11 @@ public class AppController
         }
     }
 
+    // [v3.3.0+] 只返回纯密码组原文；known（记住的成功密码）改由 Processor 在
+    // BuildCandidates 里用 last_password_first 统一决定位置，避免旧版在此嵌套 BuildCandidates
+    // 把 known 混进「密码组」参数导致顺序错乱与重复。
     private List<string> PasswordCandidates() =>
-        PasswordRules.BuildCandidates(
-            PasswordRules.LoadPasswordFile(Settings.PasswordFile),
-            Settings.KnownPasswords);
+        PasswordRules.LoadPasswordFile(Settings.PasswordFile);
 
     private void RememberPassword(string password) => Settings.RememberPassword(password);
 
@@ -295,68 +305,214 @@ public class AppController
         return result;
     }
 
+    // [v3.4.0+] 一个待后台预检的分卷组（同组多卷共用一行、一次校验）
+    private sealed record PrecheckJob(string Iid, string Path, string Key, string Mode, string? RootDir);
+
     /// <summary>添加文件到主队列。</summary>
     public int AddPaths(IEnumerable<string> paths)
     {
-        var list = paths.ToList();
+        var list = paths.Select(ArchiveSniff.CleanPathText).ToList();
         if (list.Count > 0 && Settings.Data.TryGetValue("plugin_enable", out var pe) && pe is true)
             EnsureModDir();
 
         int added = 0;
         bool cleared = false;
+        var drops = ExpandDropped(list, s => UiQueue.Enqueue(new UiMessage.Log(s)));
         var batch = new List<string>();
-        foreach (var drop in ExpandDropped(list, s => UiQueue.Enqueue(new UiMessage.Log(s))))
+        foreach (var drop in drops)
         {
-            var path = drop.Path;
-            var mode = drop.Mode;
             // [v3.0.5+] 把该卷的完整跨目录分卷组并入 batch（去重），确保 Processor 能拼合
             foreach (var b in drop.Batch)
                 if (!batch.Contains(b, StringComparer.OrdinalIgnoreCase)) batch.Add(b);
-            if (!batch.Contains(path, StringComparer.OrdinalIgnoreCase)) batch.Add(path);
-            string key;
-            try { key = System.IO.Path.GetFullPath(path).ToLowerInvariant(); }
-            catch (Exception) { key = path.ToLowerInvariant(); }
-
-            if (_activePaths.Contains(key))
-            {
-                UiQueue.Enqueue(new UiMessage.Log($"忽略：重复文件（正在队列中）-> {System.IO.Path.GetFileName(path)}"));
-                continue;
-            }
-
-            var group = VolumeDetect.VolumeGroupKey(path);
-            if (group != null)
-            {
-                var peers = VolumeDetect.FindVolumeGroup(path, batch);
-                if (peers.Count < 2 || !ArchiveSniff.HeaderIsArchive(peers[0]))
-                    group = null;
-            }
-            if (group != null && _volumeGroups.ContainsKey(group))
-            {
-                UiQueue.Enqueue(new UiMessage.Log($"忽略：同组分卷（已用 {_volumeGroups[group]}）-> {System.IO.Path.GetFileName(path)}"));
-                continue;
-            }
-
-            if (!cleared && Settings.Data.TryGetValue("auto_clear_on_drop", out var ac) && ac is true)
-            {
-                // 清除已完成行由 UI 层处理；这里只记录
-                cleared = true;
-            }
-
-            _activePaths.Add(key);
-            if (group != null) _volumeGroups[group] = System.IO.Path.GetFileName(path);
-
-            _counter++;
-            var iid = $"row{_counter}";
-            RowInfo[iid] = new RowData { Src = path };
-            _pending++;
-            _queue.Add(new WorkItem(iid, path, new List<string>(batch), mode, drop.RootDir));
-            // [v3.0.0+] 通知 UI 建行（这是队列能显示的关键，旧版缺失）
-            UiQueue.Enqueue(new UiMessage.QueueAdded(iid, path));
-            added++;
+            if (!batch.Contains(drop.Path, StringComparer.OrdinalIgnoreCase)) batch.Add(drop.Path);
         }
 
-        if (added > 0) UiQueue.Enqueue(new UiMessage.Log($"已加入队列：{added} 个文件"));
+        var jobs = new List<PrecheckJob>();
+        lock (_queueLock)
+        {
+            foreach (var drop in drops)
+            {
+                var path = drop.Path;
+                var mode = drop.Mode;
+                string key;
+                try { key = System.IO.Path.GetFullPath(path).ToLowerInvariant(); }
+                catch (Exception) { key = path.ToLowerInvariant(); }
+
+                if (_activePaths.Contains(key))
+                {
+                    UiQueue.Enqueue(new UiMessage.Log($"忽略：重复文件（正在队列中）-> {System.IO.Path.GetFileName(path)}"));
+                    continue;
+                }
+
+                // [v3.4.0+] 第四节任务 4：识别为分卷 → 先建「校验中」占位行，
+                // 后台线程池补找同批/同目录分卷并校验完整性，完整才真正入解压队列
+                var part = VolumePrecheck.Parse(path);
+                if (part != null && VolumePrecheck.NeedsPrecheck(path, batch))
+                {
+                    if (_volumeGroups.ContainsKey(part.GroupKey))
+                    {
+                        UiQueue.Enqueue(new UiMessage.Log($"忽略：同组分卷（已用 {_volumeGroups[part.GroupKey]}）-> {System.IO.Path.GetFileName(path)}"));
+                        continue;
+                    }
+                    if (!cleared && Settings.Data.TryGetValue("auto_clear_on_drop", out var ac0) && ac0 is true)
+                        cleared = true;
+                    _activePaths.Add(key);
+                    _volumeGroups[part.GroupKey] = System.IO.Path.GetFileName(path);
+                    _counter++;
+                    var pid = $"row{_counter}";
+                    RowInfo[pid] = new RowData { Src = path, Status = "校验中" };
+                    _pending++;
+                    Interlocked.Increment(ref _pendingChecks);
+                    UiQueue.Enqueue(new UiMessage.QueueAdded(pid, path));
+                    UiQueue.Enqueue(new UiMessage.Status(pid, "校验中…", "后台校验分卷完整性"));
+                    jobs.Add(new PrecheckJob(pid, path, part.GroupKey, mode, drop.RootDir));
+                    added++;
+                    continue;
+                }
+
+                var group = VolumeDetect.VolumeGroupKey(path);
+                if (group != null)
+                {
+                    var peers = VolumeDetect.FindVolumeGroup(path, batch);
+                    if (peers.Count < 2 || !ArchiveSniff.HeaderIsArchive(peers[0]))
+                        group = null;
+                }
+                if (group != null && _volumeGroups.ContainsKey(group))
+                {
+                    UiQueue.Enqueue(new UiMessage.Log($"忽略：同组分卷（已用 {_volumeGroups[group]}）-> {System.IO.Path.GetFileName(path)}"));
+                    continue;
+                }
+
+                if (!cleared && Settings.Data.TryGetValue("auto_clear_on_drop", out var ac) && ac is true)
+                {
+                    // 清除已完成行由 UI 层处理；这里只记录
+                    cleared = true;
+                }
+
+                _activePaths.Add(key);
+                if (group != null) _volumeGroups[group] = System.IO.Path.GetFileName(path);
+
+                _counter++;
+                var iid = $"row{_counter}";
+                RowInfo[iid] = new RowData { Src = path };
+                _pending++;
+                _queue.Add(new WorkItem(iid, path, new List<string>(batch), mode, drop.RootDir));
+                // [v3.0.0+] 通知 UI 建行（这是队列能显示的关键，旧版缺失）
+                UiQueue.Enqueue(new UiMessage.QueueAdded(iid, path));
+                added++;
+            }
+        }
+
+        if (jobs.Count > 0)
+        {
+            UiQueue.Enqueue(new UiMessage.Busy(true));
+            StartPrecheckBatch(jobs, batch);
+        }
+        if (added > 0)
+            UiQueue.Enqueue(new UiMessage.Log(jobs.Count > 0
+                ? $"已加入队列：{added} 个文件（其中 {jobs.Count} 组分卷后台校验中）"
+                : $"已加入队列：{added} 个文件"));
         return added;
+    }
+
+    // ---- [v3.4.0+] 分卷完整性后台预检 ----
+    private void StartPrecheckBatch(List<PrecheckJob> jobs, List<string> batch)
+    {
+        var seven = EngineFactory.Find7z(Settings.Data.TryGetValue("engine_7z", out var s) ? s?.ToString() ?? "" : "");
+        Task.Run(() =>
+        {
+            int workers = Math.Min(PrecheckMaxParallel, jobs.Count);
+            void Work(PrecheckJob job)
+            {
+                try
+                {
+                    // 仅扫描该组代表卷所在目录（含有限深度子目录）+ 同批拖入文件，
+                    // 不把同批其它目录扩散成扫描根，避免误捞无关目录的同名分卷
+                    var pool = VolumePrecheck.BuildSearchPool(new[] { job.Path }, batch);
+                    RunPrecheckJob(job, pool, seven);
+                }
+                catch (Exception ex)
+                {
+                    FinishPrecheckWithError(job, "分卷预检异常：" + ex.Message);
+                }
+            }
+            if (workers <= 1)
+            {
+                foreach (var job in jobs) Work(job);
+            }
+            else
+            {
+                Parallel.ForEach(jobs, new ParallelOptions { MaxDegreeOfParallelism = workers }, Work);
+            }
+        });
+    }
+
+    private void RunPrecheckJob(PrecheckJob job, List<string> pool, string? seven)
+    {
+        try
+        {
+            var result = VolumePrecheck.CheckGroup(job.Path, pool, seven);
+            if (result.Complete)
+            {
+                // 完整：复用占位行正式进入解压队列，并把补找到的同组全部分卷交给 Processor
+                string? changeTo = null;
+                lock (_queueLock)
+                {
+                    if (!string.Equals(result.Representative, job.Path, StringComparison.OrdinalIgnoreCase))
+                    {
+                        RowInfo[job.Iid].Src = result.Representative;
+                        changeTo = result.Representative;
+                    }
+                    _queue.Add(new WorkItem(job.Iid, result.Representative,
+                        new List<string>(result.Members), job.Mode, job.RootDir));
+                }
+                if (changeTo != null) UiQueue.Enqueue(new UiMessage.QueueSrc(job.Iid, changeTo));
+                UiQueue.Enqueue(new UiMessage.Status(job.Iid, "排队中", $"分卷完整：{result.Members.Count} 卷"));
+                UiQueue.Enqueue(new UiMessage.Log($"分卷校验通过：{System.IO.Path.GetFileName(result.Representative)}（{result.Members.Count} 卷，完整）"));
+            }
+            else
+            {
+                UiQueue.Enqueue(new UiMessage.Log($"分卷不完整：{System.IO.Path.GetFileName(job.Path)} — {result.Detail}"));
+                UiQueue.Enqueue(new UiMessage.Done(job.Iid,
+                    new FileReport(job.Path, "failed", result.Detail) { StatusLabel = "分卷不完整" }));
+                ReleasePrecheckPath(job);
+            }
+        }
+        catch (Exception ex)
+        {
+            UiQueue.Enqueue(new UiMessage.Done(job.Iid,
+                new FileReport(job.Path, "failed", "分卷预检异常：" + ex.Message) { StatusLabel = "分卷不完整" }));
+            ReleasePrecheckPath(job);
+        }
+        finally
+        {
+            int left = Interlocked.Decrement(ref _pendingChecks);
+            bool noPending;
+            lock (_queueLock) noPending = _pending <= 0;
+            if (left == 0 && noPending && !_shutdown)
+                UiQueue.Enqueue(new UiMessage.Busy(false));
+        }
+    }
+
+    private void FinishPrecheckWithError(PrecheckJob job, string detail)
+    {
+        UiQueue.Enqueue(new UiMessage.Done(job.Iid,
+            new FileReport(job.Path, "failed", detail) { StatusLabel = "分卷不完整" }));
+        ReleasePrecheckPath(job);
+        int left = Interlocked.Decrement(ref _pendingChecks);
+        bool noPending;
+        lock (_queueLock) noPending = _pending <= 0;
+        if (left == 0 && noPending && !_shutdown)
+            UiQueue.Enqueue(new UiMessage.Busy(false));
+    }
+
+    private void ReleasePrecheckPath(PrecheckJob job)
+    {
+        lock (_queueLock)
+        {
+            ReleasePathLocked(job.Path);
+            _volumeGroups.Remove(job.Key);
+        }
     }
 
     private void EnsureModDir()
@@ -369,12 +525,19 @@ public class AppController
         catch (Exception) { }
     }
 
-    private void ReleasePath(string path)
+    private void ReleasePathLocked(string path)
     {
         try { _activePaths.Remove(System.IO.Path.GetFullPath(path).ToLowerInvariant()); }
         catch (Exception) { _activePaths.Remove(path.ToLowerInvariant()); }
         var group = VolumeDetect.VolumeGroupKey(path);
         if (group != null) _volumeGroups.Remove(group);
+        var pk = VolumePrecheck.Parse(path)?.GroupKey;
+        if (pk != null) _volumeGroups.Remove(pk);
+    }
+
+    private void ReleasePath(string path)
+    {
+        lock (_queueLock) ReleasePathLocked(path);
     }
 
     // ---- 工作线程 ----
@@ -429,8 +592,11 @@ public class AppController
     /// <summary>处理 Done 消息，更新统计，返回是否触发批次结束。</summary>
     public void OnDone(string iid, FileReport report)
     {
-        _pending = Math.Max(0, _pending - 1);
-        ReleasePath(report.Path);
+        lock (_queueLock)
+        {
+            _pending = Math.Max(0, _pending - 1);
+            ReleasePathLocked(report.Path);
+        }
         Stats[report.Status] = Stats.GetValueOrDefault(report.Status) + 1;
         _batchCounts[report.Status] = _batchCounts.GetValueOrDefault(report.Status) + 1;
 
@@ -451,8 +617,11 @@ public class AppController
 
     public void OnCancelled(string iid)
     {
-        if (RowInfo.TryGetValue(iid, out var info)) info.Status = "cancelled";
-        _pending = Math.Max(0, _pending - 1);
+        lock (_queueLock)
+        {
+            if (RowInfo.TryGetValue(iid, out var info)) info.Status = "cancelled";
+            _pending = Math.Max(0, _pending - 1);
+        }
         Stats["cancelled"] = Stats.GetValueOrDefault("cancelled") + 1;
         _batchCounts["cancelled"] = _batchCounts.GetValueOrDefault("cancelled") + 1;
     }
@@ -467,7 +636,9 @@ public class AppController
                 _stopPending = false;
                 _stop = false;
             }
-            if (_pending <= 0)
+            bool noPending;
+            lock (_queueLock) noPending = _pending <= 0;
+            if (noPending)
             {
                 if (_batchHadSuccess)
                 {

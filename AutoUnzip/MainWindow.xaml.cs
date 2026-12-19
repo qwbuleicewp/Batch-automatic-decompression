@@ -217,7 +217,8 @@ public partial class MainWindow : Window
                     Controller.OnDone(done.Iid, done.Report);
                     if (_rowMap.TryGetValue(done.Iid, out var r3))
                     {
-                        r3.Status = done.Report.StatusText;
+                        // [v3.4.0+] 分卷预检失败等场景可用 StatusLabel 直接显示「分卷不完整」
+                        r3.Status = done.Report.StatusLabel ?? done.Report.StatusText;
                         r3.Detail = Truncate(done.Report.Detail, 120);
                         r3.Password = done.Report.MatchedPassword;
                         r3.Tag = done.Report.Status switch
@@ -239,6 +240,14 @@ public partial class MainWindow : Window
                     // 这里在 worker 开始处理（Busy(true)）时驱动球进入转圈；Busy(false) 不手动停，
                     // 交由上面的 OnBusy→OnBatchFinished→SetState(result) 落最终结果图标（StartSpin 有重入保护）。
                     if (b.Value && _ballMode && _ballWindow != null) _ballWindow.SetState("busy");
+                    break;
+                case UiMessage.QueueSrc qs:
+                    // [v3.4.0+] 分卷预检补全后，占位行改用实际首卷路径与文件名
+                    if (_rowMap.TryGetValue(qs.Iid, out var qr))
+                    {
+                        qr.Src = qs.Path;
+                        qr.Name = System.IO.Path.GetFileName(qs.Path);
+                    }
                     break;
                 case UiMessage.QueueAdded qa:
                     // [v3.0.0+] 建队列行：旧版 AddPaths 只写 Controller.RowInfo，
@@ -961,6 +970,19 @@ public partial class MainWindow : Window
             Margin = new Thickness(0, 0, 8, 0),
         });
         panel.Children.Add(top);
+
+        // [v3.3.0+] 任务三：保存按钮行下方新增一行规则设置——优先尝试上一次解压的密码（默认关）。
+        // 勾选后，上一次成功密码插在「规则命中 → 无密码」之后、「密码组」之前。
+        var lastFirst = new CheckBox
+        {
+            Content = "优先尝试上一次解压的密码（默认关闭；勾选后排在「无密码」之后、密码组之前）",
+            IsChecked = Controller.Settings.Data.TryGetValue("last_password_first", out var lpf) && lpf is true,
+            Margin = new Thickness(0, 0, 0, 4),
+        };
+        lastFirst.Checked += (_, _) => { Controller.Settings.Data["last_password_first"] = true; Controller.Settings.Save(); };
+        lastFirst.Unchecked += (_, _) => { Controller.Settings.Data["last_password_first"] = false; Controller.Settings.Save(); };
+        DockPanel.SetDock(lastFirst, Dock.Top);
+        panel.Children.Add(lastFirst);
 
         var text = new TextBox { AcceptsReturn = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, FontFamily = new FontFamily("Consolas"), FontSize = 12 };
         try { text.Text = File.ReadAllText(Controller.Settings.PasswordFile, System.Text.Encoding.UTF8); } catch (Exception) { }

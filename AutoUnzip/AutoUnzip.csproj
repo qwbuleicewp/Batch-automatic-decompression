@@ -10,9 +10,9 @@
     <RootNamespace>AutoUnzip</RootNamespace>
     <AssemblyName>自动解压软件</AssemblyName>
     <Product>批量自动解压</Product>
-    <Version>3.2.6</Version>
-    <AssemblyVersion>3.2.6.0</AssemblyVersion>
-    <FileVersion>3.2.6.0</FileVersion>
+    <Version>3.4.0</Version>
+    <AssemblyVersion>3.4.0.0</AssemblyVersion>
+    <FileVersion>3.4.0.0</FileVersion>
     <ApplicationIcon>..\app_icon.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>

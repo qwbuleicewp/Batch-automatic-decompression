@@ -1,0 +1,360 @@
+using System.Diagnostics;
+using System.IO;
+using System.Text.RegularExpressions;
+
+namespace AutoUnzip.Kernel;
+
+/// <summary>
+/// [v3.4.0+] 分卷完整性后台预检（第四节任务 4）。
+/// 复用 <see cref="VolumeDetect"/> 的识别/分组逻辑，并补齐：
+/// 1) 同批拖入文件 / 同目录（含有限深度子目录）补找同组其他分卷；
+/// 2) 判断编号是否从 1 连续无缺口，必要时用 7z l 探测真实总卷数，发现缺尾卷；
+/// 3) 输出缺失卷号，供队列行直接显示「分卷不完整」而不进入解压。
+/// 纯计算 + 只读取文件，不修改任何用户文件，可在线程池安全调用。
+/// </summary>
+public static class VolumePrecheck
+{
+    // 与 PasswordRules 的简单图片伪装后缀保持一致：xxx.7z.001.jpg 末尾 .jpg 只是伪装头
+    private static readonly HashSet<string> DisguiseImageExts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".jfif",
+    };
+
+    private static readonly Regex RarPartRe = new(@"^(?<stem>.+)\.part(?<num>\d{1,4})\.rar$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex ZipDiskRe = new(@"^(?<stem>.+)\.z(?<num>\d{2,3})$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex VolumesRe = new(@"^\s*Volumes\s*=\s*(?<n>\d+)\s*$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Multiline);
+
+    /// <summary>单个分卷的解析结果。</summary>
+    public sealed record PartInfo(
+        string GroupKey,
+        string Stem,
+        int Number,
+        int Width,
+        string Path,
+        bool IsRarPart = false,
+        bool IsZipDisk = false);
+
+    /// <summary>一组分卷的完整性校验结果。</summary>
+    public sealed record GroupCheck(
+        string Key,
+        string Representative,
+        List<string> Members,
+        List<int> Missing,
+        int Width,
+        bool IsZipDisk,
+        string Stem,
+        bool TailMissing,
+        string Detail)
+    {
+        public bool Complete => Missing.Count == 0 && !TailMissing;
+    }
+
+    /// <summary>解析文件名是否为已知分卷命名（含 .partN.rar、.zNN、xxx.NNN.ext、图片伪装）。</summary>
+    public static PartInfo? Parse(string path)
+    {
+        var name = System.IO.Path.GetFileName(path);
+        if (name.Length == 0) return null;
+
+        var rar = RarPartRe.Match(name);
+        if (rar.Success && int.TryParse(rar.Groups["num"].Value, out var rnum))
+        {
+            var w = rar.Groups["num"].Value.Length;
+            var stem = rar.Groups["stem"].Value;
+            return new PartInfo($"rar|{stem.ToLowerInvariant()}|{w}", stem, rnum, w, path, IsRarPart: true);
+        }
+
+        var zd = ZipDiskRe.Match(name);
+        if (zd.Success && int.TryParse(zd.Groups["num"].Value, out var znum))
+        {
+            var w = zd.Groups["num"].Value.Length;
+            var stem = zd.Groups["stem"].Value;
+            return new PartInfo($"zdisk|{stem.ToLowerInvariant()}|{w}", stem, znum, w, path, IsZipDisk: true);
+        }
+
+        var info = VolumeDetect.SplitVolumeInfo(path);
+        if (info == null || !int.TryParse(info.Value.number, out var num)) return null;
+        return new PartInfo(
+            VolumeDetect.VolumeGroupKey(path) ?? "",
+            info.Value.stem,
+            num,
+            info.Value.number.Length,
+            path);
+    }
+
+    /// <summary>这段拖入是否需要进入分卷预检（普通单压缩包直接放行，零额外延迟）。</summary>
+    public static bool NeedsPrecheck(string path, IEnumerable<string>? pool = null)
+    {
+        var part = Parse(path);
+        if (part == null) return false;
+        if (part.IsRarPart || part.IsZipDisk) return true;
+
+        var ext = System.IO.Path.GetExtension(path).ToLowerInvariant();
+        // xxxx.7z.001 / xxxx.001：末后缀是纯数字（2~3 位肯定为分卷号；4 位需旁证）
+        if (ext.Length >= 3 && ext[1..].All(c => c is >= '0' and <= '9'))
+        {
+            if (part.Width <= 3) return true;
+            return (pool != null && HasPeer(part, pool)) || ArchiveSniff.HeaderIsArchive(path);
+        }
+        // xxxx.7z.001.jpg：简单图片伪装 + 三位分卷号（与 PasswordRules 口径一致）
+        if (DisguiseImageExts.Contains(ext) && part.Width == 3) return true;
+
+        // 其它尾巴（如 xxxx.001.7z）只有同批存在同组其他卷、或文件头是压缩格式才视为分卷，
+        // 避免误伤 photo.2024.jpg / report.2024 等普通文件
+        if (pool != null && HasPeer(part, pool)) return true;
+        return ArchiveSniff.HeaderIsArchive(path);
+    }
+
+    private static bool HasPeer(PartInfo part, IEnumerable<string> pool)
+    {
+        foreach (var item in pool)
+        {
+            var other = Parse(item);
+            if (other != null && other.GroupKey == part.GroupKey && other.Number != part.Number)
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 构建补找池：同组代表卷所在目录（含有限深度子目录）+ 同批拖入的所有文件。
+    /// 只从 directPaths 推导扫描目录（代表卷所在目录），batchPaths 仅作为同批候选加入，
+    /// 避免同批里其它目录的文件把扫描范围扩散到无关目录。
+    /// 全程在后台线程调用，带文件数上限，避免大目录卡住。
+    /// </summary>
+    public static List<string> BuildSearchPool(IEnumerable<string> directPaths,
+        IEnumerable<string>? batchPaths = null, int limit = 20000, int maxSubDepth = 3)
+    {
+        var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var dirs = new List<string>();
+        void AddFile(string p)
+        {
+            try { if (File.Exists(p)) files.Add(Path.GetFullPath(p)); }
+            catch (Exception) { }
+        }
+        void AddRoot(string p)
+        {
+            try
+            {
+                if (!File.Exists(p)) return;
+                var full = Path.GetFullPath(p);
+                files.Add(full);
+                var dir = Path.GetDirectoryName(full);
+                if (!string.IsNullOrEmpty(dir) && !dirs.Contains(dir, StringComparer.OrdinalIgnoreCase))
+                    dirs.Add(dir);
+            }
+            catch (Exception) { }
+        }
+
+        foreach (var p in directPaths) AddRoot(p);
+        if (batchPaths != null)
+            foreach (var p in batchPaths) AddFile(p);
+
+        // 1) 同目录直接列举（覆盖「拖入部分分卷，其余在同文件夹」）
+        foreach (var dir in dirs.ToList())
+        {
+            if (files.Count >= limit) return files.ToList();
+            try
+            {
+                foreach (var f in Directory.GetFiles(dir)) AddFile(f);
+            }
+            catch (Exception) { }
+        }
+
+        // 2) 有限深度子目录（覆盖「跨子目录分散分卷」），跳过 __stage 临时目录
+        var seenDirs = new HashSet<string>(dirs, StringComparer.OrdinalIgnoreCase);
+        var frontier = dirs.ToList();
+        for (int depth = 1; depth <= maxSubDepth && frontier.Count > 0 && files.Count < limit; depth++)
+        {
+            var next = new List<string>();
+            foreach (var dir in frontier)
+            {
+                if (files.Count >= limit) break;
+                string[] subs;
+                try { subs = Directory.GetDirectories(dir); }
+                catch (Exception) { continue; }
+                foreach (var sub in subs)
+                {
+                    if (files.Count >= limit) break;
+                    var name = Path.GetFileName(sub);
+                    if (name.StartsWith(FileOps.StagePrefix, StringComparison.Ordinal)) continue;
+                    if (!seenDirs.Add(sub)) continue;
+                    next.Add(sub);
+                    try
+                    {
+                        foreach (var f in Directory.GetFiles(sub)) AddFile(f);
+                    }
+                    catch (Exception) { }
+                }
+            }
+            frontier = next;
+        }
+        return files.ToList();
+    }
+
+    /// <summary>
+    /// 检查 representative 所在分卷组的完整性；pool 为同批 + 同目录补找候选。
+    /// sevenZipExe 非空时额外用 7z l 探测真实总卷数（可发现「连尾卷都未在磁盘出现」的情况）。
+    /// </summary>
+    public static GroupCheck CheckGroup(string representative,
+        IEnumerable<string> pool, string? sevenZipExe = null)
+    {
+        var repPart = Parse(representative)
+            ?? throw new ArgumentException("不是已知分卷命名", nameof(representative));
+        var key = repPart.GroupKey;
+
+        // 同编号优先取同目录 / 同批中先出现的路径
+        var members = new Dictionary<int, string>();
+        foreach (var p in pool)
+        {
+            var part = Parse(p);
+            if (part == null || part.GroupKey != key) continue;
+            if (members.TryGetValue(part.Number, out var existing))
+            {
+                var repDir = Path.GetDirectoryName(representative) ?? "";
+                bool better = string.Equals(Path.GetDirectoryName(p), repDir, StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(Path.GetDirectoryName(existing), repDir, StringComparison.OrdinalIgnoreCase);
+                if (!better) continue;
+            }
+            members[part.Number] = p;
+        }
+        // 兜底：确保代表卷自身 participation
+        members.TryAdd(repPart.Number, representative);
+
+        string? zipMainPath = null;
+        int startAt = repPart.IsZipDisk ? 0 : 1;
+        if (repPart.IsZipDisk)
+        {
+            var dir = Path.GetDirectoryName(representative) ?? "";
+            foreach (var ext in new[] { ".zip", ".7z" })
+            {
+                var main = Path.Combine(dir, repPart.Stem + ext);
+                if (File.Exists(main)) { zipMainPath = main; members[0] = main; break; }
+            }
+            if (zipMainPath == null)
+                foreach (var p in pool)
+                {
+                    var fn = Path.GetFileNameWithoutExtension(p);
+                    if (string.Equals(fn, repPart.Stem, StringComparison.OrdinalIgnoreCase)
+                        && Path.GetExtension(p).Equals(".zip", StringComparison.OrdinalIgnoreCase)
+                        && File.Exists(p))
+                    { zipMainPath = p; members[0] = p; break; }
+                }
+        }
+
+        var found = members.Keys.OrderBy(n => n).ToList();
+        int max = found.Count > 0 ? found.Max() : repPart.Number;
+        var missing = new List<int>();
+        for (int n = startAt; n <= max; n++)
+            if (!members.ContainsKey(n)) missing.Add(n);
+
+        var orderedPaths = found.Select(n => members[n]).ToList();
+        string lead = orderedPaths.FirstOrDefault() ?? representative;
+        bool tailMissing = false;
+        int? expectedTotal = null;
+
+        // 编号连续、且所有卷都在同一目录时才用 7z l 复核总卷数：
+        // 1) 有缺口时 7z 打不开，白跑一次进程；
+        // 2) 跨子目录分卷由 Processor 拼合到同一目录后再解压，7z 直接查首卷必然报
+        //    Unexpected end of archive，不能据此误判为缺卷。
+        bool sameDir = orderedPaths.Count > 0 &&
+            orderedPaths.All(p => string.Equals(Path.GetDirectoryName(p),
+                Path.GetDirectoryName(lead), StringComparison.OrdinalIgnoreCase));
+        if (missing.Count == 0 && sameDir && !string.IsNullOrEmpty(sevenZipExe) && File.Exists(sevenZipExe))
+        {
+            var (volumes, unexpectedEnd) = ProbeExpectedVolumes(lead, sevenZipExe);
+            expectedTotal = volumes;
+            if (volumes.HasValue && volumes.Value > orderedPaths.Count)
+            {
+                // 7z 的 Volumes 统计的是总卷数（zip 分卷包含主卷 .zip，编号 0..N-1）
+                int firstTail = max + 1;
+                int lastTail = repPart.IsZipDisk ? volumes.Value - 1 : volumes.Value;
+                for (int n = firstTail; n <= lastTail; n++)
+                    if (!members.ContainsKey(n)) missing.Add(n);
+            }
+            else if (unexpectedEnd)
+            {
+                // 7z 明确报告「Unexpected end of archive」，但拿不到总卷数：
+                // 说明缺少后续分卷（或首卷损坏），不进入解压
+                tailMissing = true;
+            }
+        }
+
+        var sortedMembers = found.Select(n => members[n]).ToList();
+        var detail = BuildDetail(repPart, members, missing, tailMissing, expectedTotal);
+        return new GroupCheck(key, lead, sortedMembers, missing, repPart.Width,
+            repPart.IsZipDisk, repPart.Stem, tailMissing, detail);
+    }
+
+    /// <summary>把缺失卷号格式化成中文说明（队列行「说明」列直接显示）。</summary>
+    private static string BuildDetail(PartInfo part, Dictionary<int, string> members,
+        List<int> missing, bool tailMissing, int? expectedTotal)
+    {
+        var w = part.Width;
+        string Num(int n) => n.ToString().PadLeft(w, '0');
+        var prefix = part.IsZipDisk
+            ? $"分卷不完整（{part.Stem}.zip / .z{Num(1)}…）："
+            : $"分卷不完整（{part.Stem}.{Num(1)}…）：";
+
+        var parts = new List<string>();
+        if (missing.Count > 0)
+        {
+            var names = missing.Select(n => part.IsZipDisk
+                ? (n == 0 ? part.Stem + ".zip" : ".z" + Num(n))
+                : "." + Num(n)).ToList();
+            if (names.Count > 0) parts.Add("缺少 " + string.Join("、", names));
+        }
+        if (tailMissing) parts.Add("缺少后续分卷（无法读取完整目录）");
+        if (parts.Count == 0) return prefix + "分卷不完整";
+
+        var found = members.Keys.OrderBy(n => n).ToList();
+        var foundDesc = found.Count > 0
+            ? $"已找到 {found.Count} 卷（{Num(found[0])}–{Num(found[^1])}）"
+            : "未找到任何分卷";
+        var expectDesc = expectedTotal.HasValue ? $"，应为 {expectedTotal.Value} 卷" : "";
+        return prefix + string.Join("；", parts) + $"；{foundDesc}{expectDesc}";
+    }
+
+    /// <summary>用 7z l 探测分卷总数；返回 (总卷数, 是否 Unexpected end of archive)。</summary>
+    private static (int? volumes, bool unexpectedEnd) ProbeExpectedVolumes(string firstVolume, string sevenZipExe)
+    {
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = sevenZipExe,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                RedirectStandardInput = true,
+            };
+            // 空密码防加密头弹窗卡住；-slt 输出含 Volumes = N
+            psi.ArgumentList.Add("l");
+            psi.ArgumentList.Add("-slt");
+            psi.ArgumentList.Add("-p");
+            psi.ArgumentList.Add(firstVolume);
+
+            using var proc = new Process { StartInfo = psi };
+            if (!proc.Start()) return (null, false);
+            proc.StandardInput.Close();
+            var outTask = proc.StandardOutput.ReadToEndAsync();
+            var errTask = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit(6000))
+            {
+                try { proc.Kill(true); } catch (Exception) { }
+                return (null, false);
+            }
+            var text = outTask.Result + "\n" + errTask.Result;
+            var m = VolumesRe.Match(text);
+            int? volumes = m.Success && int.TryParse(m.Groups["n"].Value, out var n) ? n : null;
+            bool unexpectedEnd = text.IndexOf("Unexpected end of archive", StringComparison.OrdinalIgnoreCase) >= 0;
+            return (volumes, unexpectedEnd);
+        }
+        catch (Exception) { return (null, false); }
+    }
+}

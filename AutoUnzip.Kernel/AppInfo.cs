@@ -5,7 +5,7 @@ public static class AppInfo
 {
     public const string AppName = "自动解压软件";
     public const string WindowTitle = "批量自动解压";
-    public const string AppVersion = "3.2.6";   // [v3.2.6+] 修跨文件夹分卷解压后源子文件夹残留空壳；保留 3.2.5 全部修复
+    public const string AppVersion = "3.4.0";   // [v3.4.0+] 功能新增：拖入分卷后台校验完整性 + 同批/同目录补找分卷 + 缺卷显示「分卷不完整」；含 3.3.0 全部功能
     public const string ProjectUrl = "https://github.com/qwbuleicewp/Batch-automatic-decompression";
     public const string Watermark = "开源免费，仅供学习交流；商用侵权后果自负。";
     public const string GmFlagFile = "gm.mode";
@@ -92,6 +92,8 @@ public static class DefaultSettings
         ["priority_rules_file"] = "priority_rules.txt",
         ["name_password"] = true,
         ["name_password_add"] = true,
+        // [v3.3.0+] 任务三：优先尝试上一次解压成功的密码（默认关）；候选顺序见 PasswordRules.BuildCandidates
+        ["last_password_first"] = false,
         ["allow_multi_instance"] = false,
         ["plugin_enable"] = false,
         ["gm_mode"] = false,
