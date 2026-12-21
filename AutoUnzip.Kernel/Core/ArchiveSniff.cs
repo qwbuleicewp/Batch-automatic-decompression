@@ -75,6 +75,63 @@ public static class ArchiveSniff
         return false;
     }
 
+    private static readonly string[] EmbedArchiveSignatures =
+    {
+        "PK\x03\x04", "PK\x05\x06", "PK\x07\x08", "Rar!\x1a\x07", "7z\xbc\xaf\x27\x1c",
+    };
+
+    /// <summary>
+    /// [v3.6.0+] 粗略判断文件头/尾部是否嵌有压缩包签名（ZIP/RAR/7z），
+    /// 供到底模式在调用 restoreab 插件前做廉价预筛，避免对普通图片/文本反复起插件进程。
+    /// 扫描文件开头 64KB 与末尾 1MB（restoreab 查找 ZIP EOCD 的范围也是末尾 1MB）。
+    /// </summary>
+    public static bool MayContainArchive(string path, int tailBytes = 1024 * 1024, int headBytes = 64 * 1024)
+    {
+        try
+        {
+            using var fs = File.OpenRead(path);
+            long size = fs.Length;
+            if (size <= 0) return false;
+            int headLen = (int)Math.Min(size, Math.Max(0, headBytes));
+            if (headLen > 0)
+            {
+                var head = new byte[headLen];
+                int n = fs.Read(head, 0, headLen);
+                if (n > 0)
+                {
+                    if (n < head.Length) Array.Resize(ref head, n);
+                    foreach (var sig in EmbedArchiveSignatures)
+                        if (Contains(head, sig)) return true;
+                }
+            }
+            if (size > headLen)
+            {
+                long start = Math.Max(headLen, size - Math.Max(0, tailBytes));
+                long tailLen = size - start;
+                if (tailLen > 0 && tailLen <= int.MaxValue)
+                {
+                    fs.Seek(start, SeekOrigin.Begin);
+                    var tail = new byte[(int)tailLen];
+                    int total = 0;
+                    while (total < tail.Length)
+                    {
+                        int n = fs.Read(tail, total, tail.Length - total);
+                        if (n <= 0) break;
+                        total += n;
+                    }
+                    if (total < tail.Length) Array.Resize(ref tail, total);
+                    foreach (var sig in EmbedArchiveSignatures)
+                        if (Contains(tail, sig)) return true;
+                }
+            }
+            return false;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     public static string KindFromExt(string path)
     {
         var ext = System.IO.Path.GetExtension(path).ToLowerInvariant();
@@ -319,18 +376,39 @@ public static class ArchiveSniff
         foreach (var members in buckets.Values)
         {
             if (members.Count < 2) continue;
-            if (!members.Any(HeaderIsArchive)) continue;
-            members.Sort((a, b) =>
+            // [v3.6.6+] 目录优先：同一目录内已成完整组的分卷各自独立保留代表卷，
+            //   不因与其它目录同名分卷同 stem 而被误删（正常\(001,002) 与 分开\(001,002) 都要入队）。
+            var byDir = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var m in members)
             {
-                var ia = VolumeDetect.SplitVolumeInfo(a);
-                var ib = VolumeDetect.SplitVolumeInfo(b);
-                var na = ia?.number ?? "";
-                var nb = ib?.number ?? "";
-                var cmp = string.Compare(na, nb, StringComparison.Ordinal);
-                if (cmp != 0) return cmp;
-                return string.Compare(System.IO.Path.GetFileName(a), System.IO.Path.GetFileName(b), StringComparison.OrdinalIgnoreCase);
-            });
-            for (int i = 1; i < members.Count; i++) drop.Add(members[i]);
+                var dir = System.IO.Path.GetDirectoryName(m) ?? "";
+                if (!byDir.TryGetValue(dir, out var list)) byDir[dir] = list = new List<string>();
+                list.Add(m);
+            }
+            var pools = new List<List<string>>();
+            var incomplete = new List<string>();
+            foreach (var (_, local) in byDir)
+            {
+                if (VolumeDetect.IsCompleteDirectoryGroup(local)) pools.Add(local);
+                else incomplete.AddRange(local);
+            }
+            if (incomplete.Count > 0) pools.Add(incomplete);
+
+            foreach (var pool in pools)
+            {
+                if (pool.Count < 2 || !pool.Any(HeaderIsArchive)) continue;
+                pool.Sort((a, b) =>
+                {
+                    var ia = VolumeDetect.SplitVolumeInfo(a);
+                    var ib = VolumeDetect.SplitVolumeInfo(b);
+                    var na = ia?.number ?? "";
+                    var nb = ib?.number ?? "";
+                    var cmp = string.Compare(na, nb, StringComparison.Ordinal);
+                    if (cmp != 0) return cmp;
+                    return string.Compare(System.IO.Path.GetFileName(a), System.IO.Path.GetFileName(b), StringComparison.OrdinalIgnoreCase);
+                });
+                for (int i = 1; i < pool.Count; i++) drop.Add(pool[i]);
+            }
         }
         return paths.Where(p => !drop.Contains(p)).ToList();
     }

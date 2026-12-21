@@ -24,6 +24,11 @@
                 <DockPanel>
                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal"
                                 VerticalAlignment="Stretch" Margin="0,2,4,2">
+                        <!-- [v3.7.4] 关于：在吸附按钮左边，查看当前插件页的详细介绍（简介移到这里） -->
+                        <Button x:Name="BtnAbout" Content="关于" Click="OnAbout" Width="46" Margin="0"
+                                BorderThickness="1,1,0,1" BorderBrush="#b0b8c0" Padding="0,3"
+                                WindowChrome.IsHitTestVisibleInChrome="True"
+                                FontSize="12" ToolTip="查看当前插件页的详细介绍"/>
                         <!-- 拆开/合并：两态切换；合并(吸附)态=绿底+合并图标 ◫，拆开(独立)态=灰底+拆开图标 ⧉；
                              与相邻按钮 Margin=0 共边框（无缝分段控件） -->
                         <Button x:Name="BtnAttach" Click="OnAttach" Width="46" Margin="0"

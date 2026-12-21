@@ -21,7 +21,7 @@
     <DockPanel>
         <!-- 顶部按钮行 -->
         <Border DockPanel.Dock="Top" Padding="10,6,10,4" Background="#f0f0f0">
-            <UniformGrid Columns="4">
+            <UniformGrid Columns="5">
                 <Button x:Name="BtnSettings" Content="⚙ 设置" Margin="3,0" Padding="0,4"
                         FontWeight="Bold" Click="OnToggleSettings"/>
                 <Button x:Name="BtnBall" Content="◉ 悬浮球模式" Margin="3,0" Padding="0,4"
@@ -30,6 +30,8 @@
                         FontWeight="Bold" Click="OnToggleTopmost"/>
                 <Button x:Name="BtnStrong" Margin="3,0" Padding="0,4"
                         FontWeight="Bold" Click="OnToggleStrong"/>
+                <Button x:Name="BtnBottom" Margin="3,0" Padding="0,4"
+                        FontWeight="Bold" Click="OnToggleBottom"/>
             </UniformGrid>
         </Border>
 
@@ -137,6 +139,14 @@
                             <DataGridTextColumn Header="状态" Binding="{Binding Status}" Width="90"/>
                             <DataGridTextColumn x:Name="PasswordColumn" Header="密码" Binding="{Binding Password}" Width="90" Visibility="Collapsed"/>
                             <DataGridTextColumn Header="说明" Binding="{Binding Detail}" Width="*"/>
+                            <!-- [v3.7.1+] 队列查重列：最终解压文件的名字 + 哈希值是否已解压过；[v3.7.3] 未开启哈希记录时隐藏 -->
+                            <DataGridTextColumn x:Name="DupCheckColumn" Header="查重" Binding="{Binding DupCheck}" Width="170">
+                                <DataGridTextColumn.ElementStyle>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="ToolTip" Value="{Binding DupTip}"/>
+                                    </Style>
+                                </DataGridTextColumn.ElementStyle>
+                            </DataGridTextColumn>
                         </DataGrid.Columns>
                     </DataGrid>
                 </DockPanel>
@@ -157,6 +167,10 @@
                                 Margin="0,0,8,0" Click="OnClearAllLogs" Padding="8,2"/>
                         <Button Content="清除成功日志和队列" DockPanel.Dock="Right"
                                 Margin="0,0,8,0" Click="OnClearSuccessLogs" Padding="8,2"/>
+                        <!-- [v3.7.1+] 查重开关：解压成功后在后台线程按最终解压文件名+哈希匹配是否解压过 -->
+                        <Button x:Name="BtnDupCheck" Content="查重" DockPanel.Dock="Right"
+                                Margin="0,0,8,0" Click="OnToggleDupCheck" Padding="8,2"
+                                ToolTip="解压成功后在后台线程用最终解压文件的名字+哈希匹配是否解压过（结果显示在队列「查重」列）"/>
                         <StackPanel Orientation="Horizontal">
                             <TextBlock Text="自动刷新：" VerticalAlignment="Center"/>
                             <ComboBox x:Name="CmbRefresh" Width="160" Margin="4,0,0,0"

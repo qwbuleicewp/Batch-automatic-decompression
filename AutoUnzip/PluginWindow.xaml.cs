@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 
 namespace AutoUnzip;
@@ -9,6 +10,7 @@ namespace AutoUnzip;
 /// 三-〇-2 第 0 节规范：无插件下拉、无独立工具行；「拆开/合并（图标+绿/灰底色，无缝相邻）、
 /// 置顶（开=绿底+垂直向下图钉 / 关=灰底+斜45°图钉）、最小化、最大化（仅非吸附态）、关闭」
 /// 全部集成进 WindowChrome 自定义标题栏那一行。
+/// [v3.7.4] 标题栏吸附按钮左边新增「关于」：显示当前插件页的详细介绍（原页面顶部简介移到这里）。
 /// </summary>
 public partial class PluginWindow : Window
 {
@@ -17,6 +19,8 @@ public partial class PluginWindow : Window
     private bool _pinned;            // 锁定置顶态
     private double _detachedW = 460, _detachedH = 600, _detachedL, _detachedT;
     private bool _hasDetachedGeom;
+    private string _aboutTitle = "";
+    private string _aboutText = "";
 
     /// <summary>窗口关闭，通知 MainWindow 清理引用并把主窗口插件下拉复位为「无」。</summary>
     public event Action? WindowClosed;
@@ -48,7 +52,61 @@ public partial class PluginWindow : Window
     /// <summary>标题栏显示当前插件页名（无插件下拉后的页面指示）。</summary>
     public void SetPageTitle(string? title) => PageTitle.Text = string.IsNullOrEmpty(title) ? "" : "· " + title;
 
+    /// <summary>[v3.7.4] 设置当前插件页「关于」详细介绍（切换页面时由 MainWindow 同步）。</summary>
+    public void SetAbout(string? title, string? text)
+    {
+        _aboutTitle = title ?? "";
+        _aboutText = text ?? "";
+    }
+
     // ---- 标题栏控制按钮 ----
+    private void OnAbout(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(_aboutText)) return;
+        var dlg = new Window
+        {
+            Title = "关于 · " + (_aboutTitle.Length > 0 ? _aboutTitle : "插件"),
+            Width = 520,
+            Height = 440,
+            MinWidth = 360,
+            MinHeight = 260,
+            Owner = this,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ShowInTaskbar = false,
+            Background = new SolidColorBrush(Color.FromRgb(0xfa, 0xfb, 0xfc)),
+            FontFamily = new FontFamily("Microsoft YaHei UI"),
+            FontSize = 13,
+        };
+        var root = new DockPanel { Margin = new Thickness(12) };
+        var close = new Button
+        {
+            Content = "关闭",
+            Width = 80,
+            Padding = new Thickness(8, 2, 8, 2),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 8, 0, 0),
+            IsDefault = true,
+            IsCancel = true,
+        };
+        close.Click += (_, _) => dlg.Close();
+        DockPanel.SetDock(close, Dock.Bottom);
+        root.Children.Add(close);
+        var body = new TextBox
+        {
+            Text = _aboutText,
+            IsReadOnly = true,
+            TextWrapping = TextWrapping.Wrap,
+            BorderThickness = new Thickness(0),
+            Background = Brushes.Transparent,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Padding = new Thickness(0, 0, 6, 0),
+        };
+        root.Children.Add(body);
+        dlg.Content = root;
+        dlg.PreviewKeyDown += (_, ke) => { if (ke.Key == Key.Escape) dlg.Close(); };
+        dlg.ShowDialog();
+    }
     private void OnAttach(object sender, RoutedEventArgs e)
     {
         if (_attached)

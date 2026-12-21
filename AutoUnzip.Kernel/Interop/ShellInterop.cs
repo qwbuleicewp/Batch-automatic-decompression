@@ -87,6 +87,32 @@ public static class ShellInterop
         catch (Exception) { return false; }
     }
 
+    /// <summary>[v3.7.2+] 在资源管理器中定位并选中文件（explorer /select,）；失败退回打开所在文件夹。</summary>
+    public static bool SelectInFolder(string path)
+    {
+        try
+        {
+            if (File.Exists(path) || Directory.Exists(path))
+            {
+                var args = "/select,\"" + path + "\"";
+                var ret = ShellExecuteW(IntPtr.Zero, "open", "explorer.exe", args, null, 1);
+                if (ret.ToInt64() > 32) return true;
+            }
+        }
+        catch (Exception) { }
+        try
+        {
+            var dir = File.Exists(path) ? System.IO.Path.GetDirectoryName(path) : path;
+            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+            {
+                ShellExecuteW(IntPtr.Zero, "open", dir!, null, null, 1);
+                return true;
+            }
+        }
+        catch (Exception) { }
+        return false;
+    }
+
     /// <summary>用系统默认方式打开文件或文件夹。</summary>
     public static bool OpenPath(string path)
     {

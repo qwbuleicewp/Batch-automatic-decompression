@@ -1,4 +1,4 @@
-﻿using System.Collections.ObjectModel;
+using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.IO;
 using System.IO.Compression;
@@ -25,6 +25,11 @@ public sealed class QueueRow : INotifyPropertyChanged
     public string Status { get => _status; set { _status = value; OnChanged(); } }
     private string _detail = "";
     public string Detail { get => _detail; set { _detail = value; OnChanged(); } }
+    // [v3.7.1+] 队列「查重」列（最终解压文件名字 + 哈希值匹配解压记录的结果）与悬停详情
+    private string _dupCheck = "";
+    public string DupCheck { get => _dupCheck; set { _dupCheck = value; OnChanged(); } }
+    private string _dupTip = "";
+    public string DupTip { get => _dupTip; set { _dupTip = value; OnChanged(); } }
     private string _tag = "";
     public string Tag { get => _tag; set { _tag = value; OnChanged(); } }
     private string _password = "";
@@ -32,6 +37,23 @@ public sealed class QueueRow : INotifyPropertyChanged
     public string? Src { get; set; }
     public string? Output { get; set; }
 
+    public event PropertyChangedEventHandler? PropertyChanged;
+    private void OnChanged([CallerMemberName] string? name = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+}
+
+/// <summary>[v3.7.2+] 内置查重页结果条目：一条完整路径（重复组内逐条列出）。</summary>
+public sealed class DupResultItem : INotifyPropertyChanged
+{
+    public string GroupKey { get; init; } = "";
+    public string Path { get; init; } = "";
+    public string Name => System.IO.Path.GetFileName(Path);
+    public bool Confirmed { get; init; }
+    public bool IsFolder { get; init; }
+    private string _status = "";
+    public string Status { get => _status; set { _status = value; OnChanged(); } }
+    private string _note = "";
+    public string Note { get => _note; set { _note = value; OnChanged(); } }
     public event PropertyChangedEventHandler? PropertyChanged;
     private void OnChanged([CallerMemberName] string? name = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
@@ -61,10 +83,28 @@ public partial class MainWindow : Window
 
     // 设置面板：左侧列菜单 → 右侧内容（键 = 页面名，值 = 内容控件）
     private readonly Dictionary<string, object> _settingsPages = new();
+    // [v3.6.4+] 过滤页拖放记录：窗口级 Preview 拦截，只要「设置 → 过滤」页可见且鼠标在设置面板上，
+    // 拖入的文件/文件夹一律记录哈希（不落入主窗口的入队逻辑）。
+    private Action<string[]>? _filterPageDrop;
+    private Action<string>? _filterPageHint;
+
+    // [v3.5.0+] 设置页里手动保存型编辑区（密码组 / 优先规则）的未保存状态追踪：
+    // 收起设置面板时统一检查一次，提示是否保存，并刷新设置页与主界面插件下拉。
+    private sealed class SettingsDirtyEditor
+    {
+        public Func<bool> IsDirty { get; init; } = () => false;
+        public Action Save { get; init; } = () => { };
+        public Action Reload { get; init; } = () => { };
+    }
+    private readonly List<SettingsDirtyEditor> _dirtyEditors = new();
 
     // 插件面板状态
     private readonly Dictionary<string, PluginPageState> _pluginPages = new();
     private string _currentPluginPage = "默认";
+    // [v3.7.0+] 软件内置的查重插件页（内部键名；下拉显示名见 BuiltinDupDisplayName）
+    private const string BuiltinDupPluginName = "查重（内置）";
+    // [v3.7.4] 主窗口插件下拉里显示的名字（不带「（内置）」后缀）
+    private const string BuiltinDupDisplayName = "查重";
 
     private readonly List<string> _args;
 
@@ -125,6 +165,12 @@ public partial class MainWindow : Window
     public MainWindow(List<string>? args = null)
     {
         InitializeComponent();
+        // [v3.7.4] 设置面板滚轮修复：页面内容统一由外层 SettingsScroller 滚动，
+        // 鼠标停在内部列表/下拉框/多行框上时，若它们自己还能滚就交给它们，否则一律滚动设置页。
+        SettingsScroller.PreviewMouseWheel += OnSettingsScrollerPreviewWheel;
+        // [v3.6.4+] 窗口级 Preview 拖放：过滤页显示时优先接管文件拖放（记录哈希），避免被输入框/列表吞掉或误入队列
+        AddHandler(PreviewDragOverEvent, new DragEventHandler(OnWindowPreviewDragOver), true);
+        AddHandler(PreviewDropEvent, new DragEventHandler(OnWindowPreviewDrop), true);
         // [v3.2.3+] 标题里的版本号改为跟随 AppInfo，避免 XAML 写死后每次升级都显示旧版本
         Title = $"{AppInfo.WindowTitle} v{AppInfo.AppVersion}";
         _args = args ?? new List<string>();
@@ -139,6 +185,9 @@ public partial class MainWindow : Window
         RefreshQueuePluginChoices();
         RefreshTopmostButton();
         RefreshStrongButton();
+        RefreshBottomButton();
+        // [v3.7.3] 主界面查重按钮 / 队列查重列 随「设置 → 保存」哈希记录总开关显隐
+        RefreshDupFeatureUi();
 
         // 恢复自动刷新下拉选中（auto_refresh 值 → 下拉 index：0=每成功(1) 1=从不(0) 2=队列结束(2)）
         int refreshValue = Controller.Settings.Data.TryGetValue("auto_refresh", out var ar) && int.TryParse(ar?.ToString(), out var arv) ? arv : 1;
@@ -221,16 +270,32 @@ public partial class MainWindow : Window
                         r3.Status = done.Report.StatusLabel ?? done.Report.StatusText;
                         r3.Detail = Truncate(done.Report.Detail, 120);
                         r3.Password = done.Report.MatchedPassword;
+                        // [v3.6.0+] 同步成功项最终落点：双击可直接打开产物（此前主队列行 Output 从未赋值）
+                        r3.Output = done.Report.OutputPath;
                         r3.Tag = done.Report.Status switch
                         {
                             "success" => "ok", "skipped" => "skip", "failed" => "bad", _ => "",
                         };
+                        // [v3.7.1+] 查重列：成功且有落点时由后台线程填「查重中…」→结果；失败/跳过/取消标未查重
+                        if (done.Report.Status == "success" && !string.IsNullOrEmpty(done.Report.OutputPath))
+                        {
+                            if (r3.DupCheck is "待查重" or "未开启查重")
+                                r3.DupCheck = Controller.Settings.QueueDupCheckEnabled ? "查重中…" : "未开启查重";
+                        }
+                        else if (r3.DupCheck is "待查重" or "查重中…" or "未开启查重")
+                        {
+                            r3.DupCheck = "未查重";
+                        }
                     }
                     RefreshStats();
                     break;
                 case UiMessage.Cancelled c:
                     Controller.OnCancelled(c.Iid);
-                    if (_rowMap.TryGetValue(c.Iid, out var r4)) { r4.Status = "已取消"; r4.Detail = "已终止"; r4.Tag = "skip"; }
+                    if (_rowMap.TryGetValue(c.Iid, out var r4))
+                    {
+                        r4.Status = "已取消"; r4.Detail = "已终止"; r4.Tag = "skip";
+                        if (r4.DupCheck is "待查重" or "查重中…" or "未开启查重") r4.DupCheck = "未查重";
+                    }
                     RefreshStats();
                     break;
                 case UiMessage.Busy b:
@@ -247,6 +312,27 @@ public partial class MainWindow : Window
                     {
                         qr.Src = qs.Path;
                         qr.Name = System.IO.Path.GetFileName(qs.Path);
+                    }
+                    break;
+                case UiMessage.QueuePathUpdated qu:
+                    // [v3.6.0+] 文件夹名去掉括号重命名后，同步队列行的 Src / Output 路径
+                    if (_rowMap.TryGetValue(qu.Iid, out var qr2))
+                    {
+                        if (qu.Src != null) { qr2.Src = qu.Src; qr2.Name = System.IO.Path.GetFileName(qu.Src); }
+                        if (qu.Output != null) qr2.Output = qu.Output;
+                    }
+                    break;
+                case UiMessage.QueueHint qh:
+                    // [v3.7.0+] 解压记录后台线程查明确重复：追加到队列行「说明」列（行已被清掉则忽略）
+                    if (_rowMap.TryGetValue(qh.Iid, out var qhRow))
+                        qhRow.Detail = Truncate(string.IsNullOrEmpty(qhRow.Detail) ? qh.Text : qhRow.Detail + "；" + qh.Text, 240);
+                    break;
+                case UiMessage.QueueDupResult qd:
+                    // [v3.7.1+] 查重线程结果：写入队列「查重」列与悬停详情
+                    if (_rowMap.TryGetValue(qd.Iid, out var qdRow))
+                    {
+                        qdRow.DupCheck = qd.Text;
+                        qdRow.DupTip = qd.Tip;
                     }
                     break;
                 case UiMessage.QueueAdded qa:
@@ -270,6 +356,7 @@ public partial class MainWindow : Window
                             Name = System.IO.Path.GetFileName(qa.Path),
                             Status = "排队中",
                             Src = qa.Path,
+                            DupCheck = Controller.Settings.QueueDupCheckEnabled ? "待查重" : "未开启查重",
                         };
                         _queueRows.Add(qrow);
                         _rowMap[qa.Iid] = qrow;
@@ -362,6 +449,76 @@ public partial class MainWindow : Window
         BtnStrong.Foreground = on ? Brushes.White : Brushes.Black;
     }
 
+    // [v3.6.0+] 直接解压到底模式按钮状态
+    private void RefreshBottomButton()
+    {
+        bool on = Controller.Settings.BottomMode;
+        BtnBottom.Content = on ? "到底模式：已开启" : "到底模式：已关闭";
+        BtnBottom.Background = on ? Brushes.Green : Brushes.LightGray;
+        BtnBottom.Foreground = on ? Brushes.White : Brushes.Black;
+    }
+
+    // [v3.7.1+] 主界面「查重」开关按钮状态（开=绿底白字；状态持久化在 settings.json 的 queue_dup_check_enable）
+    private void RefreshDupCheckButton()
+    {
+        bool on = Controller.Settings.QueueDupCheckEnabled;
+        BtnDupCheck.Content = on ? "查重：已开启" : "查重：已关闭";
+        BtnDupCheck.Background = on ? Brushes.Green : Brushes.LightGray;
+        BtnDupCheck.Foreground = on ? Brushes.White : Brushes.Black;
+        BtnDupCheck.ToolTip = on
+            ? "解压成功后在后台线程用最终解压文件的名字+哈希值匹配是否解压过：已开启（点击关闭）"
+            : "解压成功后在后台线程用最终解压文件的名字+哈希值匹配是否解压过：已关闭（点击开启）";
+    }
+
+    // [v3.7.3] 「设置 → 保存」哈希记录总开关（hash_record_enable）为关时：
+    // 主界面「查重」按钮不显示、队列「查重」列不显示；开启时恢复显示。
+    private void RefreshDupFeatureUi()
+    {
+        bool on = Controller.Settings.HashRecordEnabled;
+        BtnDupCheck.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        DupCheckColumn.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        RefreshDupCheckButton();
+    }
+
+    // [v3.7.3] 查重开关变化时同步尚未处理的队列行的「查重」列占位文字
+    private void SyncPendingRowDupCheck(bool on)
+    {
+        foreach (var row in _queueRows)
+        {
+            if (row.Status is ("排队中" or "校验中…" or "校验中" or "处理中…") && row.DupCheck is ("待查重" or "未开启查重"))
+                row.DupCheck = on ? "待查重" : "未开启查重";
+        }
+    }
+
+    private void OnToggleDupCheck(object sender, RoutedEventArgs e)
+    {
+        bool on = !Controller.Settings.QueueDupCheckEnabled;
+        Controller.Settings.SetQueueDupCheckEnabled(on); // 持久化到 settings.json，更新软件不会丢
+        RefreshDupCheckButton();
+        SyncPendingRowDupCheck(on);
+        if (on) RecheckCompletedRowsForDup();
+        Log($"查重：已{(on ? "开启" : "关闭")}（解压成功后在后台线程用最终解压文件的名字+哈希值匹配是否解压过）");
+    }
+
+    // [v3.7.4] 主页面开启查重后：队列里已经解压成功的产物自动补送去匹配双表（blake3/sha256），
+    // 结果写回「查重」列；尚未处理的队列行仍由解压成功后的后台线程自动匹配。
+    private void RecheckCompletedRowsForDup()
+    {
+        if (!Controller.Settings.QueueDupCheckEnabled) return;
+        bool recordOn = Controller.Settings.HashRecordEnabled;
+        int count = 0;
+        foreach (var row in _queueRows)
+        {
+            if (row.Tag != "ok" || string.IsNullOrEmpty(row.Output)) continue;
+            if (!File.Exists(row.Output) && !Directory.Exists(row.Output)) continue;
+            row.DupCheck = "查重中…";
+            row.DupTip = "正在用最终解压文件的名字 + 哈希值匹配双表（blake3_records.json / sha256_records.json）…";
+            Controller.EnqueueDupRecheck(row.Iid, row.Output!, recordOn);
+            count++;
+        }
+        if (count > 0) Log($"查重：已把 {count} 个已解压文件送去匹配哈希双表");
+    }
+
     private void RefreshPauseButton()
     {
         BtnPause.Content = Controller.Paused ? "▶ 继续" : "⏸ 暂停";
@@ -388,6 +545,17 @@ public partial class MainWindow : Window
         Controller.Settings.Save();
         RefreshStrongButton();
         Log($"强转模式已{(Controller.Settings.StrongMode ? "开启" : "关闭")}");
+    }
+
+    // [v3.6.0+] 直接解压到底模式：开启后自动静默使用 at(apate)/re(restoreab) 插件解除伪装并逐层解压到底
+    private void OnToggleBottom(object sender, RoutedEventArgs e)
+    {
+        Controller.Settings.Data["bottom_mode"] = !Controller.Settings.BottomMode;
+        Controller.Settings.Save();
+        RefreshBottomButton();
+        // [v3.6.7+] 同步悬浮球待机表情（开：有干劲的笑脸 / 关：原笑脸）
+        RefreshBallFace();
+        Log($"到底模式已{(Controller.Settings.BottomMode ? "开启" : "关闭")}");
     }
 
     // ---------------- 暂停 / 终止 ----------------
@@ -437,6 +605,36 @@ public partial class MainWindow : Window
         {
             var files = (string[])e.Data.GetData(DataFormats.FileDrop);
             HandleDrop(files.ToList());
+        }
+    }
+
+    // [v3.6.4+] 过滤页拖放：判断事件位置是否落在「设置 → 过滤」页
+    private bool IsOverFilterPage(DragEventArgs e)
+    {
+        if (!_settingsVisible || _filterPageDrop == null) return false;
+        if (!(SettingsNav.SelectedItem is string name) || name != "过滤") return false;
+        if (SettingsPanel.Visibility != Visibility.Visible) return false;
+        var pos = e.GetPosition(SettingsPanel);
+        return pos.X >= 0 && pos.Y >= 0 && pos.X <= SettingsPanel.ActualWidth && pos.Y <= SettingsPanel.ActualHeight;
+    }
+
+    private void OnWindowPreviewDragOver(object sender, DragEventArgs e)
+    {
+        if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+        if (!IsOverFilterPage(e)) return;
+        e.Effects = DragDropEffects.Copy;
+        e.Handled = true;
+        _filterPageHint?.Invoke("松开鼠标即可记录哈希（不会加入解压队列）");
+    }
+
+    private void OnWindowPreviewDrop(object sender, DragEventArgs e)
+    {
+        if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+        if (!IsOverFilterPage(e)) return;
+        if (e.Data.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
+        {
+            e.Handled = true;
+            _filterPageDrop?.Invoke(files);
         }
     }
 
@@ -857,6 +1055,7 @@ public partial class MainWindow : Window
             var geo = $"{Width:F0}x{Height:F0}+{Left:F0}+{Top:F0}";
             Controller.Settings.Data["window_geometry"] = geo;
         }
+        StopDupCheckService();
         Controller.Shutdown();
         Controller.Settings.Save();
         _trayIcon.Dispose();
@@ -865,17 +1064,52 @@ public partial class MainWindow : Window
     // ==================== 设置面板 ====================
     public void ToggleSettingsPanel()
     {
-        _settingsVisible = !_settingsVisible;
-        SettingsPanel.Visibility = _settingsVisible ? Visibility.Visible : Visibility.Collapsed;
-        BtnSettings.Content = _settingsVisible ? "⚙ 设置（收起）" : "⚙ 设置";
+        if (!_settingsVisible)
+        {
+            // [v3.5.0+] 打开前重建设置页：读取最新磁盘状态（外部新增的插件、外部改过的密码/规则等）
+            BuildSettingsPanel();
+            _settingsVisible = true;
+            SettingsPanel.Visibility = Visibility.Visible;
+            BtnSettings.Content = "⚙ 设置（收起）";
+            return;
+        }
+
+        // [v3.5.0+] 收起前检查未保存的编辑（密码组 / 优先规则）：只提示一次
+        var dirty = _dirtyEditors.Where(e => e.IsDirty()).ToList();
+        if (dirty.Count > 0)
+        {
+            var r = MessageBox.Show("设置有尚未保存的修改，是否保存？", "保存修改",
+                MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
+            if (r == MessageBoxResult.Cancel) return;
+            if (r == MessageBoxResult.Yes)
+            {
+                foreach (var e in dirty) e.Save();
+            }
+            else
+            {
+                foreach (var e in dirty) e.Reload();
+            }
+        }
+
+        _settingsVisible = false;
+        SettingsPanel.Visibility = Visibility.Collapsed;
+        BtnSettings.Content = "⚙ 设置";
+
+        // [v3.5.0+] 收起后刷新一次：重建设置页回显已保存/最新状态，并刷新主界面插件下拉
+        // （修复外部新加插件后主页面下拉不显示、必须开关一次「启用插件」才刷新的问题）
+        BuildSettingsPanel();
+        RefreshQueuePluginChoices();
     }
 
     private void BuildSettingsPanel()
     {
-        // 左侧列 + 右侧内容（参考 Bandizip 设置页），保留 6 页：常规/密码/过滤/规则/插件/关于
+        // 重建前记住当前选中的栏目，刷新后切回同一栏
+        var selectedName = SettingsNav.SelectedItem as string;
+        // 左侧列 + 右侧内容（参考 Bandizip 设置页），保留 7 页：常规/保存/密码/过滤/规则/插件/关于
         var builders = new (string name, Func<TabItem> build)[]
         {
             ("常规", BuildGeneralTab),
+            ("保存", BuildRecordsTab),
             ("密码", BuildPasswordTab),
             ("过滤", BuildFilterTab),
             ("规则", BuildRulesTab),
@@ -883,13 +1117,19 @@ public partial class MainWindow : Window
             ("关于", BuildAboutTab),
         };
         _settingsPages.Clear();
+        _dirtyEditors.Clear();
+        _filterPageDrop = null;
+        _filterPageHint = null;
         SettingsNav.Items.Clear();
         foreach (var (name, build) in builders)
         {
             SettingsNav.Items.Add(name);
             _settingsPages[name] = build().Content;
         }
-        SettingsNav.SelectedIndex = 0;
+        int selected = selectedName != null ? SettingsNav.Items.IndexOf(selectedName) : -1;
+        SettingsNav.SelectedIndex = selected >= 0 ? selected : 0;
+        // [v3.7.3] 保存页记录总开关变化后同步主界面「查重」按钮 / 队列查重列显隐与按钮状态
+        RefreshDupFeatureUi();
     }
 
     private void OnSettingsNavChanged(object sender, SelectionChangedEventArgs e)
@@ -901,22 +1141,7 @@ public partial class MainWindow : Window
     private TabItem BuildGeneralTab()
     {
         var panel = new StackPanel { Margin = new Thickness(8) };
-        var logRow = new DockPanel();
-        logRow.Children.Add(new TextBlock { Text = "运行日志保存：", VerticalAlignment = VerticalAlignment.Center });
-        var cmbLog = new ComboBox { Width = 120, Margin = new Thickness(6, 0, 0, 0) };
-        cmbLog.Items.Add("不保存");
-        cmbLog.Items.Add("简易保存");
-        cmbLog.Items.Add("完整保存");
-        cmbLog.SelectedIndex = Controller.Settings.LogMode;
-        cmbLog.SelectionChanged += (_, _) =>
-        {
-            Controller.Settings.Data["log_mode"] = cmbLog.SelectedIndex;
-            Controller.Settings.Save();
-            Controller.Logger.SetMode(cmbLog.SelectedIndex);
-        };
-        logRow.Children.Add(cmbLog);
-        panel.Children.Add(logRow);
-
+        // [v3.7.0+] 原「运行日志保存」独立到「设置 → 保存」页（v3.7.1 起标签名为「保存」，原「记录」），常规页不再放
         void AddCheck(string text, string key, bool def = false)
         {
             var cb = new CheckBox { Content = text, Margin = new Thickness(0, 4, 0, 0), IsChecked = Controller.Settings.Data.TryGetValue(key, out var v) && v is true };
@@ -933,11 +1158,280 @@ public partial class MainWindow : Window
         AddCheck("摊平后保留被摊空的文件夹", "keep_shell");
         AddCheck("解压安装安装包：*.apk、*.xapk、*.cab、*.msi等", "extract_android");
         AddCheck("名字相似时用长名字做容器（相似度≥50% 或互相包含，忽略大小写）", "long_name_rule");
-        AddCheck("从文件名/文件夹名的 () （）里提取密码优先尝试", "name_password");
+        AddCheck("从文件名/文件夹名的 () （）里提取密码优先尝试（含开头/结尾 6 种括号情形）", "name_password");
         AddCheck("成功后自动加入密码组", "name_password_add");
         AddCheck("允许同时打开多个窗口", "allow_multi_instance");
 
-        return new TabItem { Header = "常规", Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto } };
+        // [v3.6.0+] 直接解压到底模式（与顶部按钮状态联动）
+        var bottomCb = new CheckBox
+        {
+            Content = "直接解压到底模式（静默用 apate(AT)/restoreab(RE) 插件解除伪装后逐层解压到底）",
+            Margin = new Thickness(0, 4, 0, 0),
+            IsChecked = Controller.Settings.BottomMode,
+        };
+        bottomCb.Checked += (_, _) =>
+        {
+            Controller.Settings.Data["bottom_mode"] = true;
+            Controller.Settings.Save();
+            RefreshBottomButton();
+            RefreshBallFace(); // [v3.6.7+] 设置页切换也立即刷新悬浮球待机表情
+        };
+        bottomCb.Unchecked += (_, _) =>
+        {
+            Controller.Settings.Data["bottom_mode"] = false;
+            Controller.Settings.Save();
+            RefreshBottomButton();
+            RefreshBallFace(); // [v3.6.7+]
+        };
+        panel.Children.Add(bottomCb);
+
+        return new TabItem { Header = "常规", Content = panel };
+    }
+
+    // [v3.7.0+] 设置 → 保存（原「记录」）：运行日志保存独立页 + 解压哈希记录（Blake3+SHA256 双表）+ 排查文件夹
+    // [v3.7.3] 去掉无实际效果的「双表独立保存」开关（3.7.2 起双表已是唯一格式）并精简重复说明；
+    // 总开关关闭时下方依赖项全部灰显禁用，主界面查重按钮与队列查重列同时隐藏。
+    private TabItem BuildRecordsTab()
+    {
+        var panel = new StackPanel { Margin = new Thickness(8) };
+
+        // 1) 运行日志保存（从「常规」页独立出来）
+        var logLine = new DockPanel();
+        logLine.Children.Add(new TextBlock { Text = "运行日志保存：", VerticalAlignment = VerticalAlignment.Center });
+        var cmbLog = new ComboBox { Width = 120, Margin = new Thickness(6, 0, 0, 0) };
+        cmbLog.Items.Add("不保存");
+        cmbLog.Items.Add("简易保存");
+        cmbLog.Items.Add("完整保存");
+        cmbLog.SelectedIndex = Controller.Settings.LogMode;
+        cmbLog.SelectionChanged += (_, _) =>
+        {
+            Controller.Settings.Data["log_mode"] = cmbLog.SelectedIndex;
+            Controller.Settings.Save();
+            Controller.Logger.SetMode(cmbLog.SelectedIndex);
+        };
+        logLine.Children.Add(cmbLog);
+        panel.Children.Add(logLine);
+
+        // 2) 解压哈希记录总开关（关闭时下方依赖项灰显禁用；主界面查重按钮与队列查重列随之隐藏）
+        var chkEnable = new CheckBox
+        {
+            Content = "解压成功后记录哈希（Blake3 + SHA256）并做查重提醒",
+            IsChecked = Controller.Settings.HashRecordEnabled,
+            Margin = new Thickness(0, 12, 0, 0),
+            FontWeight = FontWeights.SemiBold,
+        };
+        panel.Children.Add(chkEnable);
+
+        // 依赖区：控件 IsEnabled=false 自动灰显，TextBlock 标签/提示手动切灰
+        var dependent = new StackPanel();
+        panel.Children.Add(dependent);
+        var enabledBrush = new SolidColorBrush(Color.FromRgb(0x22, 0x22, 0x22));
+        var disabledBrush = new SolidColorBrush(Color.FromRgb(0xa8, 0xa8, 0xa8));
+        var labels = new List<TextBlock>();
+        TextBlock AddLabel(string text, double top = 0)
+        {
+            var tb = new TextBlock { Text = text, Margin = new Thickness(0, top, 0, 2), TextWrapping = TextWrapping.Wrap };
+            labels.Add(tb);
+            dependent.Children.Add(tb);
+            return tb;
+        }
+
+        // [v3.7.3] 原「双表独立保存」勾选已删除（3.7.2 起 blake3_records.json + sha256_records.json 双表恒开，
+        // 勾选无效果，属多余设计）；hash_record_dual_format 键仅保留兼容旧 settings.json。
+        // [v3.7.1+] 有记录重复时在本次解压文件夹生成 重复.bat（双击跳转到重复文件所在文件夹）
+        var chkBat = new CheckBox
+        {
+            Content = "查明确重复时在解压文件夹生成「重复.bat」（双击跳转到重复文件夹；单文件结果跳过）",
+            IsChecked = Controller.Settings.DupJumpBatEnabled,
+            Margin = new Thickness(0, 8, 0, 0),
+        };
+        chkBat.Checked += (_, _) => { Controller.Settings.Data["dup_jump_bat_enable"] = true; Controller.Settings.Save(); };
+        chkBat.Unchecked += (_, _) => { Controller.Settings.Data["dup_jump_bat_enable"] = false; Controller.Settings.Save(); };
+        dependent.Children.Add(chkBat);
+
+        var recordInfo = MutedHint("当前：" + Controller.HashRecordSummary());
+        dependent.Children.Add(recordInfo);
+
+        // 3) 记录目录
+        AddLabel("记录目录（留空 = 程序目录）：", 8);
+        var dirLine = new DockPanel();
+        var btnOpenDir = new Button { Content = "打开", Padding = new Thickness(8, 1, 8, 1) };
+        DockPanel.SetDock(btnOpenDir, Dock.Right);
+        var btnBrowseDir = new Button { Content = "浏览…", Margin = new Thickness(4, 0, 4, 0), Padding = new Thickness(8, 1, 8, 1) };
+        DockPanel.SetDock(btnBrowseDir, Dock.Right);
+        var dirBox = new TextBox
+        {
+            Text = Controller.Settings.Data.TryGetValue("hash_record_dir", out var hrd) ? hrd?.ToString() ?? "" : "",
+            VerticalContentAlignment = VerticalAlignment.Center,
+        };
+        void ApplyRecordDir()
+        {
+            Controller.Settings.Data["hash_record_dir"] = dirBox.Text.Trim();
+            Controller.Settings.Save();
+            Controller.ReloadHashRecords();
+            recordInfo.Text = "当前：" + Controller.HashRecordSummary();
+        }
+        dirBox.LostFocus += (_, _) => ApplyRecordDir();
+        btnBrowseDir.Click += (_, _) =>
+        {
+            var dlg = new OpenFolderDialog { Title = "选择解压哈希记录目录" };
+            if (dlg.ShowDialog(this) == true)
+            {
+                dirBox.Text = dlg.FolderName;
+                ApplyRecordDir();
+            }
+        };
+        btnOpenDir.Click += (_, _) =>
+        {
+            try
+            {
+                var dir = Controller.HashRecords.Dir;
+                Directory.CreateDirectory(dir);
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
+            }
+            catch (Exception ex) { MessageBox.Show($"无法打开记录目录：{ex.Message}", "打开失败", MessageBoxButton.OK, MessageBoxImage.Error); }
+        };
+        dirLine.Children.Add(btnOpenDir);
+        dirLine.Children.Add(btnBrowseDir);
+        dirLine.Children.Add(dirBox);
+        dependent.Children.Add(dirLine);
+
+        // 4) 名字配对阈值
+        AddLabel("解压完成提醒阈值（文件夹名匹配且内部文件名命中 ≥）：", 10);
+        var thrLine = new DockPanel();
+        var cmbThr = new ComboBox { Width = 70 };
+        int curThr = Controller.Settings.DupNameThreshold;
+        foreach (var p in new[] { 50, 60, 70, 75, 80, 85, 90, 95 }) cmbThr.Items.Add(p + "%");
+        if (!cmbThr.Items.Contains(curThr + "%")) cmbThr.Items.Add(curThr + "%");
+        cmbThr.SelectedItem = curThr + "%";
+        cmbThr.SelectionChanged += (_, _) =>
+        {
+            if (cmbThr.SelectedItem is string s && int.TryParse(s.TrimEnd('%'), out var val))
+            {
+                Controller.Settings.Data["dup_name_threshold"] = val;
+                Controller.Settings.Save();
+            }
+        };
+        thrLine.Children.Add(cmbThr);
+        dependent.Children.Add(thrLine);
+
+        // 5) 排查文件夹（仅名字配对）
+        AddLabel("排查文件夹（内置查重页扫描其中「缓存里没有的新文件」，仅按文件名配对）：", 10);
+        var folderList = new ListBox { Height = 90 };
+        void RefreshFolders()
+        {
+            folderList.Items.Clear();
+            foreach (var f in Controller.Settings.DupCheckFolders) folderList.Items.Add(f);
+        }
+        RefreshFolders();
+        dependent.Children.Add(folderList);
+        var folderBtns = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
+        var btnAddFolder = new Button { Content = "添加文件夹…", Padding = new Thickness(8, 1, 8, 1) };
+        btnAddFolder.Click += (_, _) =>
+        {
+            var dlg = new OpenFolderDialog { Title = "选择要排查/做名字配对的文件夹" };
+            if (dlg.ShowDialog(this) == true)
+            {
+                var list = Controller.Settings.DupCheckFolders;
+                if (!list.Contains(dlg.FolderName, StringComparer.OrdinalIgnoreCase))
+                {
+                    list.Add(dlg.FolderName);
+                    Controller.Settings.SetDupCheckFolders(list);
+                    RefreshFolders();
+                }
+            }
+        };
+        var btnDelFolder = new Button { Content = "移除选中", Margin = new Thickness(6, 0, 0, 0), Padding = new Thickness(8, 1, 8, 1) };
+        btnDelFolder.Click += (_, _) =>
+        {
+            var selected = folderList.SelectedItems.Cast<string>().ToList();
+            if (selected.Count == 0) return;
+            var list = Controller.Settings.DupCheckFolders;
+            list.RemoveAll(x => selected.Any(s => string.Equals(s, x, StringComparison.OrdinalIgnoreCase)));
+            Controller.Settings.SetDupCheckFolders(list);
+            RefreshFolders();
+        };
+        folderBtns.Children.Add(btnAddFolder);
+        folderBtns.Children.Add(btnDelFolder);
+        dependent.Children.Add(folderBtns);
+
+        // [v3.7.2+] 原「恢复内置查重插件页」按钮已移除：该页内置且不可删除，
+        // 仅由「开启哈希记录」开关控制其在主窗口插件下拉中的显示。
+
+        void ApplyDependentState()
+        {
+            bool on = chkEnable.IsChecked == true;
+            dependent.IsEnabled = on;
+            foreach (var tb in labels) tb.Foreground = on ? enabledBrush : disabledBrush;
+            recordInfo.Foreground = on ? (Brush)FindResource("MutedBrush") : disabledBrush;
+            folderList.Foreground = on ? Brushes.Black : disabledBrush;
+        }
+        void ApplyMaster(bool on)
+        {
+            Controller.Settings.Data["hash_record_enable"] = on;
+            Controller.Settings.Save();
+            ApplyDependentState();
+            RefreshDupFeatureUi();
+            SyncPendingRowDupCheck(Controller.Settings.QueueDupCheckEnabled);
+            if (on) RecheckCompletedRowsForDup();
+            if (!on && _pluginWindow != null && _currentPluginPage == BuiltinDupPluginName)
+                ClosePluginWindow();
+            RefreshQueuePluginChoices();
+            Log($"查重记录：已{(on ? "开启" : "关闭")}");
+        }
+        chkEnable.Checked += (_, _) => ApplyMaster(true);
+        chkEnable.Unchecked += (_, _) => ApplyMaster(false);
+        ApplyDependentState();
+
+        // 7) 说明（精简：去掉与上方开关/按钮重复的描述）
+        panel.Children.Add(MutedHint(
+            "记录以两张独立表保存：blake3_records.json 与 sha256_records.json（字段 path / modified_date / size / hash），按路径一一对应；" +
+            "只有 Blake3 与 SHA256 两表都一致才算「确认重复」，CRC32 不参与判重。旧版 unzip_records.json/.bin 首次启动自动迁移。\n" +
+            "Krokiet 缓存读取 %LOCALAPPDATA%\\Qarmin\\Czkawka\\cache 下的 cache_duplicates_Blake3_120.bin（优先）/ .json（回退），不读 prehash 缓存；其命中只列「疑似重复」。\n" +
+            "Everything 直连：本机 Everything 在后台运行即可（官方 SDK 内置，无需 es.exe），扫描一遍校准在线状态；没有 Everything 时只按记录值配对。\n" +
+            "内置「查重」插件页不可删除、设置-插件不显示；仅本页开启记录时出现在主窗口插件下拉，主界面「查重」按钮与队列「查重」列也只在本页开启时显示。"));
+
+        return new TabItem { Header = "保存", Content = panel };
+    }
+
+    // [v3.7.4] 设置面板滚轮：外层 SettingsScroller 是唯一滚动宿主（各页不再套内层 ScrollViewer）。
+    // 鼠标在内部列表/多行文本框上时，若该控件自己还能朝滚轮方向滚动就让它滚；否则（下拉框、
+    // 已滚到底的列表、普通标签/按钮等）统一滚动设置页，避免滚轮被内部控件吞掉后页面纹丝不动。
+    private void OnSettingsScrollerPreviewWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (e.Handled || e.Delta == 0) return;
+        if (e.OriginalSource is DependencyObject src)
+        {
+            var inner = FindInnerScrollViewer(src, SettingsScroller);
+            if (inner != null && CanScrollVertically(inner, e.Delta)) return;
+        }
+        if (SettingsScroller.ScrollableHeight <= 0.5) return;
+        int lines = SystemParameters.WheelScrollLines;
+        if (lines <= 0) lines = 3;
+        double target = SettingsScroller.VerticalOffset - Math.Sign(e.Delta) * lines * 36.0;
+        target = Math.Max(0, Math.Min(SettingsScroller.ScrollableHeight, target));
+        SettingsScroller.ScrollToVerticalOffset(target);
+        e.Handled = true;
+    }
+
+    private static ScrollViewer? FindInnerScrollViewer(DependencyObject source, DependencyObject stopAt)
+    {
+        DependencyObject? cur = source;
+        while (cur != null && !ReferenceEquals(cur, stopAt))
+        {
+            if (cur is ScrollViewer sv) return sv;
+            cur = cur is Visual || cur is System.Windows.Media.Media3D.Visual3D
+                ? VisualTreeHelper.GetParent(cur)
+                : (cur is FrameworkContentElement fce ? fce.Parent : null);
+        }
+        return null;
+    }
+
+    private static bool CanScrollVertically(ScrollViewer sv, int wheelDelta)
+    {
+        if (sv.VerticalScrollBarVisibility == ScrollBarVisibility.Disabled) return false;
+        if (sv.ScrollableHeight <= 0.5) return false;
+        return wheelDelta > 0 ? sv.VerticalOffset > 0.5 : sv.VerticalOffset < sv.ScrollableHeight - 0.5;
     }
 
     // [v3.0.0+] 编辑区快捷键：Ctrl+S 保存、Ctrl+A 全选、Ctrl+C 复制、Ctrl+V 粘贴。
@@ -973,9 +1467,22 @@ public partial class MainWindow : Window
 
         // [v3.3.0+] 任务三：保存按钮行下方新增一行规则设置——优先尝试上一次解压的密码（默认关）。
         // 勾选后，上一次成功密码插在「规则命中 → 无密码」之后、「密码组」之前。
+        // [v3.6.0+] 新增「密码使用次数优化」开关（默认开）：开启后固定为
+        // 规则 → 无密码 → 上次密码 → 其余密码按成功使用次数降序（次数相同按密码本顺序）。
+        var usageCb = new CheckBox
+        {
+            Content = "记录密码成功使用次数并优化候选顺序（规则 → 无密码 → 上次密码 → 常用密码次数多优先，同次数按密码本顺序）",
+            IsChecked = Controller.Settings.PasswordUsageEnabled,
+            Margin = new Thickness(0, 0, 0, 4),
+        };
+        usageCb.Checked += (_, _) => { Controller.Settings.Data["password_usage_count"] = true; Controller.Settings.Save(); };
+        usageCb.Unchecked += (_, _) => { Controller.Settings.Data["password_usage_count"] = false; Controller.Settings.Save(); };
+        DockPanel.SetDock(usageCb, Dock.Top);
+        panel.Children.Add(usageCb);
+
         var lastFirst = new CheckBox
         {
-            Content = "优先尝试上一次解压的密码（默认关闭；勾选后排在「无密码」之后、密码组之前）",
+            Content = "优先尝试上一次解压的密码（仅在上面的次数优化关闭时生效；开启优化后上次密码固定排第三）",
             IsChecked = Controller.Settings.Data.TryGetValue("last_password_first", out var lpf) && lpf is true,
             Margin = new Thickness(0, 0, 0, 4),
         };
@@ -987,6 +1494,7 @@ public partial class MainWindow : Window
         var text = new TextBox { AcceptsReturn = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, FontFamily = new FontFamily("Consolas"), FontSize = 12 };
         try { text.Text = File.ReadAllText(Controller.Settings.PasswordFile, System.Text.Encoding.UTF8); } catch (Exception) { }
         panel.Children.Add(text);
+        var savedText = text.Text;
 
         void Save()
         {
@@ -998,31 +1506,53 @@ public partial class MainWindow : Window
                 var clean = TextDedup.CleanText(text.Text);
                 if (clean != text.Text) text.Text = clean;
                 File.WriteAllText(Controller.Settings.PasswordFile, clean, new System.Text.UTF8Encoding(false));
+                savedText = text.Text; // [v3.5.0+] 保存后更新未保存基线
                 Log($"密码组已保存（{PasswordRules.LoadPasswordFile(Controller.Settings.PasswordFile).Count} 个密码）");
             }
             catch (Exception ex) { MessageBox.Show($"无法写入密码文件：\n{ex.Message}", "保存失败", MessageBoxButton.OK, MessageBoxImage.Error); }
         }
         btn.Click += (_, _) => Save();
         WireEditorShortcuts(text, Save);
+        // [v3.5.0+] 登记未保存追踪：收起设置时提示保存，否则回读磁盘丢弃修改
+        _dirtyEditors.Add(new SettingsDirtyEditor
+        {
+            IsDirty = () => text.Text != savedText,
+            Save = Save,
+            Reload = () =>
+            {
+                try { text.Text = File.ReadAllText(Controller.Settings.PasswordFile, System.Text.Encoding.UTF8); } catch (Exception) { text.Text = ""; }
+                savedText = text.Text;
+            },
+        });
         return new TabItem { Header = "密码", Content = panel };
     }
 
     private TabItem BuildFilterTab()
     {
-        var panel = new StackPanel { Margin = new Thickness(8) };
+        // [v3.6.1+] 过滤页支持拖放记录：把文件/文件夹拖到此页任意位置 → 计算 SHA-256 写入 filter_hashes.txt
+        var panel = new StackPanel { Margin = new Thickness(8), AllowDrop = true, Background = Brushes.Transparent };
+        var dropStatus = new TextBlock
+        {
+            Text = "",
+            Foreground = (Brush)FindResource("MutedBrush"),
+            Margin = new Thickness(0, 4, 0, 0),
+            TextWrapping = TextWrapping.Wrap,
+        };
         var enable = new CheckBox { Content = "开启过滤删除（默认关闭；命中哈希的文件移到回收站）", IsChecked = Controller.Settings.FilterDelete };
         enable.Checked += (_, _) => { Controller.Settings.Data["filter_delete"] = true; Controller.Settings.Save(); };
         enable.Unchecked += (_, _) => { Controller.Settings.Data["filter_delete"] = false; Controller.Settings.Save(); };
         panel.Children.Add(enable);
 
         var entryRow = new DockPanel { Margin = new Thickness(0, 6, 0, 4) };
-        var entry = new TextBox { Width = 400, VerticalContentAlignment = VerticalAlignment.Center };
-        var addBtn = new Button { Content = "添加…", Width = 60 };
+        var entry = new TextBox { Width = 360, VerticalContentAlignment = VerticalAlignment.Center, AllowDrop = true };
+        var addBtn = new Button { Content = "按路径添加", Width = 84 };
+        var pickBtn = new Button { Content = "选择文件…", Width = 84, Margin = new Thickness(6, 0, 0, 0) };
         entryRow.Children.Add(addBtn);
+        entryRow.Children.Add(pickBtn);
         entryRow.Children.Add(entry);
         panel.Children.Add(entryRow);
 
-        var list = new ListBox { Height = 160 };
+        var list = new ListBox { Height = 160, AllowDrop = true };
         RefreshHashList(list);
         addBtn.Click += (_, _) =>
         {
@@ -1030,6 +1560,19 @@ public partial class MainWindow : Window
             if (target.Length == 0) return;
             int added = RecordHashes(new[] { target });
             if (added > 0) { RefreshHashList(list); entry.Clear(); }
+        };
+        // [v3.6.4+] 兜底入口：不用拖放也能直接选文件记录哈希（多选）
+        pickBtn.Click += (_, _) =>
+        {
+            var dlg = new OpenFileDialog { Multiselect = true, Title = "选择要记录到过滤的文件" };
+            if (dlg.ShowDialog(this) == true)
+            {
+                var added = RecordHashes(dlg.FileNames);
+                RefreshHashList(list);
+                dropStatus.Text = added > 0
+                    ? $"已记录 {added} 个文件的哈希（已写入 filter_hashes.txt）"
+                    : "所选文件未新增记录（可能已在列表中）";
+            }
         };
         panel.Children.Add(list);
 
@@ -1053,12 +1596,55 @@ public partial class MainWindow : Window
         btnRow.Children.Add(delBtn);
         btnRow.Children.Add(clearBtn);
         panel.Children.Add(btnRow);
+        panel.Children.Add(dropStatus);
         panel.Children.Add(new TextBlock
         {
-            Text = "哈希记录独立保存在程序目录的 filter_hashes.txt（一行一条，与 passwords.txt 类似），更新程序或重置 settings.json 都不会丢失。",
+            Text = "哈希记录独立保存在程序目录的 filter_hashes.txt（一行一条，与 passwords.txt 类似），更新程序或重置 settings.json 都不会丢失。\n可把文件或文件夹直接拖到本页任意位置记录哈希（文件夹记录其中最多 200 个文件）；拖入不会进入解压队列。",
             Margin = new Thickness(0, 6, 0, 0),
             TextWrapping = TextWrapping.Wrap,
         });
+
+        void OnFilterDragOver(object sender, DragEventArgs e)
+        {
+            var ok = e.Data.GetDataPresent(DataFormats.FileDrop);
+            e.Effects = ok ? DragDropEffects.Copy : DragDropEffects.None;
+            if (ok) dropStatus.Text = "松开鼠标即可记录哈希（不会加入解压队列）";
+            e.Handled = true;
+        }
+        void OnFilterDrop(object sender, DragEventArgs e)
+        {
+            if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            if (e.Data.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
+            {
+                e.Handled = true;
+                var added = RecordHashes(files);
+                RefreshHashList(list);
+                dropStatus.Text = added > 0
+                    ? $"已记录 {added} 个文件的哈希（已写入 filter_hashes.txt）"
+                    : "拖入的文件未新增记录（可能已在列表中，或没有可读取的文件）";
+            }
+        }
+        // [v3.6.4+] 窗口级 PreviewDrop 拦截到过滤页拖放后调用（见 OnWindowPreviewDrop），
+        // 这样拖到输入框、列表、空白区、提示文字上都能记录哈希，不会漏到主窗口加入解压队列。
+        _filterPageDrop = files =>
+        {
+            var added = RecordHashes(files);
+            RefreshHashList(list);
+            dropStatus.Text = added > 0
+                ? $"已记录 {added} 个文件的哈希（已写入 filter_hashes.txt）"
+                : "拖入的文件未新增记录（可能已在列表中，或没有可读取的文件）";
+        };
+        _filterPageHint = text => { dropStatus.Text = text; };
+        panel.DragOver += OnFilterDragOver;
+        panel.Drop += OnFilterDrop;
+        panel.DragLeave += (_, _) =>
+        {
+            if (dropStatus.Text.StartsWith("松开", StringComparison.Ordinal)) dropStatus.Text = "";
+        };
+        list.DragOver += OnFilterDragOver;
+        list.Drop += OnFilterDrop;
+        entry.DragOver += OnFilterDragOver;
+        entry.Drop += OnFilterDrop;
         return new TabItem { Header = "过滤", Content = panel };
     }
 
@@ -1111,7 +1697,7 @@ public partial class MainWindow : Window
         top.Children.Add(btn);
         top.Children.Add(new TextBlock
         {
-            Text = "部位:形式:密码；越靠上越优先。例：文件名结尾:~:888888｜# 注释。Ctrl+S 保存。",
+            Text = "部位:形式:密码；越靠上越优先。例：文件名结尾:~:888888｜# 注释。规则命中的密码成功后会加入密码组并计次。Ctrl+S 保存。",
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 8, 0),
             TextWrapping = TextWrapping.Wrap,
@@ -1121,6 +1707,7 @@ public partial class MainWindow : Window
         var text = new TextBox { AcceptsReturn = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, FontFamily = new FontFamily("Consolas"), FontSize = 12 };
         try { text.Text = File.ReadAllText(Controller.Settings.PriorityRulesFile, System.Text.Encoding.UTF8); } catch (Exception) { }
         panel.Children.Add(text);
+        var savedText = text.Text;
 
         void Save()
         {
@@ -1132,12 +1719,24 @@ public partial class MainWindow : Window
                 var clean = TextDedup.CleanText(text.Text);
                 if (clean != text.Text) text.Text = clean;
                 File.WriteAllText(Controller.Settings.PriorityRulesFile, clean, new System.Text.UTF8Encoding(false));
+                savedText = text.Text; // [v3.5.0+] 保存后更新未保存基线
                 Log("优先规则已保存");
             }
             catch (Exception ex) { MessageBox.Show($"无法写入规则文件：\n{ex.Message}", "保存失败", MessageBoxButton.OK, MessageBoxImage.Error); }
         }
         btn.Click += (_, _) => Save();
         WireEditorShortcuts(text, Save);
+        // [v3.5.0+] 登记未保存追踪：收起设置时提示保存，否则回读磁盘丢弃修改
+        _dirtyEditors.Add(new SettingsDirtyEditor
+        {
+            IsDirty = () => text.Text != savedText,
+            Save = Save,
+            Reload = () =>
+            {
+                try { text.Text = File.ReadAllText(Controller.Settings.PriorityRulesFile, System.Text.Encoding.UTF8); } catch (Exception) { text.Text = ""; }
+                savedText = text.Text;
+            },
+        });
         return new TabItem { Header = "规则", Content = panel };
     }
 
@@ -1310,6 +1909,8 @@ public partial class MainWindow : Window
         public string ApateMode = "复制体一键解除";
         // [v3.1.0+] 三-一：最多解除轮数（默认 5，写 settings.json 的 apate_rounds）
         public int ApateRounds = 5;
+        // [v3.4.5+] apate：解除伪装成功后把原伪装文件移入回收站（默认开，写 settings.json 的 apate_recycle）
+        public bool ApateRecycle = true;
         // [v3.1.0+] 三-四：平摊整理模式（模式标签文本）
         public string FlattenMode = "模式一·正常平摊";
         // [v3.2.0+] imgzip：压缩成功后删除原文件夹（移入回收站），默认开
@@ -1332,15 +1933,25 @@ public partial class MainWindow : Window
         public bool PhoneBusy;                       // 手机缓存检测进行中（防重复点击）
         // [v3.1.0+] 三-二：restoreab 密码框引用（保存按钮 + Ctrl+S 回写规则文件）
         public TextBox? PasswordBox;
+        // [v3.4.5+] restoreab：解除伪装成功后把原伪装文件移入回收站（默认关，持久化 restoreab_recycle_source）
+        public bool RestoreabRecycleSource;
+        // [v3.7.0+] 内置查重插件页：后台扫描服务 + 状态文字 + 进度条
+        public DupCheckService? DupService;
+        public TextBlock? DupStatus;
+        public ProgressBar? DupProgress;
+        // [v3.7.2+] 内置查重页文件队列区：拖入文件/文件夹展开 + 双哈希记录 + 输出
+        public TextBox? DupOutputBox;
+        public ListBox? DupResultList;                 // 查重结果：整组路径（逐条可右键/双击/点击跳转）
+        public System.Collections.ObjectModel.ObservableCollection<DupResultItem> DupResults { get; } = new();
         // 线程安全：主线程只读控件并拍「纯值快照」传给 worker；worker 只发消息，UI 更新走 Dispatcher。
     }
 
     /// <summary>[v3.1.0+] 插件 worker 启动时的纯值快照（三-〇-2 第 5 节线程安全规则）。</summary>
     private sealed record PluginSnap(
         string Kind, string Password,
-        string ApateMode, int ApateRounds,
+        string ApateMode, int ApateRounds, bool ApateRecycle,
         string BilMode, string BilVideoExt, string BilDup, bool BilUseExcel, string BilCustomOut,
-        string FlattenMode, bool ImgZipDeleteSource);
+        string FlattenMode, bool ImgZipDeleteSource, bool RestoreabRecycleSource);
 
     private void BuildPluginPanel()
     {
@@ -1389,6 +2000,7 @@ public partial class MainWindow : Window
                 return;
             }
         }
+        pluginName = NormalizePluginName(pluginName);
         if (_pluginWindow == null)
         {
             _pluginWindow = new PluginWindow(this);
@@ -1417,14 +2029,29 @@ public partial class MainWindow : Window
 
     private void ClosePluginWindow()
     {
+        StopDupCheckService();
         _pluginWindow?.Close();
         _pluginWindow = null;
+    }
+
+    /// <summary>[v3.7.0+] 停止内置查重页后台扫描（切换/关闭插件窗口时调用）。</summary>
+    private void StopDupCheckService()
+    {
+        if (_pluginPages.TryGetValue(BuiltinDupPluginName, out var st))
+        {
+            if (st.DupService != null)
+            {
+                try { st.DupService.Stop(); } catch (Exception) { }
+            }
+            st.Stop = true; // 同时停哈希记录后台任务
+        }
     }
 
     /// <summary>构建或取出插件页，并把其 UI 塞进独立窗口（页面状态按插件名缓存，切换不丢）。</summary>
     private void ActivatePluginPage(string name)
     {
         if (string.IsNullOrEmpty(name)) name = "默认";
+        name = NormalizePluginName(name);
         _currentPluginPage = name;
         if (!_pluginPages.TryGetValue(name, out var state))
         {
@@ -1432,7 +2059,8 @@ public partial class MainWindow : Window
             _pluginPages[name] = state;
         }
         _pluginWindow?.SetPage(state.Page);
-        _pluginWindow?.SetPageTitle(name == "默认" ? null : name);
+        _pluginWindow?.SetPageTitle(name == "默认" ? null : PluginDisplayName(name));
+        _pluginWindow?.SetAbout(PluginDisplayName(name), BuildPluginAboutText(name, state.Kind));
     }
 
     // [v3.0.2+] 「清空队列」同行右侧的插件下拉框：
@@ -1442,27 +2070,64 @@ public partial class MainWindow : Window
     private void RefreshQueuePluginChoices()
     {
         bool enabled = Controller.Settings.Data.TryGetValue("plugin_enable", out var v) && v is true;
-        CmbQueuePlugin.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
-        if (!enabled) return;
+        // [v3.7.3] 内置「查重」页只跟随「设置 → 保存」哈希记录开关，不依赖插件总开关：
+        // 插件总开关关、查重开时下拉仍显示且只含「无 / 查重（内置）」；两者都关时下拉隐藏。
+        bool dupOn = Controller.Settings.HashRecordEnabled;
+        CmbQueuePlugin.Visibility = (enabled || dupOn) ? Visibility.Visible : Visibility.Collapsed;
+        if (!enabled && !dupOn)
+        {
+            // 下拉隐藏时清掉旧选项，避免残留「查重（内置）」等可选项
+            _refreshingQueuePlugin = true;
+            try { CmbQueuePlugin.Items.Clear(); CmbQueuePlugin.SelectedIndex = -1; }
+            finally { _refreshingQueuePlugin = false; }
+            return;
+        }
 
         _refreshingQueuePlugin = true;
-        string? current = CmbQueuePlugin.SelectedItem as string ?? "无";
-        CmbQueuePlugin.Items.Clear();
-        CmbQueuePlugin.Items.Add("无"); // 默认项：不显示插件页面
-        // [v3.0.7+] 插件下拉按展示名去重，避免重复选项
-        foreach (var name in PluginScanner.Scan(Controller.Settings)
-                     .Select(i => i.Name)
-                     .Distinct(StringComparer.OrdinalIgnoreCase))
-            CmbQueuePlugin.Items.Add(name);
-        int idx = CmbQueuePlugin.Items.IndexOf(current ?? "无");
-        CmbQueuePlugin.SelectedIndex = idx >= 0 ? idx : 0; // 默认「无」
-        _refreshingQueuePlugin = false;
+        try
+        {
+            string? current = CmbQueuePlugin.SelectedItem as string ?? "无";
+            CmbQueuePlugin.Items.Clear();
+            CmbQueuePlugin.Items.Add("无"); // 默认项：不显示插件页面
+            // [v3.7.2+] 内置查重页：软件内置、不可删除、设置-插件不显示；
+            // 仅「设置 → 保存」开启哈希记录（hash_record_enable）时在主窗口下拉出现，与删除标记无关。
+            // [v3.7.4] 下拉里显示「查重」，不带「（内置）」后缀（内部键名仍是 BuiltinDupPluginName）。
+            if (dupOn)
+                CmbQueuePlugin.Items.Add(BuiltinDupDisplayName);
+            // [v3.0.7+] 插件下拉按展示名去重，避免重复选项；mod 插件仍受插件总开关控制
+            if (enabled)
+            {
+                foreach (var name in PluginScanner.Scan(Controller.Settings)
+                             .Select(i => i.Name)
+                             .Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    // 内置查重页已占用「查重」显示名时，跳过同名 mod 插件避免歧义
+                    if (dupOn && string.Equals(name, BuiltinDupDisplayName, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!CmbQueuePlugin.Items.Contains(name)) CmbQueuePlugin.Items.Add(name);
+                }
+            }
+            int idx = CmbQueuePlugin.Items.IndexOf(current ?? "无");
+            CmbQueuePlugin.SelectedIndex = idx >= 0 ? idx : 0; // 默认「无」
+        }
+        finally { _refreshingQueuePlugin = false; }
     }
+
+    /// <summary>[v3.7.4] 下拉显示名 → 内部插件页键名（内置查重页显示「查重」，内部键为「查重（内置）」）。</summary>
+    private string NormalizePluginName(string? name)
+    {
+        if (string.Equals(name, BuiltinDupDisplayName, StringComparison.Ordinal) && Controller.Settings.HashRecordEnabled)
+            return BuiltinDupPluginName;
+        return name ?? "";
+    }
+
+    /// <summary>[v3.7.4] 内部插件页键名 → 界面显示名。</summary>
+    private static string PluginDisplayName(string internalName) =>
+        string.Equals(internalName, BuiltinDupPluginName, StringComparison.Ordinal) ? BuiltinDupDisplayName : internalName;
 
     private void OnQueuePluginChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_refreshingQueuePlugin) return;
-        var name = CmbQueuePlugin.SelectedItem as string ?? "无";
+        var name = NormalizePluginName(CmbQueuePlugin.SelectedItem as string ?? "无");
         if (name == "无") ClosePluginWindow();
         else OpenPluginWindow(name);
     }
@@ -1474,6 +2139,13 @@ public partial class MainWindow : Window
 
     private PluginPageState BuildPluginPage(string name)
     {
+        // [v3.7.0+] 内置查重插件页（不走 mod/ 插件协议）
+        if (string.Equals(name, BuiltinDupPluginName, StringComparison.Ordinal))
+        {
+            var dupState = new PluginPageState { Kind = "dupcheck", Plugin = name };
+            dupState.Page = BuildDupCheckPage(dupState);
+            return dupState;
+        }
         var infos = PluginScanner.Scan(Controller.Settings);
         var info = infos.FirstOrDefault(i => i.Name == name);
         var ident = info?.Id.ToLowerInvariant() ?? "";
@@ -1505,6 +2177,18 @@ public partial class MainWindow : Window
             pwdRow.Children.Add(saveBtn);
             WireEditorShortcuts(pwd, () => SaveRestoreabPassword(name, state)); // Ctrl+S
             top.Children.Add(MutedHint("保存后写入优先规则「文件:restoreab:<密码>」；执行顺序：此密码 → 空密码 → 密码组。"));
+            // [v3.4.5+] 解除伪装成功后是否把原伪装文件移入回收站（默认关，持久化 restoreab_recycle_source）
+            if (Controller.Settings.Data.TryGetValue("restoreab_recycle_source", out var rrsv))
+                state.RestoreabRecycleSource = rrsv is true;
+            var recRow = NewOptionRow(top, "解除伪装后：");
+            var chkRecycle = new CheckBox
+            {
+                Content = "解除伪装后将文件移入回收站（可还原）",
+                IsChecked = state.RestoreabRecycleSource,
+            };
+            chkRecycle.Checked += (_, _) => { state.RestoreabRecycleSource = true; Controller.Settings.Data["restoreab_recycle_source"] = true; Controller.Settings.Save(); };
+            chkRecycle.Unchecked += (_, _) => { state.RestoreabRecycleSource = false; Controller.Settings.Data["restoreab_recycle_source"] = false; Controller.Settings.Save(); };
+            recRow.Children.Add(chkRecycle);
         }
         else if (kind == "apate")
         {
@@ -1540,6 +2224,18 @@ public partial class MainWindow : Window
             };
             modeRow.Children.Add(cmbMode);
             roundsRow.Children.Add(cmbRounds);
+            // [v3.4.5+] 解除伪装成功后是否把原伪装文件移入回收站（默认开，持久化 apate_recycle）
+            if (Controller.Settings.Data.TryGetValue("apate_recycle", out var arsv))
+                state.ApateRecycle = arsv is true;
+            var recycleRow = NewOptionRow(top, "解除成功后处理原文件：");
+            var chkRecycle = new CheckBox
+            {
+                Content = "解除伪装后将文件移入回收站（可还原）",
+                IsChecked = state.ApateRecycle,
+            };
+            chkRecycle.Checked += (_, _) => { state.ApateRecycle = true; Controller.Settings.Data["apate_recycle"] = true; Controller.Settings.Save(); };
+            chkRecycle.Unchecked += (_, _) => { state.ApateRecycle = false; Controller.Settings.Data["apate_recycle"] = false; Controller.Settings.Save(); };
+            recycleRow.Children.Add(chkRecycle);
             top.Children.Add(MutedHint("还原出压缩包会自动加入主队列解压；产物默认落在源文件旁。"));
             // [v3.4.2+] 两行项目地址提示：原软件（上游）+ 本插件仓库
             top.Children.Add(MutedHint($"原软件项目地址：{AppInfo.ApateUpstreamUrl}"));
@@ -1768,8 +2464,566 @@ public partial class MainWindow : Window
             dp.Children.Add(openPanel); // 最后加入 → 占满页面下半
         }
 
-        state.Page = dp;
+        // [v3.7.4] 插件页面显示不全：统一套纵向滚动条（吸附态 420 宽、窗口较矮时也能完整查看）
+        state.Page = new ScrollViewer
+        {
+            Content = dp,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+        };
         return state;
+    }
+
+    /// <summary>[v3.7.4] 插件窗口标题栏「关于」按钮显示的详细介绍（原页面顶部简介移到这里）。</summary>
+    private static string BuildPluginAboutText(string name, string kind)
+    {
+        switch (kind)
+        {
+            case "dupcheck":
+                return
+                    "【内置查重页 · 详细介绍】\n\n" +
+                    "一、数据来源\n" +
+                    "· Krokiet 全哈希缓存：%LOCALAPPDATA%\\Qarmin\\Czkawka\\cache 下的 cache_duplicates_Blake3_120.bin（优先）/ .json（回退），不读 prehash 缓存。\n" +
+                    "· 本软件解压记录双表：blake3_records.json 与 sha256_records.json，两张表按路径一一对应，字段 path / modified_date / size / hash；CRC32 只作辅助，不参与判重。\n\n" +
+                    "二、判定规则\n" +
+                    "· 确认重复：Blake3 与 SHA256 两表同时命中的同一组文件。\n" +
+                    "· 疑似重复：仅 Blake3 单表命中（典型为 Krokiet 缓存来源没有 SHA256），单独列出，不算确认重复。\n" +
+                    "· Everything 直连：本机 Everything 在后台运行即可（官方 SDK 已内置，无需 es.exe），扫描一遍校准「在线 / 冷盘 / 失效」状态；没有 Everything 时只按记录值配对、不改在线状态。\n\n" +
+                    "三、查重控制\n" +
+                    "· 开始：合并 Krokiet 缓存 + 双表记录，并扫描「设置 → 保存」里的排查文件夹（缓存里没有的新文件只按文件名配对）。\n" +
+                    "· 暂停 / 继续、终止：随时暂停或结束本轮扫描，已写入双表的记录保留。\n\n" +
+                    "四、查重结果\n" +
+                    "· 整组全部路径逐条列出（确认重复在前、疑似重复在后）。\n" +
+                    "· 单击：在资源管理器定位选中；双击：用系统默认应用打开；右键：复制 / 剪切 / 删除（回收站）/ 属性。\n" +
+                    "· 悬停可查看该条的来源与说明。\n\n" +
+                    "五、文件队列与输出\n" +
+                    "· 拖入文件 / 文件夹（或点「导入」取主队列解压成功的产物）：展开文件并在后台（≤4 线程）计算 Blake3+SHA256 写入双表。\n" +
+                    "· 清空：只清空本页队列，不动磁盘文件与双表记录。\n" +
+                    "· 输出：先复制队列文件到下方「输出文件夹」，全部复制成功后才把原文件移入回收站，并同步双表路径；任一失败则保留原文件。\n" +
+                    "· 输出文件夹：可把文件夹直接拖到下方蓝框、手填或点「选择…」；留空点「输出」会提示先确定输出地址。\n\n" +
+                    "六、与主界面的关系\n" +
+                    "· 主界面「设置 → 保存」开启「解压成功后记录哈希」后，插件下拉才会出现「查重」，本页不可删除。\n" +
+                    "· 主界面日志栏「查重」按钮开启时：解压成功后在后台线程自动用最终解压文件的名字+哈希匹配双表，结果显示在队列「查重」列；打开开关时也会把队列里已解压成功的文件自动补匹配。";
+            case "restoreab":
+                return
+                    "【restoreab 插件页 · 详细介绍】\n\n" +
+                    "· 用途：解除 restoreab 伪装（把伪装文件还原成真实压缩包 / 文件）。\n" +
+                    "· 密码：页面里填写的密码保存为优先规则「文件:restoreab:<密码>」，执行顺序：此密码 → 空密码 → 密码组。\n" +
+                    "· 解除伪装后：可勾选「将文件移入回收站」（默认关，可还原）。\n" +
+                    "· 队列：拖入文件后点「开始」，过程与结果（成功 / 失败 / 跳过 + 落点或原因）显示在队列「状态 / 说明」列。";
+            case "apate":
+                return
+                    "【apate 插件页 · 详细介绍】\n\n" +
+                    "· 用途：解除 apate 伪装（还原出压缩包/文件后自动加入主队列继续解压）。\n" +
+                    "· 解除方式：「复制体一键解除」或「正常解除一次」；最多解除轮数可选 1 / 3 / 5 / 10。\n" +
+                    "· 解除成功后：可勾选「将原伪装文件移入回收站」（默认开，可还原）。\n" +
+                    "· 产物默认落在源文件旁。\n" +
+                    $"· 原软件项目地址：{AppInfo.ApateUpstreamUrl}\n" +
+                    $"· 本插件项目地址：{AppInfo.ApatePluginUrl}";
+            case "bil":
+                return
+                    "【bil 插件页 · 详细介绍】\n\n" +
+                    "· 用途：整理 / 合成 B 站缓存（拖入缓存文件夹或 entry.json）。\n" +
+                    "· 输出模式：0=只输出音频(.m4a)，1=只输出合成视频(.mp4)，3=音频+视频（可保留 m4s 或 mp4）。\n" +
+                    "· 重复项处理：自动重命名（加括号）/ 覆盖同名 / 跳过并保留 / 跳过并删除（只影响临时副本整理结果，绝不动用户原缓存目录）。\n" +
+                    "· 输出位置：默认源目录旁 <缓存目录名>_bil，或自定义目录。\n" +
+                    "· 保留视频来源：生成 / 更新主程序 exe 同目录的 视频索引.xlsx，跨次累积。\n" +
+                    "· 页面提供进度条与状态文字；另可打开输出目录、手机缓存与完整工具。";
+            case "flatten":
+                return
+                    "【flatten 插件页 · 详细介绍】\n\n" +
+                    "· 用途：批量文件夹平摊整理（直接整理原目录，空文件夹与纯重复移入回收站可还原）。\n" +
+                    "· 模式一·正常平摊：拖入内含多个子文件夹的文件夹或一堆文件夹，文件保持原名平摊到外层。\n" +
+                    "· 模式二·重命名平摊：文件移到外层并改名为所在子文件夹的名字。\n" +
+                    "· 模式三·检查恢复：仅恢复已唯一化的标记文件，不动未标记文件。\n" +
+                    "· 标记约定：-_x = 同名不同内容；!_-_x_ = 不同名但内容相同。";
+            case "imgzip":
+                return
+                    "【imgzip 插件页 · 详细介绍】\n\n" +
+                    "· 上半区队列：拖入含图片 / 视频的文件夹（不含压缩包、不含子文件夹）→ 复制首张图片作封面，整个文件夹打包后伪装成图片（封面+zip）。\n" +
+                    "· 压缩成功后删除原文件夹：默认开，移入回收站可还原。\n" +
+                    "· 下半区：拖入「图片伪装的压缩包」→ 同目录临时副本加 .zip 后缀并用系统默认应用打开，窗口关闭后自动清理后缀（也可点「完成 / 清理后缀」手动清理）。";
+            default:
+                return
+                    "【插件面板 · 说明】\n\n" +
+                    "· 请先在主窗口队列行右侧的插件下拉中选择具体插件（「无」= 关闭插件窗口）。\n" +
+                    "· 插件窗口默认吸附在主窗口右侧，标题栏可切换 吸附 / 拆开、置顶、最小化、最大化、关闭。\n" +
+                    "· 插件页面的选项与队列过程 / 结果都会显示在页面里；窗口较矮时可用右侧滚动条上下查看。";
+        }
+    }
+
+    // ==================== [v3.7.2+] 内置查重插件页（软件内置、不可删除，仅开启保存时下拉显示） ====================
+    private object BuildDupCheckPage(PluginPageState state)
+    {
+        // [v3.7.4] 布局：根 DockPanel = 上部可滚动区（控制/状态/查重结果/文件队列）+ 底部固定区
+        //（导入/清空/输出 按钮 + 输出文件夹框）。底部固定区始终可见（最下面的输出框必定显示），
+        // 按钮位于文件队列与输出框之间；窗口较矮时上部出现纵向滚动条，页面不再被截断。
+        var dp = new DockPanel();
+        var upper = new StackPanel { Margin = new Thickness(0, 0, 4, 0) };
+
+        // ---- 顶部：查重控制（开始/暂停继续/终止） + 状态/进度（原顶部简介已移到标题栏「关于」） ----
+        var top = new StackPanel { Margin = new Thickness(0, 0, 0, 6) };
+
+        var dupBtns = new WrapPanel { Margin = new Thickness(0, 0, 0, 4) };
+        var btnStart = new Button { Content = "开始", Width = 78 };
+        var btnPause = new Button { Content = "暂停", Width = 78, Margin = new Thickness(6, 0, 0, 0), IsEnabled = false };
+        var btnStop = new Button { Content = "终止", Width = 78, Margin = new Thickness(6, 0, 0, 0), IsEnabled = false };
+        dupBtns.Children.Add(btnStart);
+        dupBtns.Children.Add(btnPause);
+        dupBtns.Children.Add(btnStop);
+        top.Children.Add(dupBtns);
+
+        var status = new TextBlock
+        {
+            Text = "就绪。点「开始」扫描查重；或直接拖入文件记录双哈希。",
+            Foreground = (Brush)FindResource("MutedBrush"),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 4),
+        };
+        state.DupStatus = status;
+        var bar = new ProgressBar { Height = 10, IsIndeterminate = false, Margin = new Thickness(0, 0, 0, 6) };
+        state.DupProgress = bar;
+
+        void SetRunningUi(bool running, bool paused = false)
+        {
+            btnStart.IsEnabled = !running;
+            btnPause.IsEnabled = running;
+            btnStop.IsEnabled = running;
+            btnPause.Content = paused ? "继续" : "暂停";
+            bar.IsIndeterminate = running;
+        }
+
+        btnStart.Click += (_, _) =>
+        {
+            if (state.DupService != null && state.DupService.IsRunning) return;
+            state.DupResults.Clear();
+            var svc = new DupCheckService();
+            state.DupService = svc;
+            var folders = Controller.Settings.DupCheckFolders;
+            status.Text = $"开始扫描…（排查文件夹 {folders.Count} 个；记录：{Controller.HashRecordSummary()}）";
+            SetRunningUi(true);
+
+            svc.Progress += text => Dispatcher.BeginInvoke(new Action(() => status.Text = text));
+            svc.Finished += result => Dispatcher.BeginInvoke(new Action(() =>
+            {
+                SetRunningUi(false);
+                bar.IsIndeterminate = false;
+                bar.Value = bar.Maximum;
+                status.Text = result.Summary +
+                    " ｜ Krokiet 缓存：" + (result.CacheFile.Length > 0 ? result.CacheFile : "(未找到 cache_duplicates_Blake3_120.bin/.json)") +
+                    " ｜ Everything：" + result.EverythingMode;
+                // 整组全部路径逐条列出（确认重复在前，疑似重复在后）
+                state.DupResults.Clear();
+                foreach (var g in result.Groups)
+                    foreach (var e in g.Entries)
+                        state.DupResults.Add(new DupResultItem { GroupKey = g.Key, Path = e.Path, Confirmed = true, IsFolder = Directory.Exists(e.Path), Status = e.DisplayStatus, Note = e.Note });
+                foreach (var g in result.SuspiciousGroups)
+                    foreach (var e in g.Entries)
+                        state.DupResults.Add(new DupResultItem { GroupKey = g.Key, Path = e.Path, Confirmed = false, IsFolder = Directory.Exists(e.Path), Status = e.DisplayStatus, Note = e.Note });
+                Log("查重完成：" + result.Summary);
+            }));
+            svc.Failed += err => Dispatcher.BeginInvoke(new Action(() => { SetRunningUi(false); status.Text = "扫描失败：" + err; }));
+            svc.Cancelled += () => Dispatcher.BeginInvoke(new Action(() => { SetRunningUi(false); status.Text = "已终止。"; }));
+
+            svc.Start(new DupCheckService.Options
+            {
+                DataDir = Controller.Settings.RecordDirectory,
+                CacheDir = KrokietCacheReader.DefaultCacheDir(),
+                Records = Controller.HashRecords.Snapshot(),
+                ScanFolders = folders,
+                Threshold = Controller.Settings.DupNameThreshold,
+                EsExe = Controller.Settings.EverythingEsPath,
+            });
+        };
+        btnPause.Click += (_, _) =>
+        {
+            // 查重服务与哈希记录后台任务一起暂停/继续（保留已记录值，重开软件可继续）
+            var svc = state.DupService;
+            if (svc != null && svc.IsRunning) svc.TogglePause();
+            state.Paused = !state.Paused;
+            btnPause.Content = state.Paused ? "继续" : "暂停";
+        };
+        btnStop.Click += (_, _) =>
+        {
+            var svc = state.DupService;
+            if (svc != null && svc.IsRunning) svc.Stop();
+            state.Stop = true;   // 终止本轮哈希记录（已写入双表的值保留）
+            state.Paused = false;
+            btnPause.Content = "暂停";
+            status.Text = "已终止本轮；已记录的值保留。";
+        };
+
+        top.Children.Add(bar);
+        top.Children.Add(status);
+        upper.Children.Add(top);
+
+        // ---- 重复结果区（上）：整组全部路径，逐条点击跳转 / 双击打开 / 右键自绘四项菜单 ----
+        var resultLabel = new TextBlock { Text = "查重结果（整组路径：单击=定位选中，双击=默认应用打开，右键=复制/剪切/删除/属性）：", Margin = new Thickness(0, 0, 0, 2), TextWrapping = TextWrapping.Wrap };
+        upper.Children.Add(resultLabel);
+
+        var resultList = new ListBox { Height = 150, Margin = new Thickness(0, 0, 0, 6) };
+        state.DupResultList = resultList;
+        resultList.ItemsSource = state.DupResults;
+        // [v3.7.3] 修复打开内置查重页即崩溃：原写法 new DataTemplate(Func<IServiceProvider, object>) 在 WPF 里
+        // 只会匹配到 DataTemplate(object dataType) 构造，构造时抛 ArgumentException
+        //（"Func`2 不是 DataTemplate.DataType 的有效类型；它必须是 String 或 Type"）。
+        // 改用 ListBox 原生 DisplayMemberPath 显示整条路径，行样式 ToolTip 绑定说明。
+        resultList.DisplayMemberPath = "Path";
+        var resultStyle = new Style(typeof(ListBoxItem));
+        resultStyle.Setters.Add(new Setter(ListBoxItem.PaddingProperty, new Thickness(4, 1, 4, 1)));
+        resultStyle.Setters.Add(new Setter(FrameworkElement.ToolTipProperty, new System.Windows.Data.Binding("Note")));
+        resultStyle.Setters.Add(new Setter(ToolTipService.InitialShowDelayProperty, 350));
+        resultList.ItemContainerStyle = resultStyle;
+        // 单击 = 在资源管理器定位选中；双击 = 默认应用打开。用短延时区分，避免双击时跳转两次。
+        var clickTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(240) };
+        string? pendingJump = null;
+        clickTimer.Tick += (_, _) =>
+        {
+            clickTimer.Stop();
+            if (pendingJump != null) { ShellInterop.SelectInFolder(pendingJump); pendingJump = null; }
+        };
+        resultList.MouseDoubleClick += (_, e) =>
+        {
+            clickTimer.Stop();
+            pendingJump = null; // 取消单击跳转
+            if (resultList.SelectedItem is DupResultItem it)
+            {
+                if (!ShellInterop.OpenPath(it.Path)) MessageBox.Show("无法打开：" + it.Path, "打开失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            e.Handled = true;
+        };
+        resultList.PreviewMouseLeftButtonUp += (_, e) =>
+        {
+            // 仅点击列表项时触发定位跳转（点滚动条/空白不跳）
+            if (resultList.SelectedItem is DupResultItem it && e.OriginalSource is DependencyObject d &&
+                ItemsControl.ContainerFromElement(resultList, d) is ListBoxItem)
+            {
+                pendingJump = it.Path;
+                clickTimer.Stop();
+                clickTimer.Start();
+            }
+        };
+        resultList.ContextMenuOpening += (_, e) =>
+        {
+            if (resultList.SelectedItem is DupResultItem it)
+            {
+                e.Handled = false; // 用下方自绘菜单
+                BuildDupResultContextMenu(resultList.ContextMenu ??= new ContextMenu(), it);
+            }
+            else e.Handled = true;
+        };
+        resultList.ContextMenu = new ContextMenu();
+        upper.Children.Add(resultList);
+
+        // ---- 文件队列区（中）：拖入文件/文件夹展开 + 双哈希记录（按钮行在下方固定区，位于队列与输出框之间） ----
+        var queueLabel = new TextBlock { Text = "文件队列（拖入文件/文件夹 → 展开文件并记录 Blake3+SHA256 双哈希；导入 = 主队列解压成功文件）：", Margin = new Thickness(0, 0, 0, 2), TextWrapping = TextWrapping.Wrap };
+        upper.Children.Add(queueLabel);
+
+        var grid = new DataGrid { AutoGenerateColumns = false, IsReadOnly = true, CanUserAddRows = false, HeadersVisibility = DataGridHeadersVisibility.Column, Height = 140 };
+        grid.Columns.Add(new DataGridTextColumn { Header = "文件", Binding = new System.Windows.Data.Binding("Name"), Width = new DataGridLength(1, DataGridLengthUnitType.Star) });
+        grid.Columns.Add(new DataGridTextColumn { Header = "状态", Binding = new System.Windows.Data.Binding("Status"), Width = 64 });
+        grid.Columns.Add(new DataGridTextColumn { Header = "哈希 / 说明", Binding = new System.Windows.Data.Binding("Detail"), Width = new DataGridLength(1, DataGridLengthUnitType.Star) });
+        var rowStyle = new Style(typeof(DataGridRow));
+        rowStyle.Setters.Add(new Setter(DataGridRow.ToolTipProperty, new System.Windows.Data.Binding("Src")));
+        rowStyle.Setters.Add(new Setter(ToolTipService.InitialShowDelayProperty, 350));
+        grid.RowStyle = rowStyle;
+        grid.ItemsSource = state.Rows;
+        upper.Children.Add(grid);
+
+        // 导入/清空/输出 按钮行（放入底部固定区：位于文件队列与输出文件夹框之间，始终可见）
+        var queueBtns = new WrapPanel { Margin = new Thickness(0, 0, 0, 4) };
+        var btnImport = new Button { Content = "导入", Width = 66, Padding = new Thickness(6, 2, 6, 2) };
+        btnImport.Click += (_, _) => DupImportFromMainQueue(state);
+        var btnClear = new Button { Content = "清空", Width = 66, Margin = new Thickness(6, 0, 0, 0), Padding = new Thickness(6, 2, 6, 2) };
+        btnClear.Click += (_, _) => { state.Rows.Clear(); state.RowInfo.Clear(); status.Text = "已清空插件页队列（磁盘文件与双表记录未改动）。"; };
+        var btnOutput = new Button { Content = "输出", Width = 66, Margin = new Thickness(6, 0, 0, 0), Padding = new Thickness(6, 2, 6, 2) };
+        btnOutput.Click += (_, _) => DupOutputQueue(state, status);
+        queueBtns.Children.Add(btnImport);
+        queueBtns.Children.Add(btnClear);
+        queueBtns.Children.Add(btnOutput);
+
+        // ---- 输出文件夹区（下，必定显示）：拖入文件夹自动填入 / 手填 / 选择 / 打开；空白按输出提示 ----
+        var outPanel = new Border
+        {
+            Background = new SolidColorBrush(Color.FromRgb(0xf2, 0xf7, 0xff)),
+            BorderBrush = new SolidColorBrush(Color.FromRgb(0x9a, 0xb8, 0xdc)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(8),
+            Margin = new Thickness(0, 2, 0, 0),
+            AllowDrop = true,
+        };
+        var outDock = new DockPanel();
+        var btnOpenOut = new Button { Content = "打开", Padding = new Thickness(10, 2, 10, 2) };
+        DockPanel.SetDock(btnOpenOut, Dock.Right);
+        btnOpenOut.Click += (_, _) =>
+        {
+            var dir = state.DupOutputBox?.Text.Trim() ?? "";
+            if (dir.Length == 0 || !Directory.Exists(dir)) { MessageBox.Show("输出文件夹不存在或为空。", "提示", MessageBoxButton.OK, MessageBoxImage.Information); return; }
+            ShellInterop.OpenPath(dir);
+        };
+        var btnPickOut = new Button { Content = "选择…", Margin = new Thickness(6, 0, 0, 0), Padding = new Thickness(10, 2, 10, 2) };
+        DockPanel.SetDock(btnPickOut, Dock.Right);
+        btnPickOut.Click += (_, _) =>
+        {
+            var dlg = new OpenFolderDialog { Title = "选择输出文件夹", InitialDirectory = AppPaths.AppRoot() };
+            if (dlg.ShowDialog(this) == true && state.DupOutputBox != null) state.DupOutputBox.Text = dlg.FolderName;
+        };
+        outDock.Children.Add(btnOpenOut);
+        outDock.Children.Add(btnPickOut);
+        var outBox = new TextBox
+        {
+            Text = Controller.Settings.Data.TryGetValue("dup_output_dir", out var dod) ? dod?.ToString() ?? "" : "",
+            VerticalContentAlignment = VerticalAlignment.Center,
+            IsReadOnly = false,
+        };
+        state.DupOutputBox = outBox;
+        outBox.LostFocus += (_, _) =>
+        {
+            Controller.Settings.Data["dup_output_dir"] = outBox.Text.Trim();
+            Controller.Settings.Save();
+        };
+        outDock.Children.Add(outBox);
+        outPanel.Child = outDock;
+        outPanel.DragOver += (_, e) =>
+        {
+            e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+            e.Handled = true;
+        };
+        outPanel.Drop += (_, e) =>
+        {
+            if (e.Data.GetDataPresent(DataFormats.FileDrop) && e.Data.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
+            {
+                var dir = files[0];
+                if (Directory.Exists(dir)) outBox.Text = dir; // 只接受文件夹
+                e.Handled = true;
+            }
+        };
+        // 底部固定区：按钮行 + 输出文件夹框（Dock.Bottom，永远可见，不随上方内容滚动）
+        var bottom = new StackPanel { Margin = new Thickness(0, 4, 0, 0) };
+        bottom.Children.Add(queueBtns);
+        bottom.Children.Add(outPanel);
+        DockPanel.SetDock(bottom, Dock.Bottom);
+        dp.Children.Add(bottom);
+
+        // 上部可滚动区（最后加入 → 占满剩余空间；内容超高时出现纵向滚动条）
+        var scroll = new ScrollViewer
+        {
+            Content = upper,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+        };
+        dp.Children.Add(scroll);
+
+        // 页面级拖入文件 → 展开 + 双哈希记录（窗口级 OnDrop 会先冒泡到这里？由 AddPluginQueue 分流）
+        dp.AllowDrop = true;
+
+        state.Page = dp;
+        return dp;
+    }
+
+    /// <summary>[v3.7.2+] 自绘右键菜单：复制 / 剪切 / 删除（回收站）/ 属性（Win10 风格四项）。</summary>
+    private void BuildDupResultContextMenu(ContextMenu menu, DupResultItem item)
+    {
+        menu.Items.Clear();
+        var path = item.Path;
+        bool exists = File.Exists(path) || Directory.Exists(path);
+
+        var copy = new MenuItem { Header = "复制" };
+        copy.Click += (_, _) =>
+        {
+            var dobj = new DataObject();
+            dobj.SetData(DataFormats.FileDrop, new[] { path });
+            try { Clipboard.SetDataObject(dobj, true); } catch (Exception ex) { MessageBox.Show("复制到剪贴板失败：" + ex.Message, "失败", MessageBoxButton.OK, MessageBoxImage.Warning); }
+        };
+        var cut = new MenuItem { Header = "剪切" };
+        cut.Click += (_, _) =>
+        {
+            var dobj = new DataObject();
+            dobj.SetData(DataFormats.FileDrop, new[] { path });
+            dobj.SetData("Preferred DropEffect", new MemoryStream(BitConverter.GetBytes(2))); // DROPEFFECT_MOVE
+            try { Clipboard.SetDataObject(dobj, true); } catch (Exception ex) { MessageBox.Show("剪切到剪贴板失败：" + ex.Message, "失败", MessageBoxButton.OK, MessageBoxImage.Warning); }
+        };
+        var del = new MenuItem { Header = "删除（回收站）" };
+        del.Click += (_, _) =>
+        {
+            if (!exists) { MessageBox.Show("文件已不存在。", "提示", MessageBoxButton.OK, MessageBoxImage.Information); return; }
+            var r = MessageBox.Show("确定移入回收站？\n" + path, "删除", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (r != MessageBoxResult.Yes) return;
+            var err = ShellInterop.RecyclePaths(new[] { path });
+            if (err == null)
+            {
+                item.Status = "已删除（回收站）";
+                Log("查重结果：已移入回收站 " + path);
+            }
+            else MessageBox.Show("删除失败：" + err, "失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+        };
+        var props = new MenuItem { Header = "属性" };
+        props.Click += (_, _) =>
+        {
+            if (!ShellInterop.ShowProperties(path)) MessageBox.Show("无法打开属性：" + path, "失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+        };
+        copy.IsEnabled = cut.IsEnabled = exists;
+        del.IsEnabled = props.IsEnabled = exists;
+        menu.Items.Add(copy);
+        menu.Items.Add(cut);
+        menu.Items.Add(new Separator());
+        menu.Items.Add(del);
+        menu.Items.Add(props);
+    }
+
+    /// <summary>[v3.7.2+] 导入：把主队列「解压成功」行的输出路径交给本页队列（只传路径，不动磁盘）。</summary>
+    private void DupImportFromMainQueue(PluginPageState state)
+    {
+        var paths = _queueRows.Where(r => r.Tag == "ok" && r.Output != null &&
+                        (File.Exists(r.Output) || Directory.Exists(r.Output)))
+                    .Select(r => r.Output!).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (paths.Count == 0)
+        {
+            MessageBox.Show("主队列当前没有解压成功的产物可导入。", "导入", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        DupEnqueuePaths(state, paths);
+        if (state.DupStatus != null) state.DupStatus.Text = $"已从主队列导入 {paths.Count} 个成功产物，正在后台记录双哈希…";
+    }
+
+    /// <summary>[v3.7.2+] 拖入/导入的文件加入本页队列并后台算双哈希、写入双表（≤4 线程有上限）。</summary>
+    private void DupEnqueuePaths(PluginPageState state, IEnumerable<string> paths)
+    {
+        var files = new List<string>();
+        foreach (var raw in paths)
+        {
+            var p = ArchiveSniff.CleanPathText(raw);
+            if (Directory.Exists(p))
+            {
+                try { files.AddRange(ArchiveSniff.IterFiles(p, 20000)); } catch (Exception) { }
+            }
+            else if (File.Exists(p)) files.Add(p);
+        }
+        files = files.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (files.Count == 0) return;
+
+        // 新一轮记录：清除上一轮的终止/暂停标志
+        state.Stop = false;
+        state.Paused = false;
+        var added = 0;
+        foreach (var f in files)
+        {
+            var iid = $"d{DateTime.UtcNow.Ticks}_{added}";
+            var row = new QueueRow { Iid = iid, Name = System.IO.Path.GetFileName(f), Status = "待记录", Src = f, Detail = "" };
+            state.Rows.Add(row);
+            state.RowInfo[iid] = f;
+            added++;
+        }
+        // 后台并行算哈希（≤4），结果回到 UI 线程写状态与双表
+        var snapshot = files.ToList();
+        var pathToIid = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in state.RowInfo) pathToIid[kv.Value] = kv.Key;
+        var store = Controller.HashRecords;
+        Task.Run(() =>
+        {
+            try
+            {
+                Parallel.ForEach(snapshot, new ParallelOptions { MaxDegreeOfParallelism = 4 }, f =>
+                {
+                    if (state.Stop) return;
+                    while (state.Paused && !state.Stop) Thread.Sleep(100);
+                    var h = Hashing.ComputeFile(f);
+                    long mdate = 0, size = 0;
+                    try { var fi = new FileInfo(f); size = fi.Length; mdate = new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeSeconds(); } catch (Exception) { }
+                    if (h.Blake3.Length > 0 && h.Sha256.Length > 0)
+                        store.Upsert(new HashRecord { Path = f, Blake3 = h.Blake3, Sha256 = h.Sha256, Crc32 = h.Crc32, Size = size, ModifiedDate = mdate });
+                    var status = h.Blake3.Length > 0 ? "已记录" : "失败";
+                    var detail = h.Blake3.Length > 0 ? $"B3:{h.Blake3[..16]}…  S256:{h.Sha256[..16]}…" : "无法读取文件";
+                    var iid = pathToIid.TryGetValue(f, out var found) ? found : "";
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        var row = state.Rows.FirstOrDefault(r => string.Equals(r.Iid, iid, StringComparison.Ordinal));
+                        if (row != null) { row.Status = status; row.Detail = detail; }
+                    }));
+                });
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (state.DupStatus != null) state.DupStatus.Text = $"双哈希记录完成：{snapshot.Count} 个文件（已写入双表）。";
+                }));
+            }
+            catch (Exception ex)
+            {
+                Dispatcher.BeginInvoke(new Action(() => { if (state.DupStatus != null) state.DupStatus.Text = "哈希记录失败：" + ex.Message; }));
+            }
+        });
+    }
+
+    /// <summary>[v3.7.2+] 输出：先复制队列文件到输出文件夹，全部成功后删除原文件（回收站），并同步双表路径。</summary>
+    private void DupOutputQueue(PluginPageState state, TextBlock status)
+    {
+        var outDir = state.DupOutputBox?.Text.Trim() ?? "";
+        if (outDir.Length == 0)
+        {
+            MessageBox.Show("请确定输出地址！！！", "输出", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        var sources = state.RowInfo.Values.Where(p => File.Exists(p)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (sources.Count == 0)
+        {
+            MessageBox.Show("插件页队列里没有可输出的文件。", "输出", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        try { Directory.CreateDirectory(outDir); }
+        catch (Exception ex) { MessageBox.Show("无法创建输出文件夹：" + ex.Message, "输出失败", MessageBoxButton.OK, MessageBoxImage.Error); return; }
+
+        status.Text = $"正在输出 {sources.Count} 个文件…";
+        var moveMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        int copied = 0;
+        foreach (var src in sources)
+        {
+            var name = System.IO.Path.GetFileName(src);
+            var dst = System.IO.Path.Combine(outDir, name);
+            try
+            {
+                string target = dst;
+                int i = 1;
+                while (File.Exists(target)) target = System.IO.Path.Combine(outDir, $"{System.IO.Path.GetFileNameWithoutExtension(name)}_{i++}{System.IO.Path.GetExtension(name)}");
+                File.Copy(src, target, overwrite: false);
+                moveMap[src] = target;
+                copied++;
+            }
+            catch (Exception ex)
+            {
+                status.Text = $"输出中断：复制 {name} 失败（{ex.Message}）；原文件未删除。";
+                MessageBox.Show($"复制 {name} 失败：{ex.Message}\n已保留原文件。", "输出失败", MessageBoxButton.OK, MessageBoxImage.Error);
+                return; // 任一失败则整体保留原文件
+            }
+        }
+        // 全部复制成功 → 删除原文件（回收站）
+        var err = ShellInterop.RecyclePaths(moveMap.Keys);
+        if (err != null)
+        {
+            status.Text = $"已复制 {copied} 个文件到输出目录，但删除原文件失败：{err}（请手动清理原文件）。";
+            MessageBox.Show("复制成功，但删除原文件失败：" + err, "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        else
+        {
+            Controller.HashRecords.MovePaths(moveMap); // 双表路径同步到新落点
+            status.Text = $"输出完成：{copied} 个文件已复制到 {outDir}，原文件已移入回收站，双表路径已更新。";
+        }
+        ShellInterop.RefreshExplorer(outDir);
+        // 队列行同步到新落点
+        foreach (var kv in moveMap)
+        {
+            foreach (var row in state.Rows)
+            {
+                if (string.Equals(row.Src, kv.Key, StringComparison.OrdinalIgnoreCase))
+                {
+                    row.Src = kv.Value;
+                    row.Name = System.IO.Path.GetFileName(kv.Value);
+                    row.Status = "已输出";
+                }
+            }
+            foreach (var ik in state.RowInfo.ToList())
+                if (string.Equals(ik.Value, kv.Key, StringComparison.OrdinalIgnoreCase)) state.RowInfo[ik.Key] = kv.Value;
+        }
+        Log($"查重页输出：{copied} 个文件 → {outDir}");
     }
 
     // ---- [v3.1.0+] 插件页构建辅助 ----
@@ -1865,17 +3119,34 @@ public partial class MainWindow : Window
             Log("插件队列：请先在下拉框选择具体插件，再拖入文件");
             return;
         }
+        // [v3.7.2+] 内置查重页：拖入文件/文件夹 → 展开 + 双哈希记录（走专属队列）
+        if (state.Kind == "dupcheck")
+        {
+            DupEnqueuePaths(state, paths);
+            if (state.DupStatus != null) state.DupStatus.Text = $"已拖入 {paths.Count} 项，正在后台展开并记录双哈希…";
+            return;
+        }
         int added = 0;
+        var bounce = new List<string>();
         foreach (var raw in paths)
         {
             var path = ArchiveSniff.CleanPathText(raw);
             if (!File.Exists(path) && !Directory.Exists(path)) { PluginLog(name, $"忽略：路径不存在 -> {path}"); continue; }
+            // [v3.4.5+] apate 插件页只处理 apate 伪装文件：不是 apate 伪装（如仅加了 .jpg 的 新建3.zip.jpg、
+            // 普通压缩包、文件夹等）直接转回主队列走正常解压流程，避免 apate 插件报「尾部长度标记不合理」。
+            if (state.Kind == "apate" && !(File.Exists(path) && ApateSniff.IsApateFile(path)))
+            {
+                bounce.Add(path);
+                Log($"apate 插件：不是 apate 伪装文件，已转回主队列：{System.IO.Path.GetFileName(path)}");
+                continue;
+            }
             var iid = $"p{DateTime.UtcNow.Ticks}_{added}";
             var row = new QueueRow { Iid = iid, Name = System.IO.Path.GetFileName(path), Status = "排队中", Src = path };
             state.Rows.Add(row);
             state.RowInfo[iid] = path;
             added++;
         }
+        if (bounce.Count > 0) Controller.AddPaths(bounce);
         if (added > 0)
         {
             PluginLog(name, $"已加入插件队列：{added} 个文件");
@@ -1894,9 +3165,9 @@ public partial class MainWindow : Window
         SetPluginButton(name, "暂停");
 
         // [v3.1.0+] 纯值快照（线程安全：worker 只读快照，不碰控件）
-        var snapshot = new PluginSnap(state.Kind, state.Password, state.ApateMode, state.ApateRounds,
+        var snapshot = new PluginSnap(state.Kind, state.Password, state.ApateMode, state.ApateRounds, state.ApateRecycle,
             state.BilMode, state.BilVideoExt, state.BilDup, state.BilUseExcel, state.BilCustomOut,
-            state.FlattenMode, state.ImgZipDeleteSource);
+            state.FlattenMode, state.ImgZipDeleteSource, state.RestoreabRecycleSource);
 
         var t = new Thread(() => PluginWorker(name, state, snapshot)) { IsBackground = true };
         t.Start();
@@ -1941,11 +3212,11 @@ public partial class MainWindow : Window
                 PluginResult result;
                 if (snap.Kind == "restoreab")
                 {
-                    result = RunRestoreab(name, source, row.Iid, snap.Password);
+                    result = RunRestoreab(name, source, row.Iid, snap.Password, snap.RestoreabRecycleSource);
                 }
                 else if (snap.Kind == "apate")
                 {
-                    result = RunApate(name, source, row.Iid, snap.ApateMode, snap.ApateRounds);
+                    result = RunApate(name, source, row.Iid, snap.ApateMode, snap.ApateRounds, snap.ApateRecycle);
                 }
                 else if (snap.Kind == "bil")
                 {
@@ -2020,15 +3291,23 @@ public partial class MainWindow : Window
         }
     }
 
-    private PluginResult RunRestoreab(string name, string source, string iid, string password)
+    private PluginResult RunRestoreab(string name, string source, string iid, string password, bool recycleSource)
     {
-        var candidates = new List<string>();
-        var seen = new HashSet<string>();
-        void Add(string v) { if (!seen.Contains(v)) { seen.Add(v); candidates.Add(v); } }
-        if (!string.IsNullOrEmpty(password)) Add(password);
-        Add("");
+        // [v3.6.0+] 候选顺序与主流程一致：规则(插件页密码 + 命中的优先规则) → 无密码 → 上次密码 → 常用密码优先 → 密码组
         var groupList = PasswordRules.LoadPasswordFile(Controller.Settings.PasswordFile);
-        foreach (var p in groupList) Add(p);
+        var priority = new List<string>();
+        if (!string.IsNullOrEmpty(password)) priority.Add(password);
+        if (Controller.Settings.Data.TryGetValue("priority_rules", out var pr) && pr is true)
+        {
+            var rules = PasswordRules.LoadPriorityRules(Controller.Settings.PriorityRulesFile);
+            foreach (var p in PasswordRules.MatchPriorityPasswords(rules, source))
+                if (!priority.Contains(p)) priority.Add(p);
+        }
+        var usageEnabled = Controller.Settings.PasswordUsageEnabled;
+        var lastFirst = Controller.Settings.Data.TryGetValue("last_password_first", out var lpf) && lpf is true;
+        var candidates = PasswordRules.BuildCandidates(groupList, Controller.Settings.KnownPasswords,
+            priority, lastFirst, usageEnabled ? Controller.Settings.GetPasswordUsage() : null);
+        var lastPwd = Controller.Settings.KnownPasswords.FirstOrDefault(k => !string.IsNullOrEmpty(k)) ?? "";
 
         PluginResult? last = null;
         int attempt = 0;
@@ -2036,15 +3315,18 @@ public partial class MainWindow : Window
         {
             attempt++;
             // [v3.1.0+] 三-二：日志显示每次密码尝试（不记明文，走 PasswordRules.DisplayPassword）
+            var groupIndex = groupList.IndexOf(pwd);
             var label = pwd.Length == 0
                 ? "空密码"
-                : attempt == 1 && pwd == password ? "插件页密码"
-                : $"密码组第 {groupList.IndexOf(pwd) + 1} 项";
+                : attempt == 1 && !string.IsNullOrEmpty(password) && pwd == password ? "插件页密码"
+                : usageEnabled && pwd == lastPwd ? "上次密码"
+                : groupIndex >= 0 ? $"密码组第 {groupIndex + 1} 项"
+                : "优先规则密码";
             Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"尝试 {label}…"));
             var result = Controller.PluginRunner.RunOnCopy(name, source, pwd);
             if (result.Ok)
             {
-                DeliverRestoreab(name, source, iid, result, pwd);
+                DeliverRestoreab(name, source, iid, result, pwd, recycleSource);
                 return result;
             }
             last = result;
@@ -2057,7 +3339,7 @@ public partial class MainWindow : Window
     }
 
     /// <summary>restoreab 产物交付：单文件放源旁唯一名，多文件建 &lt;原名&gt;_还原/ 文件夹，压缩包投递主队列。</summary>
-    private void DeliverRestoreab(string name, string source, string iid, PluginResult result, string pwd)
+    private void DeliverRestoreab(string name, string source, string iid, PluginResult result, string pwd, bool recycleSource)
     {
         try
         {
@@ -2080,6 +3362,7 @@ public partial class MainWindow : Window
                 Controller.UiQueue.Enqueue(new UiMessage.PluginRowOutput(name, iid, dest));
                 if (ArchiveSniff.IsProbablyArchive(dest))
                     Controller.UiQueue.Enqueue(new UiMessage.AddPluginArchive(dest));
+                if (recycleSource) RecycleApateSource(name, source);
             }
             else
             {
@@ -2093,6 +3376,7 @@ public partial class MainWindow : Window
                 Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"还原成功：{produced.Count} 个文件 -> {target}"));
                 Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, "成功", $"已还原 {produced.Count} 个文件"));
                 Controller.UiQueue.Enqueue(new UiMessage.PluginRowOutput(name, iid, target));
+                if (recycleSource) RecycleApateSource(name, source);
             }
         }
         catch (Exception ex)
@@ -2106,7 +3390,27 @@ public partial class MainWindow : Window
         }
     }
 
-    private PluginResult RunApate(string name, string source, string iid, string apateMode, int rounds)
+    /// <summary>[v3.4.5+] 解除伪装成功后将原伪装文件移入回收站（apate / restoreab 插件页选项，默认关；可撤销）。</summary>
+    private void RecycleApateSource(string name, string source)
+    {
+        try
+        {
+            if (!File.Exists(source)) return;
+            var err = ShellInterop.RecyclePaths(new[] { source });
+            if (err != null)
+            {
+                Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"原伪装文件移入回收站失败：{err}"));
+                return;
+            }
+            Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"已将原伪装文件移入回收站：{System.IO.Path.GetFileName(source)}"));
+        }
+        catch (Exception ex)
+        {
+            Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"原伪装文件移入回收站异常：{ex.Message}"));
+        }
+    }
+
+    private PluginResult RunApate(string name, string source, string iid, string apateMode, int rounds, bool recycleSource)
     {
         bool loop = apateMode == "复制体一键解除";
         // [v3.1.0+] 三-一：最多解除轮数来自插件页下拉（1/3/5/10，默认 5），「正常解除一次」固定 1 轮
@@ -2118,10 +3422,10 @@ public partial class MainWindow : Window
         {
             for (int round = 0; round < maxRounds; round++)
             {
-                bool last = round == maxRounds - 1;
-                var opts = (loop && !last) ? new Dictionary<string, object?> { ["allow_non_archive"] = true } : null;
                 Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"第 {round + 1}/{maxRounds} 轮解除…"));
-                var result = Controller.PluginRunner.RunOnCopy(name, current, "", opts);
+                // [v3.4.5+] 还原结果由插件按内容分类（压缩包 / 普通文件 / 仍是伪装层 intermediate），
+                // 不再用 allow_non_archive 控制是否接受非压缩包结果。
+                var result = Controller.PluginRunner.RunOnCopy(name, current, "", null);
                 if (result.Workdir.Length > 0) workdirs.Add(result.Workdir);
                 if (!result.Ok)
                 {
@@ -2131,7 +3435,14 @@ public partial class MainWindow : Window
                     return result;
                 }
                 var restored = result.Output;
-                if (!File.Exists(restored)) continue;
+                if (restored.Length == 0 || !File.Exists(restored))
+                {
+                    // [v3.4.5+] 插件返回成功却没给出产物（旧版用 continue 会空循环到「解除次数用尽」，误导）
+                    var missing = new PluginResult { Ok = false, Error = "插件未返回还原结果" };
+                    Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"解除失败：{System.IO.Path.GetFileName(source)} - {missing.Error}"));
+                    Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, "失败", missing.Error));
+                    return missing;
+                }
                 if (ArchiveSniff.HeaderIsArchive(restored))
                 {
                     // 还原出的压缩包投递主队列
@@ -2145,32 +3456,40 @@ public partial class MainWindow : Window
                     Controller.UiQueue.Enqueue(new UiMessage.AddPluginArchive(dest));
                     Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, "成功", $"已还原：{System.IO.Path.GetFileName(dest)}（{round + 1} 轮）"));
                     Controller.UiQueue.Enqueue(new UiMessage.PluginRowOutput(name, iid, dest));
+                    if (recycleSource) RecycleApateSource(name, source);
                     return result;
                 }
-                if (!last)
+                // [v3.4.5+] 内层仍是 apate 伪装层（多层伪装）：复制中间产物继续下一轮；轮数用尽判失败
+                if (result.Intermediate)
                 {
-                    var mid = System.IO.Path.Combine(result.Workdir, $"mid_{round + 1}.bin");
-                    File.Copy(restored, mid, true);
-                    current = mid;
-                    continue;
+                    if (round < maxRounds - 1)
+                    {
+                        var mid = System.IO.Path.Combine(result.Workdir, $"mid_{round + 1}.bin");
+                        File.Copy(restored, mid, true);
+                        current = mid;
+                        continue;
+                    }
+                    var noMore = new PluginResult { Ok = false, Error = "达到最大轮数仍未解除完伪装" };
+                    Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"解除失败：{System.IO.Path.GetFileName(source)} - {noMore.Error}"));
+                    Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, "失败", noMore.Error));
+                    return noMore;
                 }
-                // 非压缩包：与源一起放入文件夹（仅「正常解除一次」会出现）
-                // [v3.4.2+] 文件夹与中间产物同样用清理后的主干名（不再带伪装后缀/原压缩包后缀与 _还原）
+                // [v3.4.5+] 普通文件（如 新建文本文档.txt.mp4 → 新建文本文档.txt）：解除成功但非压缩包，
+                // 直接放在源文件旁；目标名沿用清理后的主干名（已带扩展名时不再追加），无扩展名按内容补常见扩展名
                 var plainStem = FileOps.RestoredArchiveStem(source);
-                var folder = FileOps.UniqueTarget(sourceDir, plainStem);
-                Directory.CreateDirectory(folder);
-                if (File.Exists(source) && !File.Exists(System.IO.Path.Combine(folder, System.IO.Path.GetFileName(source))))
-                    File.Copy(source, System.IO.Path.Combine(folder, System.IO.Path.GetFileName(source)));
-                var destRestored = FileOps.UniqueTarget(folder, $"解除_{plainStem}{System.IO.Path.GetExtension(restored)}");
-                File.Move(restored, destRestored);
-                Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"解除结果不是压缩包，已与源文件一起放入：{folder}"));
-                Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, "成功", $"解除结果不是压缩包，已放入：{System.IO.Path.GetFileName(folder)}"));
-                Controller.UiQueue.Enqueue(new UiMessage.PluginRowOutput(name, iid, folder));
+                if (System.IO.Path.GetExtension(plainStem).Length == 0)
+                    plainStem += ApateSniff.GuessExtension(restored);
+                var destPlain = FileOps.UniqueTarget(sourceDir, plainStem);
+                File.Move(restored, destPlain);
+                Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"已解除伪装（非压缩包）：{destPlain}"));
+                Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, "成功", $"已解除伪装：{System.IO.Path.GetFileName(destPlain)}（非压缩包）"));
+                Controller.UiQueue.Enqueue(new UiMessage.PluginRowOutput(name, iid, destPlain));
+                if (recycleSource) RecycleApateSource(name, source);
                 return result;
             }
             var exhausted = new PluginResult { Ok = false, Error = "解除次数用尽" };
-            Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"解除失败：{System.IO.Path.GetFileName(source)} - 达到最大轮数仍未还原出压缩包"));
-            Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, "失败", "达到最大轮数仍未还原出压缩包"));
+            Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"解除失败：{System.IO.Path.GetFileName(source)} - {exhausted.Error}"));
+            Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, "失败", exhausted.Error));
             return exhausted;
         }
         finally
@@ -2660,6 +3979,9 @@ public partial class MainWindow : Window
     // ==================== 悬浮球 ====================
     public void ToggleBallMode() => SetBallMode(!_ballMode);
 
+    // [v3.6.7+] 到底模式开关联动悬浮球待机表情，不打断转圈/结果态
+    public void RefreshBallFace() => _ballWindow?.RefreshFace();
+
     private void SetBallMode(bool on)
     {
         if (on == _ballMode) return;
@@ -2698,6 +4020,7 @@ public partial class MainWindow : Window
         else
         {
             if (_ballWindow != null) { try { _ballWindow.Close(); } catch (Exception) { } _ballWindow = null; }
+            CollapseSettingsPanel(); // [v3.6.7+] 退出悬浮球回到正常队列页
             Show();
             Activate();
             SyncPluginPanel();
@@ -2705,6 +4028,18 @@ public partial class MainWindow : Window
         Controller.Settings.Data["ball_mode"] = on;
         Controller.Settings.Save();
         BtnBall.Content = on ? "◉ 悬浮球：开" : "◉ 悬浮球模式";
+    }
+
+    // [v3.6.7+] 退出悬浮球时收起设置页、回到正常队列页面。
+    // 旧实现只 Show() 主窗口：若进球前设置页是展开的（如右键「设置界面」进过设置再开球），
+    // 取消悬浮球后会直接停在设置页。仅显式点击「设置界面」菜单时，
+    // 调用方才在 ExitBallFromBall() 之后紧跟 ToggleSettingsPanel() 打开设置。
+    public void CollapseSettingsPanel()
+    {
+        if (!_settingsVisible && SettingsPanel.Visibility != Visibility.Visible) return;
+        _settingsVisible = false;
+        SettingsPanel.Visibility = Visibility.Collapsed;
+        BtnSettings.Content = "⚙ 设置";
     }
 
     public void ExitBallFromBall()
@@ -2715,6 +4050,7 @@ public partial class MainWindow : Window
         BtnBall.Content = "◉ 悬浮球模式";
         // [v3.0.8+] 退出时务必关闭悬浮球窗口，否则残留一个孤儿窗口
         if (_ballWindow != null) { try { _ballWindow.Close(); } catch (Exception) { } _ballWindow = null; }
+        CollapseSettingsPanel(); // [v3.6.7+] 固定回到正常队列页面，不自动进入设置页
         Show();
         Activate();
         SyncPluginPanel();

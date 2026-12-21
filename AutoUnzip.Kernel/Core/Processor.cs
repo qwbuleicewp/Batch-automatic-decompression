@@ -18,8 +18,6 @@ public class Processor
     private string _lastMatched = "";
     private string _lastReason = "";
     private List<string> _namePasswords = new();
-    // [v3.0.0+] 成功后若命中文件名提取的密码，容器命名时清理名称中的密码括号
-    private bool _stripPwdBracketOnName;
 
     public Processor(IExtractEngine engine, SettingsStore settings, Action<string> log,
         Func<bool> abort, Func<List<string>> passwordProvider,
@@ -39,7 +37,6 @@ public class Processor
         _lastTried = new List<string>();
         _lastMatched = "";
         _lastReason = "";
-        _stripPwdBracketOnName = false;
         // [v3.0.0+] 移除坏包结果 txt 生成：失败信息只在队列/日志显示，不再在包旁写「包名结果.txt」
         return ProcessOneImpl(path, batchPaths, placeMode, extractRoot);
     }
@@ -88,7 +85,7 @@ public class Processor
                 _log($"  · 解析到主卷：{System.IO.Path.GetFileName(target)}");
             if (ArchiveSniff.IsProbablyArchive(target))
             {
-                var report = ProcessArchive(target, path, placeMode);
+                var report = ProcessArchive(target, path, placeMode, extractRoot);
                 if (report.Status == "success") return report;
                 if (!_settings.StrongMode) return report;
             }
@@ -100,7 +97,7 @@ public class Processor
                 return new FileReport(path, "skipped", "非压缩文件，强转模式未开启");
             }
 
-            return ProcessStrong(path, placeMode);
+            return ProcessStrong(path, placeMode, extractRoot);
         }
         catch (Exception ex)
         {
@@ -157,7 +154,7 @@ public class Processor
                 renamed.Add((final, original));
             }
 
-            var report = ProcessArchive(finalPaths[0], display, placeMode);
+            var report = ProcessArchive(finalPaths[0], display, placeMode, extractRoot);
             succeeded = report.Status == "success";
             return report;
         }
@@ -187,17 +184,17 @@ public class Processor
         }
     }
 
-    private FileReport ProcessArchive(string archive, string display, string placeMode)
+    private FileReport ProcessArchive(string archive, string display, string placeMode, string? extractRoot = null)
     {
         var (ok, _, detail) = ExtractAndFinish(archive, placeMode, System.IO.Path.GetFileName(display),
-            System.IO.Path.GetFileName(display));
+            System.IO.Path.GetFileName(display), extractRoot: extractRoot);
         if (ok)
             return new FileReport(display, "success", detail, LastOutput, _lastMatched);
         _log($"  · 跳过该文件：{detail}");
         return new FileReport(display, "failed", detail);
     }
 
-    private FileReport ProcessStrong(string path, string placeMode)
+    private FileReport ProcessStrong(string path, string placeMode, string? extractRoot = null)
     {
         var kind = ArchiveSniff.SniffKindDeep(path);
         if (kind.Length == 0)
@@ -237,9 +234,11 @@ public class Processor
                 // [v3.2.7+] 强转重命名不再带伪装后缀：用「去掉伪装后缀的原主干」作命名基准。
                 // 旧实现把 f.mp4 改成 f.mp4.zip 后，PlaceExtracted 用 ArchiveStem 只剥 .zip，
                 // 残留伪装后缀 .mp4 → 产物 f.mp4.txt / 文件夹 f.mp4；这里显式传 f 覆盖。
-                var strongStem = System.IO.Path.GetFileNameWithoutExtension(path);
+                // [v3.6.0+] 原主干里的括号密码段同样去掉（成功后删除文件名中的括号）。
+                var strongStem = FileOps.StripPasswordBrackets(System.IO.Path.GetFileNameWithoutExtension(path));
+                if (strongStem.Length == 0) strongStem = System.IO.Path.GetFileNameWithoutExtension(path);
                 (ok, _, detail) = ExtractAndFinish(candidate, placeMode,
-                    strongStem, System.IO.Path.GetFileName(path), stemOverride: strongStem);
+                    strongStem, System.IO.Path.GetFileName(path), stemOverride: strongStem, extractRoot: extractRoot);
             }
             catch (Exception ex)
             {
@@ -277,8 +276,9 @@ public class Processor
     }
 
     // [v3.2.7+] stemOverride：强转时传入「去掉伪装后缀的原主干」，覆盖 ArchiveStem 的推导结果
+    // [v3.6.4+] extractRoot：拖入文件夹本身（到底模式 bottom_root 用它作整理落点，并写进临时目录的上下文标记）
     private (bool ok, bool warning, string detail) ExtractAndFinish(string archive,
-        string placeMode, string avoidName, string originalName, string? stemOverride = null)
+        string placeMode, string avoidName, string originalName, string? stemOverride = null, string? extractRoot = null)
     {
         var parent = System.IO.Path.GetDirectoryName(archive) ?? "";
         LastOutput = null;
@@ -309,13 +309,18 @@ public class Processor
                      string.Join("、", priority.Select(PasswordRules.DisplayPassword)));
         }
 
-        // [v3.3.0+] 候选顺序改为：规则命中 → 无密码 → [上次成功密码(勾选时)] → 记住的成功密码 → 密码组。
-        // 新增设置 last_password_first（默认关）：勾选后把「上一次成功的密码」提到无密码之后优先试。
+        // [v3.3.0+] 候选顺序：规则命中(优先规则+默认括号规则) → 无密码 → 上次成功(勾选时) → 密码组。
+        // [v3.6.0+] 开启「密码使用次数优化」时改为：规则命中 → 无密码 → 上次密码 → 其余密码按成功使用次数降序
+        //（次数相同按密码本顺序）；规则命中/上次密码/空密码不参与次数排序。未开启时保持旧逻辑。
         var lastFirst = _settings.Data.TryGetValue("last_password_first", out var lpf) && lpf is true;
+        var usageEnabled = _settings.PasswordUsageEnabled;
+        var usageCounts = usageEnabled ? _settings.GetPasswordUsage() : null;
         var candidates = PasswordRules.BuildCandidates(
             _passwordProvider(), _settings.KnownPasswords,
-            priority.Concat(_namePasswords), lastFirst);
-        _log($"  · 候选密码 {candidates.Count} 个（规则命中 → 无密码{(lastFirst ? " → 上次成功" : "")} → 密码组 1~20）");
+            priority.Concat(_namePasswords), lastFirst, usageCounts);
+        _log(usageEnabled
+            ? $"  · 候选密码 {candidates.Count} 个（规则命中 → 无密码 → 上次密码 → 常用密码优先 → 密码组）"
+            : $"  · 候选密码 {candidates.Count} 个（规则命中 → 无密码{(lastFirst ? " → 上次成功" : "")} → 密码组 1~20）");
         _lastTried = new List<string>(candidates);
         _lastMatched = "";
         _lastReason = "";
@@ -429,8 +434,14 @@ public class Processor
         _lastMatched = successPassword;
         if (successPassword.Length > 0) _onPasswordSuccess?.Invoke(successPassword);
 
-        // [v3.0.0+] 命中文件名提取的密码：成功后清理容器名中的密码括号
-        _stripPwdBracketOnName = successPassword.Length > 0 && _namePasswords.Contains(successPassword);
+        // [v3.6.0+] 成功后一律清理输出容器名中的括号段（文件或文件夹名字含 () 成功解压后删除这个 ()）。
+        // 另外：优先规则命中的密码若不在密码组里，成功后直接加入密码组（使用次数由 _onPasswordSuccess 统一 +1）。
+        if (successPassword.Length > 0 && priority.Contains(successPassword))
+        {
+            if (_settings.AppendPasswordFile(successPassword))
+                _log($"  · 已把规则命中的密码加入密码组：{PasswordRules.DisplayPassword(successPassword)}");
+        }
+        // 命中文件名提取的密码：成功后按设置加入密码组（使用次数同样由 _onPasswordSuccess 统一 +1）
         if (successPassword.Length > 0 && _namePasswords.Contains(successPassword) &&
             _settings.Data.TryGetValue("name_password_add", out var npa) && npa is true)
         {
@@ -454,7 +465,26 @@ public class Processor
             else _log("  · 已删除压缩包");
         }
 
-        var (placed, detail) = PlaceExtracted(stage, archive, placeMode, avoidName, stemOverride);
+        if (placeMode == "bottom_root")
+        {
+            // [v3.6.4+] 在临时解压目录里写上下文标记：原拖入文件夹路径 + 名字。
+            // 整理/命名时以标记里的原文件夹名为准（不再靠 placeMode / 路径比较去猜）。
+            var markerRoot = !string.IsNullOrEmpty(extractRoot) && Directory.Exists(extractRoot) ? extractRoot! : parent;
+            string rootFull = markerRoot;
+            string rootName = "";
+            try
+            {
+                rootFull = System.IO.Path.GetFullPath(markerRoot).TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+                rootName = System.IO.Path.GetFileName(rootFull);
+            }
+            catch (Exception)
+            {
+                rootName = System.IO.Path.GetFileName(markerRoot);
+            }
+            FileOps.WriteContextMarker(stage, rootFull, rootName);
+        }
+
+        var (placed, detail) = PlaceExtracted(stage, archive, placeMode, avoidName, stemOverride, extractRoot);
         if (!placed)
         {
             var failedDir = FileOps.RenameFailedStage(stage, parent);
@@ -481,11 +511,17 @@ public class Processor
     }
 
     // [v3.2.7+] stemOverride：强转时指定命名主干，避免残留伪装后缀
+    // [v3.6.4+] extractRoot：到底模式 bottom_root 的拖入文件夹（无标记时的兜底落点）
     private (bool placed, string detail) PlaceExtracted(string stage, string archive, string placeMode, string avoidName,
-        string? stemOverride = null)
+        string? stemOverride = null, string? extractRoot = null)
     {
         var parent = System.IO.Path.GetDirectoryName(archive) ?? "";
         LastOutput = null;
+
+        // [v3.6.4+] 先读取并删除临时目录里的上下文标记（原拖入文件夹路径/名字）
+        var context = FileOps.ReadContextMarker(stage);
+        if (placeMode == "bottom_root")
+            return PlaceBottomRoot(stage, parent, extractRoot, context?.rootPath, context?.rootName);
 
         var flattened = FileOps.FlattenSameNameNesting(stage);
         if (flattened > 0)
@@ -500,12 +536,14 @@ public class Processor
             return (true, "");
         }
 
-        // [v3.0.0+] 成功命中文件名密码时，容器名去掉密码括号（()/（）及混用）
-        // [v3.2.7+] 强转时改用调用方传入的「去掉伪装后缀的原主干」：
-        // 旧实现 ArchiveStem("f.mp4.zip") 只剥 .zip，残留 .mp4 → 产物 f.mp4.txt / 文件夹 f.mp4。
-        var stem = (!string.IsNullOrEmpty(stemOverride)
+        // [v3.0.0+] 成功后容器名去掉密码括号（()/（）及混用）
+        // [v3.6.0+] 改为始终去掉括号段（开头/结尾/中间、中英文 4 组合、仅前半/仅后半都识别）
+        // [v3.2.7+] 强转时改用调用方传入的「去掉伪装后缀的原主干」
+        var rawStem = !string.IsNullOrEmpty(stemOverride)
             ? stemOverride
-            : FileOps.ArchiveStem(archive, _stripPwdBracketOnName) ?? "解压结果").Trim();
+            : (FileOps.ArchiveStem(archive, false) ?? "解压结果");
+        var stem = FileOps.StripPasswordBrackets(rawStem).Trim();
+        if (stem.Length == 0) stem = "解压结果";
 
         // ---- 单包直铺 ----
         if (placeMode is "into_parent" or "into_root")
@@ -522,7 +560,18 @@ public class Processor
             else
             {
                 var top = items.Count == 1 && Directory.Exists(items[0]) ? items[0] : null;
-                if (top != null && !string.Equals(System.IO.Path.GetFileName(top), System.IO.Path.GetFileName(parent), StringComparison.OrdinalIgnoreCase))
+                if (top != null && placeMode == "into_root")
+                {
+                    // [v3.6.2+] 拖入文件夹解出单个顶层文件夹：一律把内容摊入拖入文件夹（去掉内层文件夹，
+                    // 同名也摊平避免 a\a 套娃）；之后若只剩一个文件，由下方 HoistSingleFileOut
+                    // 改名为「拖入文件夹名+后缀」并删除该文件夹（如 a\v\666.mp4 → a.mp4）。
+                    var (moved, error) = FlattenTopInto(top, parent);
+                    if (error != null) return (false, error);
+                    TryDeleteDir(stage);
+                    var note = _settings.KeepShell ? $"，保留空壳 {System.IO.Path.GetFileName(top)}" : "";
+                    _log($"  · 内容已摊入：{System.IO.Path.GetFileName(parent)}（{moved} 个文件{note}）");
+                }
+                else if (top != null && !string.Equals(System.IO.Path.GetFileName(top), System.IO.Path.GetFileName(parent), StringComparison.OrdinalIgnoreCase))
                 {
                     var container = ResolveContainerName(System.IO.Path.GetFileName(parent), System.IO.Path.GetFileName(top));
                     if (string.Equals(container, System.IO.Path.GetFileName(top), StringComparison.OrdinalIgnoreCase))
@@ -685,13 +734,96 @@ public class Processor
         return (true, "");
     }
 
-    private string? HoistSingleFileOut(string folder)
+    /// <summary>
+    /// [v3.6.4+] 到底模式专用落点：把本次解压产出的内容摊入原拖入文件夹 a（不再让解压包里的文件夹 v 留在 a 里）。
+    /// 规则（按原拖入文件夹名命名，名字来自临时目录里的上下文标记）：
+    ///   · 顶层只有文件夹 v：把 v 的内容平铺进 a（a\v\666.mp4、v\667.mp4 → a\666.mp4、a\667.mp4），不再套 v；
+    ///   · 平铺后 a 里只剩一个文件：改名为「原文件夹名 + 后缀」（如 a\666.mp4 → a.mp4）放到 a 上一层并删除 a；
+    ///   · 平铺后还有多个文件：保留 a 文件夹，文件直接放在 a 下。
+    /// </summary>
+    private (bool placed, string detail) PlaceBottomRoot(string stage, string archiveParent, string? extractRoot,
+        string? markerRoot, string? markerName)
+    {
+        LastOutput = null;
+        var targetRoot = "";
+        if (!string.IsNullOrEmpty(markerRoot) && Directory.Exists(markerRoot)) targetRoot = markerRoot!;
+        else if (!string.IsNullOrEmpty(extractRoot) && Directory.Exists(extractRoot)) targetRoot = extractRoot!;
+        else targetRoot = archiveParent;
+        if (string.IsNullOrEmpty(targetRoot)) return (false, "找不到原拖入文件夹");
+        try
+        {
+            targetRoot = System.IO.Path.GetFullPath(targetRoot)
+                .TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+        }
+        catch (Exception) { }
+        if (!Directory.Exists(targetRoot))
+        {
+            try { Directory.CreateDirectory(targetRoot); }
+            catch (Exception ex) { return (false, ex.Message); }
+        }
+
+        var rawName = !string.IsNullOrEmpty(markerName) ? markerName! : System.IO.Path.GetFileName(targetRoot);
+        if (rawName.Length == 0) rawName = System.IO.Path.GetFileName(targetRoot);
+        _log($"  · 到底模式：按原文件夹名整理 -> {rawName}（{targetRoot}）");
+
+        var flattenedNest = FileOps.FlattenSameNameNesting(stage);
+        if (flattenedNest > 0) _log($"  · 省略套娃：合并同名文件夹 {flattenedNest} 层");
+
+        var entries = FileOps.ListEntries(stage);
+        // 本次解压是否真的产出了文件（全部被过滤时为空，此时不做单文件外移，避免误动原文件夹里已有的文件）
+        bool hadFiles = entries.Any(e => File.Exists(e)) ||
+            entries.Any(e => Directory.Exists(e) && ArchiveSniff.IterFiles(e, 1).Any());
+
+        if (entries.Count == 1 && Directory.Exists(entries[0]))
+        {
+            // 解压出的唯一顶层文件夹（如 v）：把内容摊入拖入文件夹 a，去掉内层 v
+            var top = entries[0];
+            var (moved, error) = FlattenTopInto(top, targetRoot);
+            if (error != null) return (false, error);
+            TryDeleteDir(stage);
+            var note = _settings.KeepShell ? $"，保留空壳 {System.IO.Path.GetFileName(top)}" : "";
+            _log($"  · 内容已摊入：{rawName}（{moved} 个文件{note}）");
+        }
+        else
+        {
+            // 单文件 / 多个顶层项：整体移到拖入文件夹 a 下
+            foreach (var entry in entries)
+            {
+                var error = FileOps.MoveInto(entry, targetRoot, _settings.Overwrite);
+                if (error != null) return (false, error);
+            }
+            TryDeleteDir(stage);
+            _log(entries.Count == 0
+                ? $"  · 解压结果为空（可能已被过滤）：{rawName}"
+                : $"  · 解压结果已摊入：{rawName}");
+        }
+
+        if (hadFiles)
+        {
+            // 平铺后 a 里只剩一个文件 → 改名为「原文件夹名+后缀」放到上一层并删除 a（a\666.mp4 → a.mp4）
+            var hoisted = HoistSingleFileOut(targetRoot, rawName);
+            if (hoisted != null)
+            {
+                LastOutput = hoisted;
+                return (true, "");
+            }
+        }
+        LastOutput = targetRoot;
+        return (true, "");
+    }
+
+    private string? HoistSingleFileOut(string folder, string? rootName = null)
     {
         var remaining = ArchiveSniff.IterFiles(folder, 2).ToList();
         if (remaining.Count != 1) return null;
         var source = remaining[0];
         var suffix = System.IO.Path.GetExtension(source);
-        var name = suffix.Length > 0 ? System.IO.Path.GetFileName(folder) + suffix : System.IO.Path.GetFileName(folder);
+        // [v3.6.0+] 文件夹名单文件外移改名时同样去掉括号密码段（xxx(密码) → xxx）
+        // [v3.6.4+] rootName：到底模式传入上下文标记里的原拖入文件夹名（不依赖 folder 当前名字）
+        var folderName = !string.IsNullOrWhiteSpace(rootName) ? rootName! : System.IO.Path.GetFileName(folder);
+        var baseName = FileOps.StripPasswordBrackets(folderName);
+        if (baseName.Length == 0) baseName = "解压结果";
+        var name = suffix.Length > 0 ? baseName + suffix : baseName;
         try
         {
             var destination = FileOps.UniqueTarget(System.IO.Path.GetDirectoryName(folder)!, name);
@@ -699,11 +831,11 @@ public class Processor
             try
             {
                 Directory.Delete(folder, true);
-                _log($"  · 只剩一个文件，已改名为 {System.IO.Path.GetFileName(destination)} 放到上一层，已删除该文件夹");
+                _log($"  · 只剩一个文件，已改名为 {destination} 放到上一层，已删除该文件夹");
             }
             catch (Exception ex)
             {
-                _log($"  · 只剩一个文件，已改名为 {System.IO.Path.GetFileName(destination)} 放到上一层，但文件夹删不掉（{ex.Message}）");
+                _log($"  · 只剩一个文件，已改名为 {destination} 放到上一层，但文件夹删不掉（{ex.Message}）");
             }
             return destination;
         }

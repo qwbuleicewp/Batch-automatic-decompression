@@ -20,6 +20,12 @@ public abstract record UiMessage
     public sealed record QueueAdded(string Iid, string Path) : UiMessage;
     // [v3.4.0+] 分卷预检补全首卷后同步占位行显示名
     public sealed record QueueSrc(string Iid, string Path) : UiMessage;
+    // [v3.6.0+] 文件夹名去掉括号后重命名：同步队列行的 Src / Output 新路径
+    public sealed record QueuePathUpdated(string Iid, string? Src, string? Output) : UiMessage;
+    // [v3.7.0+] 解压记录后台线程查明确重复后，给队列行「说明」列追加提醒
+    public sealed record QueueHint(string Iid, string Text) : UiMessage;
+    // [v3.7.1+] 队列「查重」列结果：最终解压文件的名字 + 哈希值匹配解压记录（是否解压过）
+    public sealed record QueueDupResult(string Iid, string Text, string Tip) : UiMessage;
 
     // 插件相关
     public sealed record PluginButton(string Name, string Text) : UiMessage;
@@ -56,8 +62,18 @@ public class AppController
     public IExtractEngine Engine { get; }
     public Processor Processor { get; }
     public PluginRunner PluginRunner { get; }
+    // [v3.6.0+] 到底模式执行器（静默插件解除伪装 + 递归解压到底）
+    public BottomExtractor BottomRunner { get; }
+    // [v3.7.0+] 解压哈希记录（Blake3 + SHA256 + CRC32，Krokiet 风格双格式）
+    public HashRecordStore HashRecords { get; private set; }
 
     private readonly BlockingCollection<WorkItem> _queue = new();
+    // [v3.7.0+] 解压记录后台哈希线程（独立线程 + 队列，不阻塞解压 worker）
+    private readonly BlockingCollection<HashJob> _hashJobs = new();
+    private Thread? _hashWorker;
+    private sealed record HashJob(string Iid, string OutputPath, bool SaveRecord, bool DupCheck, bool RecheckOnly = false);
+    private DupNameIndex? _nameIndex;
+    private readonly object _nameIndexLock = new();
     public ConcurrentQueue<UiMessage> UiQueue { get; } = new();
 
     private volatile bool _stop;
@@ -76,6 +92,10 @@ public class AppController
     };
 
     private readonly object _queueLock = new();
+    // [v3.6.0+] 文件夹名去括号重命名：候选目录（拖入的含括号文件夹）与成功标记；批次结束后统一改名
+    private readonly object _stripLock = new();
+    private readonly HashSet<string> _stripFolderCandidates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _stripFolderSuccess = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _activePaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _volumeGroups = new(StringComparer.OrdinalIgnoreCase);
     private int _pending;
@@ -103,6 +123,8 @@ public class AppController
         Processor = new Processor(Engine, Settings, ThreadLog, () => _stop,
             PasswordCandidates, RememberPassword);
         PluginRunner = new PluginRunner(Settings);
+        BottomRunner = new BottomExtractor(Processor, PluginRunner, Settings, ThreadLog, () => _stop);
+        HashRecords = new HashRecordStore(Settings.RecordDirectory, Settings.HashRecordDualFormat);
         EnsureDefaultPasswordFile();
         EnsureDefaultPriorityRules();
         // [v3.0.7+] 启动时自动清理密码组/优先规则中的历史重复行（含重复注释与规则块）
@@ -164,6 +186,9 @@ public class AppController
     {
         _worker = new Thread(WorkerLoop) { Name = "unzip-worker", IsBackground = true };
         _worker.Start();
+        // [v3.7.0+] 解压记录哈希后台线程（独立线程，串行消费，不抢主解压 worker）
+        _hashWorker = new Thread(HashWorkerLoop) { Name = "hash-record-worker", IsBackground = true };
+        _hashWorker.Start();
     }
 
     public void Shutdown()
@@ -172,6 +197,7 @@ public class AppController
         _pause = false;
         _stop = true;
         try { Engine.Cancel(); } catch (Exception) { }
+        try { _hashJobs.CompleteAdding(); } catch (Exception) { }
     }
 
     public bool IsShutdown => _shutdown;
@@ -226,9 +252,179 @@ public class AppController
     private List<string> PasswordCandidates() =>
         PasswordRules.LoadPasswordFile(Settings.PasswordFile);
 
-    private void RememberPassword(string password) => Settings.RememberPassword(password);
+    // [v3.6.0+] 记住上次密码 + 成功使用次数 +1（开启次数优化时）一次保存
+    private void RememberPassword(string password) => Settings.RecordPasswordSuccess(password);
 
     private void ThreadLog(string text) => UiQueue.Enqueue(new UiMessage.Log(text));
+
+    // ---- [v3.7.0+] 解压哈希记录 / Krokiet 缓存联动查重 ----
+
+    /// <summary>设置页改了记录目录或双格式开关后重新加载记录。</summary>
+    public void ReloadHashRecords()
+    {
+        HashRecords = new HashRecordStore(Settings.RecordDirectory, Settings.HashRecordDualFormat);
+        lock (_nameIndexLock) _nameIndex = null;
+    }
+
+    /// <summary>名字配对索引（懒加载）：解压记录路径 + Krokiet 全哈希缓存路径（文件名 → 所属文件夹名）。</summary>
+    private DupNameIndex GetNameIndex()
+    {
+        lock (_nameIndexLock)
+        {
+            if (_nameIndex != null) return _nameIndex;
+            var index = new DupNameIndex();
+            try { index.AddPaths(HashRecords.Snapshot().Select(r => r.Path)); } catch (Exception) { }
+            try
+            {
+                var cacheFile = KrokietCacheReader.FindFullHashCache();
+                if (cacheFile != null)
+                    index.AddPaths(KrokietCacheReader.Read(cacheFile).Select(e => e.Path));
+            }
+            catch (Exception) { }
+            _nameIndex = index;
+            return index;
+        }
+    }
+
+    /// <summary>解压记录后台线程：算 Blake3+SHA256+CRC32 → 与已有解压记录按哈希查重 → 写回记录文件。</summary>
+    private void HashWorkerLoop()
+    {
+        foreach (var job in _hashJobs.GetConsumingEnumerable())
+        {
+            if (_shutdown) return;
+            try { ProcessHashJob(job); }
+            catch (Exception ex)
+            {
+                UiQueue.Enqueue(new UiMessage.Log("  ! 解压记录哈希失败：" + ex.Message));
+            }
+        }
+    }
+
+    private void ProcessHashJob(HashJob job)
+    {
+        var files = new List<string>();
+        try
+        {
+            if (Directory.Exists(job.OutputPath)) files.AddRange(ArchiveSniff.IterFiles(job.OutputPath, 20000));
+            else if (File.Exists(job.OutputPath)) files.Add(job.OutputPath);
+        }
+        catch (Exception) { }
+        if (files.Count == 0)
+        {
+            if (job.DupCheck) UiQueue.Enqueue(new UiMessage.QueueDupResult(job.Iid, "未查重（无产物）", ""));
+            return;
+        }
+
+        var store = HashRecords;
+        var index = GetNameIndex();
+        var records = new List<HashRecord>();
+        foreach (var file in files)
+        {
+            if (_shutdown) return;
+            FileInfo info;
+            try { info = new FileInfo(file); } catch (Exception) { continue; }
+            if (!info.Exists) continue;
+            var triple = Hashing.ComputeFile(file);
+            if (triple.Blake3.Length == 0) continue;
+            var rec = new HashRecord
+            {
+                Path = info.FullName,
+                Size = info.Length,
+                ModifiedDate = new DateTimeOffset(info.LastWriteTimeUtc).ToUnixTimeSeconds(),
+                Blake3 = triple.Blake3,
+                Sha256 = triple.Sha256,
+                Crc32 = triple.Crc32,
+            };
+            records.Add(rec);
+            if (job.SaveRecord) index.AddPath(rec.Path);
+        }
+        if (records.Count == 0)
+        {
+            if (job.DupCheck) UiQueue.Enqueue(new UiMessage.QueueDupResult(job.Iid, "未查重（无法读取产物）", ""));
+            return;
+        }
+
+        // [v3.7.1+] 队列「查重」列：最终解压文件的名字 + 哈希值匹配解压记录（先取快照，避免被本次写入污染）
+        QueueDupAnalysis? analysis = null;
+        if (job.DupCheck)
+        {
+            var existing = store.Snapshot();
+            analysis = QueueDupMatcher.Analyze(records, existing);
+        }
+
+        if (job.SaveRecord)
+        {
+            foreach (var rec in records) store.Upsert(rec, save: false);
+            store.Save();
+            // [v3.7.4] 开启查重后补匹配已完成行时不再重复刷「已记录解压哈希」日志
+            if (!job.RecheckOnly)
+                UiQueue.Enqueue(new UiMessage.Log(
+                    $"  · 已记录解压哈希：{records.Count} 个文件（Blake3 + SHA256 双表 + CRC32 辅助）"));
+        }
+
+        if (job.DupCheck && analysis != null)
+        {
+            // [v3.7.4] RecheckOnly（主页面开启查重后补匹配已解压文件）：只回填查重列，
+            // 不再追加说明列提醒 / 不重新生成 重复.bat，避免开关一次就改动旧文件夹。
+            if (!job.RecheckOnly)
+            {
+                var hints = analysis.Hints;
+                if (hints.Count > 0)
+                {
+                    var text = "确认重复：" + string.Join("；", hints.Take(3).Select(h =>
+                        $"{System.IO.Path.GetFileName(h.File)} 与 {System.IO.Path.GetFileName(h.Other)}（{h.Other}）哈希相同"));
+                    if (hints.Count > 3) text += $" 等 {hints.Count} 处";
+                    // [v3.7.1+] 有记录重复：按设置将在解压文件夹生成 重复.bat（单文件结果跳过；Everything 定位 + 记录路径回退）
+                    if (Settings.DupJumpBatEnabled)
+                    {
+                        try
+                        {
+                            var esExe = EverythingBridge.FindEsExe(Settings.EverythingEsPath);
+                            var bat = DuplicateBat.Create(job.OutputPath, hints.Select(h => h.Other), esExe);
+                            if (bat.Created)
+                            {
+                                var jump = bat.Folders.Count > 0
+                                    ? $"跳转到：{string.Join(" / ", bat.Folders.Take(2))}" + (bat.Folders.Count > 2 ? $" 等 {bat.Folders.Count} 个" : "")
+                                    : "未定位到重复文件现文件夹（原路径可能已移动或所在盘离线）";
+                                text += $"；已在解压文件夹生成 {DuplicateBat.FileName}（{jump}）";
+                                UiQueue.Enqueue(new UiMessage.Log($"  · 已生成重复跳转脚本：{bat.BatPath}（{jump}）"));
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            UiQueue.Enqueue(new UiMessage.Log("  ! 生成 重复.bat 失败：" + ex.Message));
+                        }
+                    }
+                    UiQueue.Enqueue(new UiMessage.QueueHint(job.Iid, text));
+                    UiQueue.Enqueue(new UiMessage.Log("  · " + text));
+                }
+            }
+            // 查重列结果最后发送：保证消费端看到它时 QueueHint 已先入队
+            UiQueue.Enqueue(new UiMessage.QueueDupResult(job.Iid, analysis.ColumnText, analysis.ToolTip));
+        }
+    }
+
+    /// <summary>
+    /// [v3.7.4] 主页面开启查重后，把队列里已解压成功的产物补送去匹配双表（blake3/sha256）。
+    /// 只更新队列「查重」列，不生成 重复.bat / 不追加说明列提醒；SaveRecord 按当前记录开关决定。
+    /// </summary>
+    public void EnqueueDupRecheck(string iid, string outputPath, bool saveRecord)
+    {
+        if (string.IsNullOrEmpty(outputPath)) return;
+        try
+        {
+            if (!_hashJobs.IsAddingCompleted)
+                _hashJobs.Add(new HashJob(iid, outputPath, saveRecord, DupCheck: true, RecheckOnly: true));
+        }
+        catch (Exception) { }
+    }
+
+    /// <summary>设置页「记录」用：当前记录库路径信息。</summary>
+    public string HashRecordSummary()
+    {
+        var store = HashRecords;
+        return $"解压记录 {store.Count} 条 ｜ {store.JsonPath}" + (store.DualFormat ? $" ｜ {store.BinPath}" : "");
+    }
 
     // ---- 拖入展开（对应 _expand_dropped）----
     // [v3.0.5+] 展开项携带完整 batch（同组跨目录分卷的全部成员），供 Processor 拼合
@@ -239,6 +435,7 @@ public class AppController
     {
         var result = new List<DropItem>();
         var strong = Settings.StrongMode;
+        var bottom = Settings.BottomMode;
         foreach (var item in paths)
         {
             var path = ArchiveSniff.CleanPathText(item);
@@ -252,9 +449,18 @@ public class AppController
                 result.Add(new DropItem(path, "archive", new List<string> { path }));
                 continue;
             }
+            // [v3.6.3+] 统一目录写法（去掉末尾分隔符、把 / 规整为 \），否则拖入路径带尾斜杠或正斜杠时
+            // 下面 dir == path 比较失败，会被误判成 into_parent，单文件外移 / 单包直铺命名就失效。
+            path = NormalizeDir(path);
 
             var skipExts = Settings.ExtractAndroid ? (IEnumerable<string>)Array.Empty<string>() : FileTypes.SkipByDefaultExts;
-            var found = ArchiveSniff.CollectFolderJobs(path, includeOthers: strong, skipExts: skipExts);
+            var found = ArchiveSniff.CollectFolderJobs(path, includeOthers: strong || bottom, skipExts: skipExts);
+            // [v3.6.0+] 到底模式且未开强转：只保留压缩包 / 伪装候选（apate 伪装、含压缩包签名的合并文件），
+            // 避免把文件夹里普通图片文本也全部入队；有 apate/restoreab 插件时伪装文件才能被静默解除。
+            if (bottom && !strong && found.Count > 0)
+            {
+                found = found.Where(f => ShouldQueueInBottomMode(f)).ToList();
+            }
             if (found.Count == 0)
             {
                 log?.Invoke($"文件夹里没有找到压缩包 -> {System.IO.Path.GetFileName(path)}");
@@ -262,47 +468,82 @@ public class AppController
             }
             var picked = ArchiveSniff.PickFirstVolumes(found);
 
-            var byDir = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-            foreach (var member in picked)
-            {
-                var dir = System.IO.Path.GetDirectoryName(member) ?? "";
-                if (!byDir.TryGetValue(dir, out var list)) byDir[dir] = list = new List<string>();
-                list.Add(member);
-            }
-            var modes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var members in byDir.Values)
-            {
-                var real = members.Where(m =>
-                    ArchiveSniff.IsProbablyArchive(m) || ArchiveSniff.HeaderIsArchive(m)).ToList();
-                if (real.Count == 1)
-                    modes[real[0]] = System.IO.Path.GetDirectoryName(real[0]) == path ? "into_root" : "into_parent";
-                foreach (var member in members)
-                    modes.TryAdd(member, "wrap");
-            }
-
-            // [v3.0.5+] 对每个代表卷，用 found 全集找它的完整跨目录组，作为 batch 附加
-            // [v3.0.6+] 跨目录分卷组：落点固定到拖入根（RootDir=path, mode=into_root），避免产物套在首卷子文件夹
+            // [v3.6.6+] 落点按「分卷组/包」而非一律拖入根：
+            //   1) 分卷组先经 VolumeDetect.FindVolumeGroup 按目录优先分组（同目录已完整不跨目录串组）；
+            //   2) 跨目录分卷组的落点 = 该组所有卷所在目录的最长公共父目录（如 分开\1+分开\2 → 分开），
+            //      不再固定回拖入根 path，避免互相覆盖或套出 样例压缩包\样例压缩包；
+            //   3) 同一落点目录只有一个包/分卷组时按拖入文件夹名整理（into_root / bottom_root），
+            //      同一落点有多个包时各自建同名文件夹（wrap），避免到底模式把多个包摊到一起互相覆盖。
             var batchFor = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             var rootFor = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+            var landFor = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var member in picked)
             {
                 var grp = VolumeDetect.FindVolumeGroup(member, found);
                 batchFor[member] = grp.Count > 0 ? grp : new List<string> { member };
-                bool crossDir = grp.Count > 1 &&
-                    grp.Select(g => System.IO.Path.GetDirectoryName(g)).Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1;
-                if (crossDir)
+                var lca = CommonAncestorDir(grp.Count > 0 ? grp : new List<string> { member }, path);
+                landFor[member] = lca ?? (System.IO.Path.GetDirectoryName(member) ?? path);
+            }
+            var tasksByLand = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var land in landFor.Values)
+                tasksByLand[land] = tasksByLand.GetValueOrDefault(land) + 1;
+
+            var modes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var member in picked)
+            {
+                var land = landFor[member];
+                bool singleTaskAtLand = tasksByLand[land] == 1 &&
+                    IsPathUnderDir(land, path);
+                if (singleTaskAtLand)
                 {
-                    // into_parent：摊入落点根 a 后停住，不用 into_root（后者会把唯一文件再提出一层、甚至删掉 a）
-                    rootFor[member] = path;
-                    modes[member] = "into_parent";
+                    rootFor[member] = land;
+                    modes[member] = bottom ? "bottom_root" : "into_root";
+                }
+                else
+                {
+                    modes[member] = "wrap";
                 }
             }
-            var tail = strong ? "（强转模式：非压缩文件也一并尝试）" : "";
+            var tail = bottom ? "（到底模式：解压到底，自动解除伪装）"
+                : strong ? "（强转模式：非压缩文件也一并尝试）" : "";
             log?.Invoke($"展开文件夹：{System.IO.Path.GetFileName(path)} → {picked.Count} 个待处理文件{tail}");
             foreach (var member in picked)
                 result.Add(new DropItem(member, modes[member], batchFor[member], rootFor.TryGetValue(member, out var rd) ? rd : null));
         }
         return result;
+    }
+
+    /// <summary>[v3.6.6+] 求一组文件所在目录在 boundary 内的最长公共父目录（分卷组落点）。</summary>
+    private static string CommonAncestorDir(List<string> files, string boundary)
+    {
+        var bound = NormalizeDir(boundary);
+        var dirs = files.Select(f => System.IO.Path.GetDirectoryName(f) ?? "").ToList();
+        if (dirs.Count == 0) return bound;
+        var current = NormalizeDir(dirs[0]);
+        while (true)
+        {
+            if (IsPathUnderDir(current, bound) && dirs.All(d => IsPathUnderDir(d, current)))
+                return current;
+            if (string.Equals(current, bound, StringComparison.OrdinalIgnoreCase)) return bound;
+            var parent = System.IO.Path.GetDirectoryName(current);
+            if (string.IsNullOrEmpty(parent)) return bound;
+            current = NormalizeDir(parent);
+        }
+    }
+
+    /// <summary>[v3.6.0+] 到底模式（未开强转）收集文件夹时保留的文件：压缩包 / 分卷 / apate 伪装 / 可能含压缩包的合并文件。</summary>
+    private static bool ShouldQueueInBottomMode(string file)
+    {
+        try
+        {
+            if (FileTypes.ArchiveExts.Contains(System.IO.Path.GetExtension(file).ToLowerInvariant())) return true;
+            if (VolumeDetect.SplitVolumeInfo(file) != null) return true;
+            if (ArchiveSniff.HeaderIsArchive(file)) return true;
+            if (ApateSniff.IsApateFile(file)) return true;
+            if (ArchiveSniff.MayContainArchive(file)) return true;
+        }
+        catch (Exception) { }
+        return false;
     }
 
     // [v3.4.0+] 一个待后台预检的分卷组（同组多卷共用一行、一次校验）
@@ -312,6 +553,9 @@ public class AppController
     public int AddPaths(IEnumerable<string> paths)
     {
         var list = paths.Select(ArchiveSniff.CleanPathText).ToList();
+        // [v3.6.0+] 记录名字含括号的拖入文件夹：批次内成功解压后把文件夹名里的括号段删掉
+        foreach (var item in list)
+            if (Directory.Exists(item)) RegisterStripFolderCandidate(item);
         if (list.Count > 0 && Settings.Data.TryGetValue("plugin_enable", out var pe) && pe is true)
             EnsureModDir();
 
@@ -388,6 +632,7 @@ public class AppController
                     // 清除已完成行由 UI 层处理；这里只记录
                     cleared = true;
                 }
+                if (!string.IsNullOrEmpty(drop.RootDir)) RegisterStripFolderCandidate(drop.RootDir);
 
                 _activePaths.Add(key);
                 if (group != null) _volumeGroups[group] = System.IO.Path.GetFileName(path);
@@ -576,8 +821,51 @@ public class AppController
             UiQueue.Enqueue(new UiMessage.Busy(true));
             try
             {
-                var report = Processor.ProcessOne(item.Path, item.Batch, placeMode: item.Mode, extractRoot: item.RootDir);
+                var report = Settings.BottomMode
+                    ? BottomRunner.Process(item.Path, item.Batch, placeMode: item.Mode, extractRoot: item.RootDir)
+                    : Processor.ProcessOne(item.Path, item.Batch, placeMode: item.Mode, extractRoot: item.RootDir);
+                // [v3.7.0+] 解压成功且开启记录：先做「文件夹名 + 内部文件名」名字配对即时提醒；
+                // 同时交给独立线程按「哈希 + 名字」比对本软件解压记录缓存（查明确重复后再补提醒）。
+                // [v3.7.1+] 主界面「查重」开关：解压成功后额外在线程里用最终解压文件的名字 + 哈希值
+                // 匹配解压记录（是否解压过），结果写队列「查重」列；开关关闭时不查重也不提醒/不生成重复.bat。
+                bool enqueueHash = false;
+                bool recordOn = false, dupCheckOn = false;
+                string? hashOutput = null;
+                if (report.Status == "success" && !string.IsNullOrEmpty(report.OutputPath))
+                {
+                    recordOn = Settings.HashRecordEnabled;
+                    dupCheckOn = Settings.QueueDupCheckEnabled;
+                    if (dupCheckOn)
+                    {
+                        try
+                        {
+                            var hint = GetNameIndex().FindHint(report.OutputPath, Settings.DupNameThreshold);
+                            if (!string.IsNullOrEmpty(hint))
+                            {
+                                report.Detail = string.IsNullOrEmpty(report.Detail) ? hint : report.Detail + "；" + hint;
+                                UiQueue.Enqueue(new UiMessage.Log("  · " + hint));
+                            }
+                        }
+                        catch (Exception) { }
+                    }
+                    if (recordOn || dupCheckOn)
+                    {
+                        enqueueHash = true;
+                        hashOutput = report.OutputPath;
+                    }
+                }
+                // [v3.7.4] 先把 Done 入队再派哈希任务：保证 UI 先看到「成功」再收 QueueHint/QueueDupResult，
+                // 避免后台线程瞬间算完导致说明列提醒被 Done 覆盖（FIFO 顺序）。
                 UiQueue.Enqueue(new UiMessage.Done(item.Iid, report));
+                if (enqueueHash && hashOutput != null)
+                {
+                    try
+                    {
+                        if (!_hashJobs.IsAddingCompleted)
+                            _hashJobs.Add(new HashJob(item.Iid, hashOutput, recordOn, dupCheckOn));
+                    }
+                    catch (Exception) { }
+                }
             }
             catch (Exception ex)
             {
@@ -607,6 +895,7 @@ public class AppController
             _refreshFolders.Add(System.IO.Path.GetDirectoryName(report.Path) ?? "");
             if (AutoRefreshMode() == 1)
                 ShellInterop.RefreshExplorer(System.IO.Path.GetDirectoryName(report.Path));
+            MarkStripFolderSuccess(report.Path, report.OutputPath);
         }
         if (RowInfo.TryGetValue(iid, out var info))
         {
@@ -661,6 +950,8 @@ public class AppController
 
     private void FinishBatch()
     {
+        // [v3.6.0+] 批次结束：把成功过的含括号拖入文件夹改名去掉括号（需先于批次结束回调，保证队列路径已同步）
+        TryStripBracketFolders();
         // [v3.2.5+] 旧实现 `var counts = _batchCounts;` 是引用别名（同一字典），
         // 紧接着清零 _batchCounts 把 counts 也清成全 0 → success/failed/mixed 判定永远走 failed，
         // 表现就是「成功后悬浮球仍红叉/标题栏仍红」。改为快照拷贝，清零后判定读的是本批真实计数。
@@ -684,6 +975,138 @@ public class AppController
         else result = "mixed";
 
         BatchFinished?.Invoke(result);
+    }
+
+    // ---- [v3.6.0+] 文件夹名去掉括号（成功解压后删除文件夹名里的 () 段） ----
+
+    private static string NormalizeDir(string dir)
+    {
+        try
+        {
+            return System.IO.Path.GetFullPath(dir).TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+        }
+        catch (Exception)
+        {
+            return dir.TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+        }
+    }
+
+    private static bool IsPathUnderDir(string? path, string dir)
+    {
+        if (string.IsNullOrEmpty(path)) return false;
+        string full;
+        try { full = System.IO.Path.GetFullPath(path); }
+        catch (Exception) { return false; }
+        var root = NormalizeDir(dir);
+        if (string.Equals(full, root, StringComparison.OrdinalIgnoreCase)) return true;
+        return full.StartsWith(root + System.IO.Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+            || full.StartsWith(root + System.IO.Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string RebasePath(string path, string oldDir, string newDir)
+    {
+        var root = NormalizeDir(oldDir);
+        var full = System.IO.Path.GetFullPath(path);
+        if (string.Equals(full, root, StringComparison.OrdinalIgnoreCase)) return newDir;
+        if (full.StartsWith(root + System.IO.Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            return System.IO.Path.Combine(newDir, full[(root.Length + 1)..]);
+        if (full.StartsWith(root + System.IO.Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            return System.IO.Path.Combine(newDir, full[(root.Length + 1)..]);
+        return path;
+    }
+
+    private void RegisterStripFolderCandidate(string dir)
+    {
+        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+        string full;
+        try { full = NormalizeDir(dir); }
+        catch (Exception) { return; }
+        var name = System.IO.Path.GetFileName(full);
+        if (name.Length == 0) return;
+        var stripped = FileOps.StripPasswordBrackets(name);
+        if (stripped.Length == 0 || string.Equals(stripped, name, StringComparison.Ordinal)) return;
+        lock (_stripLock) _stripFolderCandidates.Add(full);
+    }
+
+    private void MarkStripFolderSuccess(string? sourcePath, string? outputPath)
+    {
+        lock (_stripLock)
+        {
+            if (_stripFolderCandidates.Count == 0) return;
+            foreach (var dir in _stripFolderCandidates)
+            {
+                if (IsPathUnderDir(sourcePath, dir) || IsPathUnderDir(outputPath, dir))
+                    _stripFolderSuccess.Add(dir);
+            }
+        }
+    }
+
+    private void TryStripBracketFolders()
+    {
+        List<string> candidates;
+        HashSet<string> success;
+        lock (_stripLock)
+        {
+            if (_stripFolderCandidates.Count == 0) return;
+            candidates = _stripFolderCandidates.ToList();
+            success = new HashSet<string>(_stripFolderSuccess, StringComparer.OrdinalIgnoreCase);
+            _stripFolderCandidates.Clear();
+            _stripFolderSuccess.Clear();
+        }
+
+        foreach (var dirRaw in candidates)
+        {
+            if (!success.Contains(dirRaw)) continue;
+            var dir = NormalizeDir(dirRaw);
+            if (!Directory.Exists(dir)) continue;
+
+            // 还有其它队列项位于该文件夹下时不急着改（通常此时已无，留作保险）
+            bool active;
+            lock (_queueLock) active = _activePaths.Any(k => IsPathUnderDir(k, dir));
+            if (active) continue;
+
+            var name = System.IO.Path.GetFileName(dir);
+            var stripped = FileOps.StripPasswordBrackets(name);
+            if (stripped.Length == 0 || string.Equals(stripped, name, StringComparison.Ordinal)) continue;
+            var parent = System.IO.Path.GetDirectoryName(dir) ?? "";
+            if (parent.Length == 0) continue;
+            var target = System.IO.Path.Combine(parent, stripped);
+            if (File.Exists(target) || Directory.Exists(target))
+            {
+                UiQueue.Enqueue(new UiMessage.Log($"  · 文件夹名去掉括号跳过：{name}（已存在同名 {stripped}）"));
+                continue;
+            }
+            try
+            {
+                Directory.Move(dir, target);
+                UiQueue.Enqueue(new UiMessage.Log($"  · 已识别并删除文件夹名中的括号：{name} → {stripped}"));
+                UpdateRowsAfterFolderRename(dir, target);
+            }
+            catch (Exception ex)
+            {
+                UiQueue.Enqueue(new UiMessage.Log($"  ! 文件夹名去掉括号失败：{name}（{ex.Message}）"));
+            }
+        }
+    }
+
+    private void UpdateRowsAfterFolderRename(string oldDir, string newDir)
+    {
+        foreach (var (iid, info) in RowInfo)
+        {
+            string? newSrc = null, newOutput = null;
+            if (!string.IsNullOrEmpty(info.Src) && IsPathUnderDir(info.Src, oldDir))
+            {
+                newSrc = RebasePath(info.Src, oldDir, newDir);
+                info.Src = newSrc;
+            }
+            if (!string.IsNullOrEmpty(info.Output) && IsPathUnderDir(info.Output, oldDir))
+            {
+                newOutput = RebasePath(info.Output, oldDir, newDir);
+                info.Output = newOutput;
+            }
+            if (newSrc != null || newOutput != null)
+                UiQueue.Enqueue(new UiMessage.QueuePathUpdated(iid, newSrc, newOutput));
+        }
     }
 
     // ---- restoreab 规则联动 ----

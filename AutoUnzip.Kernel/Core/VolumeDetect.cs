@@ -32,9 +32,58 @@ public static class VolumeDetect
         return info.Value.stem.ToLowerInvariant() + "|" + info.Value.number.Length;
     }
 
+    /// <summary>判断同一目录内的一组分卷文件是否自成完整组（供分组/预检复用）。</summary>
+    public static bool IsCompleteDirectoryGroup(IEnumerable<string> paths)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var p in paths)
+        {
+            var info = SplitVolumeInfo(p);
+            if (info != null) map.TryAdd(info.Value.number, p);
+        }
+        return IsSelfContainedGroup(map);
+    }
+
+    /// <summary>规范化目录写法，用于同目录判断。</summary>
+    private static string NormalizeDir(string? dir)
+    {
+        if (string.IsNullOrEmpty(dir)) return "";
+        try
+        {
+            return Path.GetFullPath(dir!)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                .ToLowerInvariant();
+        }
+        catch (Exception)
+        {
+            return dir!.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                .ToLowerInvariant();
+        }
+    }
+
+    /// <summary>
+    /// 判断同一目录内的一组编号是否自成完整分卷组：编号连续、从最小号起、最大号等于成员数，
+    /// 且首卷的文件头是有效压缩包。这样 正常\(001,002) 与 分开\1\(001)+分开\2\(002) 不会被串成一组。
+    /// </summary>
+    private static bool IsSelfContainedGroup(Dictionary<string, string> local)
+    {
+        if (local.Count < 2) return false;
+        var nums = local.Keys.Select(int.Parse).OrderBy(n => n).ToList();
+        int min = nums[0];
+        if (min > 1) return false;
+        if (nums[^1] - min + 1 != nums.Count) return false;
+        for (int i = 1; i < nums.Count; i++)
+            if (nums[i] != nums[i - 1] + 1) return false;
+        try { return ArchiveSniff.HeaderIsArchive(local.Values.First()); }
+        catch (Exception) { return false; }
+    }
+
     /// <summary>找出 path 所在的分卷组（至少 2 个不同编号），按编号排序返回。</summary>
-    /// [v3.0.5+] 支持跨子文件夹：batchPaths 里同 stem + 同位宽的分卷（不论目录）都算同组；
-    /// 同目录扫描行为保持不变。伪装名（如 2.7z.003.jpg）由 SplitVolumeInfo 解析出 stem=2.7z/num=003 即可命中。
+    /// [v3.0.5+] 支持跨子文件夹：同 stem + 同位宽的分卷（不论目录）都算同组；
+    /// [v3.6.6+] 目录优先：同一目录内已构成完整连续分卷组时不再与其它目录同名分卷串组，
+    ///   避免「正常\(001,002)」与「分开\1\(001)+分开\2\(002)」互相污染；
+    ///   只有目录内分卷不完整时，才在其它「不完整目录组」里按编号补全（仍支持真正跨目录分卷）。
+    ///   伪装名（如 2.7z.003.jpg）由 SplitVolumeInfo 解析出 stem=2.7z/num=003 即可命中。
     public static List<string> FindVolumeGroup(string path, IEnumerable<string>? batchPaths = null)
     {
         var info = SplitVolumeInfo(path);
@@ -42,8 +91,8 @@ public static class VolumeDetect
         var stem = info.Value.stem;
         var number = info.Value.number;
         var width = number.Length;
+        var pathDir = NormalizeDir(System.IO.Path.GetDirectoryName(path));
 
-        var members = new Dictionary<string, string>(StringComparer.Ordinal) { [number] = path };
         var pool = new List<string>();
         try
         {
@@ -56,18 +105,40 @@ public static class VolumeDetect
             foreach (var item in batchPaths)
             {
                 var p = ArchiveSniff.CleanPathText(item);
-                if (File.Exists(p)) pool.Add(p);   // [v3.0.5+] 不再限制同目录
+                if (File.Exists(p)) pool.Add(p);
             }
 
+        // 按目录组织候选：dir -> (number -> path)
+        var byDir = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         foreach (var candidate in pool)
         {
             var other = SplitVolumeInfo(candidate);
             if (other == null) continue;
             if (!string.Equals(other.Value.stem, stem, StringComparison.OrdinalIgnoreCase)) continue;
             if (other.Value.number.Length != width) continue;
-            if (other.Value.number == number) continue;
-            members.TryAdd(other.Value.number, candidate);   // 同编号只取第一个（跨目录时以先到的为准）
+            var dir = NormalizeDir(System.IO.Path.GetDirectoryName(candidate));
+            if (!byDir.TryGetValue(dir, out var local)) byDir[dir] = local = new Dictionary<string, string>(StringComparer.Ordinal);
+            local.TryAdd(other.Value.number, candidate);
         }
+        if (!byDir.TryGetValue(pathDir, out var ownDir)) ownDir = new Dictionary<string, string>(StringComparer.Ordinal);
+        ownDir.TryAdd(number, path);
+
+        // 1) path 所在目录自身已完整：直接返回，绝不跨目录串组
+        if (IsSelfContainedGroup(ownDir))
+            return ownDir.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => kv.Value).ToList();
+
+        // 2) 目录内不完整：排除其它「已自成完整组」的目录，避免把两套完整分卷混拼
+        var incomplete = new List<Dictionary<string, string>>();
+        foreach (var kv in byDir)
+        {
+            if (kv.Key == pathDir) continue;
+            if (!IsSelfContainedGroup(kv.Value)) incomplete.Add(kv.Value);
+        }
+        // 先放 path 所在目录的卷（同编号冲突时以 path 所在目录优先），再补其它不完整目录
+        var members = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var local in new[] { ownDir }.Concat(incomplete))
+            foreach (var kv in local)
+                members.TryAdd(kv.Key, kv.Value);
 
         if (members.Count < 2) return new List<string>();
         return members.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => kv.Value).ToList();

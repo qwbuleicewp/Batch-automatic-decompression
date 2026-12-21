@@ -6,10 +6,15 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>AutoUnzip.Kernel</RootNamespace>
     <AssemblyName>AutoUnzip.Kernel</AssemblyName>
-    <Version>3.5.0</Version>
+    <Version>3.7.5</Version>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
   </PropertyGroup>
+
+  <!-- [v3.7.2+] Everything 官方 SDK：嵌入资源，运行时释放到数据目录，无需外部 es.exe -->
+  <ItemGroup>
+    <EmbeddedResource Include="Everything64.dll" LogicalName="AutoUnzip.Kernel.Everything64.dll" />
+  </ItemGroup>
 
 </Project>

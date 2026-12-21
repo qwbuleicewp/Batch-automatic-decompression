@@ -222,25 +222,41 @@ public static class PasswordRules
         return result;
     }
 
-    /// <summary>从文件名及父文件夹名里提取密码：() / （）里的内容。</summary>
+    /// <summary>
+    /// 默认规则：从文件名及父文件夹名里提取括号密码。
+    /// [v3.6.0+] 覆盖共 6 种情形（括号紧邻名字开头/结尾）：
+    ///   ① 结尾 ()  ② 结尾 （）  ③ 结尾 (）  ④ 结尾 （)  （中英文四种组合，开头/结尾均识别）
+    ///   ⑤ 结尾只有前半括号，如 xxx(密码         ⑥ 开头只有后半括号，如 密码)xxx
+    /// 另外保留原有通用提取（名字中间成对括号 / 未闭合前半括号），结果按原逻辑从后往前排列。
+    /// </summary>
     public static List<string> ExtractNamePasswords(string path)
     {
         var found = new List<string>();
         var name = System.IO.Path.GetFileName(path);
         var parentName = System.IO.Path.GetFileName(System.IO.Path.GetDirectoryName(path)) ?? "";
 
+        void AddValue(string raw)
+        {
+            var val = raw.Trim();
+            if (val.Length > 0 && val.Length <= 64 && !found.Contains(val)) found.Add(val);
+        }
+
         void FromText(string text)
         {
+            if (string.IsNullOrEmpty(text)) return;
+            // 成对括号：中文 (（) 英文 () 及两种混用共 4 种组合，名字任意位置（含开头/结尾）
             foreach (Match m in Regex.Matches(text, @"[（(]([^（）()]{1,64})[）)]"))
-            {
-                var val = m.Groups[1].Value.Trim();
-                if (val.Length > 0 && !found.Contains(val)) found.Add(val);
-            }
+                AddValue(m.Groups[1].Value);
+            // 只有前半括号：xxx(密码 / xxx（密码，到扩展名点号或结尾为止
             foreach (Match m in Regex.Matches(text, @"[（(]([^（）()]{1,64})"))
             {
-                var val = m.Groups[1].Value.Split('.')[0].Trim();
-                if (val.Length > 0 && !found.Contains(val)) found.Add(val);
+                var val = m.Groups[1].Value.Split('.')[0];
+                AddValue(val);
             }
+            // [v3.6.0+] 第 6 种：开头只有后半括号，如 密码)xxx / 密码）xxx
+            var headClose = Regex.Match(text, @"^([^（）()]{1,64})[）)]");
+            if (headClose.Success)
+                AddValue(headClose.Groups[1].Value.Split('.')[0]);
         }
 
         FromText(name);
@@ -250,30 +266,47 @@ public static class PasswordRules
     }
 
     /// <summary>
-    /// 候选密码顺序（[v3.3.0+] 按任务二/三 + 用户补充例子重排）：
-    ///   优先规则命中(按规则文件从上到下) → 无密码 → 密码组(1~20)。
-    /// [v3.2.7 旧实现]：空密码 → 优先规则 → 上次成功/记住成功 → 密码组，即空密码总在第一位、
-    ///   规则命中排在空密码之后；本次改为规则命中排最前，空密码退到规则之后。
-    /// 勾选「优先尝试上一次解压的密码」后，密码组的起点改为「上一次成功的密码」在组中的位置，
-    ///   从它开始按 1~20 顺序往后试、到末尾绕回开头（如上次成功 7 → 7→8→…→20→1→…→6）。
+    /// 候选密码顺序：
+    /// [v3.6.0+] 开启使用次数优化（usageCounts != null）时：
+    ///   优先规则命中 → 无密码 → 上次密码 → 其余密码按成功使用次数从多到少（次数相同按密码本原顺序）。
+    ///   规则命中密码、上次密码、空密码不参与后面的次数排序（去重）。
+    /// 未开启优化时保持旧逻辑：
+    ///   优先规则命中 → 无密码 →（勾选上次优先时以上次成功密码为起点循环）→ 密码组 1~20。
     /// </summary>
-    /// <param name="passwords">密码组（passwords.txt，按文件顺序 1~20）。</param>
-    /// <param name="known">已记住的成功密码（最近在前）；仅 lastSuccessFirst 时取第一项作为「上次成功密码」定位起点。</param>
-    /// <param name="priority">优先规则命中的密码（已按规则文件顺序），通常还会 Concat 文件名括号提取密码。</param>
-    /// <param name="lastSuccessFirst">[v3.3.0+] 勾选「优先尝试上一次解压的密码」时置 true：密码组以上次成功密码为起点循环。</param>
+    /// <param name="passwords">密码组（passwords.txt，按文件顺序）。</param>
+    /// <param name="known">已记住的成功密码（最近在前）；第一项即「上一次成功的密码」。</param>
+    /// <param name="priority">规则命中密码（优先规则 + 默认括号规则，已按顺序），排在最前。</param>
+    /// <param name="lastSuccessFirst">未开启次数优化时：勾选「优先尝试上一次解压的密码」。</param>
+    /// <param name="usageCounts">[v3.6.0+] 开启次数优化时传入 密码→成功使用次数；为 null 表示未开启。</param>
     public static List<string> BuildCandidates(IEnumerable<string> passwords, IEnumerable<string> known,
-        IEnumerable<string>? priority = null, bool lastSuccessFirst = false)
+        IEnumerable<string>? priority = null, bool lastSuccessFirst = false,
+        IReadOnlyDictionary<string, int>? usageCounts = null)
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var ordered = new List<string>();
-        // 1) 优先规则命中（保序，规则文件从上到下）；文件名括号提取密码由调用方 Concat 在此之后
+        // 1) 规则命中（优先规则按文件顺序，其后默认括号规则）
         foreach (var item in priority ?? Array.Empty<string>())
             AddIfNew(item, seen, ordered);
         // 2) 无密码（空串）显式排在第二位；用单独插入而非 AddIfNew（后者会跳过空串）
         if (!seen.Contains("")) { seen.Add(""); ordered.Add(""); }
-        // 3) 密码组：默认 1~20 原序；勾选时以上次成功密码为起点，往后循环（末尾绕回头）
         var group = passwords.ToList();
         var last = known.FirstOrDefault(k => !string.IsNullOrEmpty(k)) ?? "";
+
+        if (usageCounts != null)
+        {
+            // 3) 上次密码固定排在无密码之后（已在规则里则不重复）
+            if (last.Length > 0) AddIfNew(last, seen, ordered);
+            // 4) 其余密码按记录的成功使用次数降序；次数相同保持密码本原顺序（OrderByDescending 为稳定排序）
+            var sorted = group
+                .Select((pwd, index) => (pwd, index, count: usageCounts.TryGetValue(pwd, out var c) ? c : 0))
+                .OrderByDescending(x => x.count)
+                .ThenBy(x => x.index);
+            foreach (var (pwd, _, _) in sorted)
+                AddIfNew(pwd, seen, ordered);
+            return ordered;
+        }
+
+        // 旧逻辑：默认 1~20 原序；勾选时以上次成功密码为起点，往后循环（末尾绕回头）
         var start = lastSuccessFirst && last.Length > 0 ? group.IndexOf(last) : -1;
         if (start >= 0)
         {

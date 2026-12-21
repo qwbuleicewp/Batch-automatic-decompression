@@ -16,6 +16,8 @@ public class SettingsStore
         "# 与 passwords.txt 一样独立存放在程序目录，更新/重置 settings.json 不会丢失；可在「设置 → 过滤」中增删。\n";
 
     private readonly object _filterLock = new();
+    private readonly object _usageLock = new();
+    private readonly object _saveLock = new();
 
     public string Dir { get; }
     public string Path { get; }
@@ -69,6 +71,8 @@ public class SettingsStore
         // 已保存的 known_passwords / filter_hashes 每次启动都被清空。先统一还原为 List<object>。
         Data["known_passwords"] = AsObjectList(Data["known_passwords"]);
         Data["filter_hashes"] = AsObjectList(Data["filter_hashes"]);
+        // [v3.7.0+] 排查文件夹列表（新文件名字配对）
+        Data["dup_check_folders"] = AsObjectList(Data.TryGetValue("dup_check_folders", out var dcf) ? dcf : null);
 
         // [v3.0.7+] 记住的成功密码去重（保序、去空），避免 settings.json 历史重复项越积越多
         var seenPasswords = new HashSet<string>(StringComparer.Ordinal);
@@ -82,6 +86,9 @@ public class SettingsStore
             cleanPasswords.Add(item!);
         }
         Data["known_passwords"] = cleanPasswords;
+
+        // [v3.6.0+] 密码使用次数：归一化为「密码 → 正整数次数」，丢弃空键/非法值
+        Data["password_usage"] = NormalizeUsage(Data.TryGetValue("password_usage", out var usageRaw) ? usageRaw : null);
 
         // [v3.4.1+] 修复过滤哈希被重置的根因：
         // v3.2.1 起 Normalize 已经把 JSON 对象转成 Dictionary<string, object?>，但旧去重逻辑只认
@@ -308,16 +315,19 @@ public class SettingsStore
     // ---- 写 ----
     public void Save()
     {
-        try
+        lock (_saveLock)
         {
-            Directory.CreateDirectory(Dir);
-            var tmp = Path + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(Data, WriteOpts), new System.Text.UTF8Encoding(false));
-            File.Move(tmp, Path, overwrite: true);
-        }
-        catch (Exception)
-        {
-            // 静默忽略
+            try
+            {
+                Directory.CreateDirectory(Dir);
+                var tmp = Path + ".tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(Data, WriteOpts), new System.Text.UTF8Encoding(false));
+                File.Move(tmp, Path, overwrite: true);
+            }
+            catch (Exception)
+            {
+                // 静默忽略
+            }
         }
     }
 
@@ -337,6 +347,10 @@ public class SettingsStore
 
     // ---- 便捷属性 ----
     public bool StrongMode => GetBool("strong_mode");
+    // [v3.6.0+] 直接解压到底模式
+    public bool BottomMode => GetBool("bottom_mode");
+    // [v3.6.0+] 是否启用密码使用次数优化（默认开）
+    public bool PasswordUsageEnabled => GetBool("password_usage_count", true);
     public bool RecycleBin => GetBool("recycle_bin", true);
     public bool Overwrite => GetBool("overwrite", true);
     public bool KeepOnWarning => GetBool("keep_on_warning", true);
@@ -347,6 +361,77 @@ public class SettingsStore
     public bool LongNameRule => GetBool("long_name_rule", true);
     public bool FilterDelete => GetBool("filter_delete");
     public int LogMode => ClampLogMode(Data["log_mode"]);
+
+    // ---- [v3.7.0+] 解压哈希记录 / Krokiet 查重设置 ----
+    /// <summary>解压成功后是否记录哈希并查重提醒（默认开）。</summary>
+    public bool HashRecordEnabled => GetBool("hash_record_enable", true);
+    /// <summary>是否同时保存 .json + Krokiet 同构 .bin 双格式（默认开）。</summary>
+    public bool HashRecordDualFormat => GetBool("hash_record_dual_format", true);
+    /// <summary>解压记录存放目录：设置留空 = 程序数据目录。</summary>
+    public string RecordDirectory
+    {
+        get
+        {
+            var raw = GetStr("hash_record_dir", "").Trim();
+            if (raw.Length == 0) return Dir;
+            return System.IO.Path.IsPathRooted(raw) ? raw : System.IO.Path.Combine(Dir, raw);
+        }
+    }
+    public int DupNameThreshold => DupReminder.ParseThreshold(Data.TryGetValue("dup_name_threshold", out var v) ? v : null);
+    public bool BuiltinDupDeleted => GetBool("dup_builtin_deleted", false);
+    public string EverythingEsPath => GetStr("everything_es_path", "").Trim();
+    /// <summary>[v3.7.2+] 查明确重复时在解压文件夹生成 重复.bat（可选，默认关；改用插件页点击跳转）。</summary>
+    public bool DupJumpBatEnabled => GetBool("dup_jump_bat_enable", false);
+
+    /// <summary>
+    /// [v3.7.1+] 主界面「查重」开关：解压成功后在后台线程用最终解压文件的名字 + 哈希值
+    /// 匹配解压记录（是否解压过），结果显示在队列「查重」列。
+    /// 未显式保存过时默认跟随「保存」页的记录开关（hash_record_enable）：
+    /// 记录开 → 默认开；记录关 → 默认关。用户点过按钮后写入 queue_dup_check_enable 持久化，
+    /// 与其余常规设置一起存在 settings.json，更新软件不会丢失。
+    /// [v3.7.3] 哈希记录总开关关闭时一律按关闭处理（主界面按钮与队列查重列随总开关隐藏）。
+    /// </summary>
+    public bool QueueDupCheckEnabled
+    {
+        get
+        {
+            if (!HashRecordEnabled) return false;
+            if (Data.TryGetValue("queue_dup_check_enable", out var v) && v is bool b) return b;
+            return true;
+        }
+    }
+
+    public void SetQueueDupCheckEnabled(bool enabled)
+    {
+        Data["queue_dup_check_enable"] = enabled;
+        Save();
+    }
+
+    public List<string> DupCheckFolders
+    {
+        get
+        {
+            var result = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in AsObjectList(Data.TryGetValue("dup_check_folders", out var v) ? v : null))
+            {
+                var s = item?.ToString() ?? "";
+                if (s.Trim().Length == 0) continue;
+                if (seen.Add(s.Trim())) result.Add(s.Trim());
+            }
+            return result;
+        }
+    }
+
+    public void SetDupCheckFolders(IEnumerable<string> folders)
+    {
+        var list = folders.Select(f => f?.Trim() ?? "")
+            .Where(f => f.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Cast<object>().ToList();
+        Data["dup_check_folders"] = list;
+        Save();
+    }
 
     public List<string> FilterHashes
     {
@@ -493,6 +578,91 @@ public class SettingsStore
         if (known.Count > 30) known = known.Take(30).ToList();
         Data["known_passwords"] = known.Cast<object>().ToList();
         Save();
+    }
+
+    // ---- [v3.6.0+] 密码使用次数记录 ----
+
+    private static int ParseUsageCount(object? value)
+    {
+        if (value == null) return 0;
+        if (value is int i) return Math.Max(0, i);
+        if (value is long l) return l > int.MaxValue ? int.MaxValue : (int)Math.Max(0, l);
+        if (value is JsonElement je)
+        {
+            if (je.ValueKind == JsonValueKind.Number && je.TryGetInt32(out var n)) return Math.Max(0, n);
+            if (je.ValueKind == JsonValueKind.String && int.TryParse(je.GetString(), out var s)) return Math.Max(0, s);
+            return 0;
+        }
+        return int.TryParse(value.ToString(), out var parsed) ? Math.Max(0, parsed) : 0;
+    }
+
+    private static Dictionary<string, object?> NormalizeUsage(object? raw)
+    {
+        var result = new Dictionary<string, object?>(StringComparer.Ordinal);
+        if (raw is Dictionary<string, object?> dict)
+        {
+            foreach (var (key, val) in dict)
+            {
+                if (string.IsNullOrEmpty(key)) continue;
+                var count = ParseUsageCount(val);
+                if (count > 0) result[key] = count;
+            }
+        }
+        else if (raw is JsonElement je && je.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in je.EnumerateObject())
+            {
+                if (string.IsNullOrEmpty(prop.Name)) continue;
+                var count = ParseUsageCount(prop.Value);
+                if (count > 0) result[prop.Name] = count;
+            }
+        }
+        return result;
+    }
+
+    /// <summary>[v3.6.0+] 当前记录的密码使用次数快照（密码 → 成功解压次数）。</summary>
+    public Dictionary<string, int> GetPasswordUsage()
+    {
+        lock (_usageLock)
+        {
+            var result = new Dictionary<string, int>(StringComparer.Ordinal);
+            var normalized = NormalizeUsage(Data.TryGetValue("password_usage", out var raw) ? raw : null);
+            foreach (var (key, val) in normalized) result[key] = ParseUsageCount(val);
+            return result;
+        }
+    }
+
+    /// <summary>[v3.6.0+] 某密码已记录的成功使用次数（未记录返回 0）。</summary>
+    public int GetPasswordUsageCount(string password)
+    {
+        if (string.IsNullOrEmpty(password)) return 0;
+        lock (_usageLock)
+        {
+            var normalized = NormalizeUsage(Data.TryGetValue("password_usage", out var raw) ? raw : null);
+            return normalized.TryGetValue(password, out var val) ? ParseUsageCount(val) : 0;
+        }
+    }
+
+    /// <summary>[v3.6.0+] 密码成功解压后：记住上次密码，并在开启次数统计时把该密码使用次数 +1（一次保存）。</summary>
+    public void RecordPasswordSuccess(string password)
+    {
+        if (string.IsNullOrEmpty(password)) return;
+        lock (_usageLock)
+        {
+            var known = KnownPasswords.Where(p => p != password).ToList();
+            known.Insert(0, password);
+            if (known.Count > 30) known = known.Take(30).ToList();
+            Data["known_passwords"] = known.Cast<object>().ToList();
+
+            if (PasswordUsageEnabled)
+            {
+                var usage = NormalizeUsage(Data.TryGetValue("password_usage", out var raw) ? raw : null);
+                var count = usage.TryGetValue(password, out var existing) ? ParseUsageCount(existing) : 0;
+                usage[password] = count + 1;
+                Data["password_usage"] = usage;
+            }
+            Save();
+        }
     }
 
     public bool AppendPasswordFile(string password)

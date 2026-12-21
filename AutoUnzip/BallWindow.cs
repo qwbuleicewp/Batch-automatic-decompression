@@ -96,6 +96,14 @@ public class BallWindow : Window
         InvalidateVisual();
     }
 
+    // [v3.6.7+] 到底模式开关变化时只重绘待机表情，不改动当前状态
+    // （busy 转圈、绿√/黄！/红× 结果图标都不受影响）。
+    public void RefreshFace()
+    {
+        if (Dispatcher.CheckAccess()) InvalidateVisual();
+        else Dispatcher.BeginInvoke(new Action(InvalidateVisual));
+    }
+
     private void StartSpin()
     {
         if (_spinTimer != null) return;
@@ -137,7 +145,8 @@ public class BallWindow : Window
             "success" => Check,
             "failed" => Cross,
             "mixed" => Bang,
-            _ => Face,
+            // [v3.6.7+] 旧实现待机固定画 Face = (∧_∧)；开启到底模式改画有干劲的笑脸 FaceBottom = (>‿<)。
+            _ => _main.Controller.Settings.BottomMode ? FaceBottom : Face,
         };
         DrawPixels(dc, pattern, fg, size, Math.Max(3, size / 12));
     }
@@ -287,6 +296,15 @@ public class BallWindow : Window
             _main.Controller.Settings.Data["strong_mode"] = strongItem.IsChecked;
             _main.Controller.Settings.Save();
         };
+        // [v3.6.0+] 直接解压到底模式
+        var bottomItem = new MenuItem { Header = "到底模式", IsCheckable = true, IsChecked = _main.Controller.Settings.BottomMode };
+        bottomItem.Click += (_, _) =>
+        {
+            _main.Controller.Settings.Data["bottom_mode"] = bottomItem.IsChecked;
+            _main.Controller.Settings.Save();
+            // [v3.6.7+] 切换后立即更新待机像素脸
+            RefreshFace();
+        };
         var minItem = new MenuItem { Header = "最小化" };
         minItem.Click += (_, _) => { _main.ExitBallFromBall(); _main.WindowState = WindowState.Minimized; };
         var closeItem = new MenuItem { Header = "关闭" };
@@ -294,6 +312,7 @@ public class BallWindow : Window
         menu.Items.Add(ballItem);
         menu.Items.Add(settingsItem);
         menu.Items.Add(strongItem);
+        menu.Items.Add(bottomItem);
         menu.Items.Add(new Separator());
         menu.Items.Add(minItem);
         menu.Items.Add(closeItem);
@@ -310,8 +329,15 @@ public class BallWindow : Window
         [")"] = new[] { "##.", "..#", "..#", "..#", "..#", "..#", "##." },
         ["∧"] = new[] { "...", "...", ".#.", "#.#", "...", "...", "..." },
         ["_"] = new[] { "...", "...", "...", "...", "...", "###", "..." },
+        // [v3.6.7+] 到底模式「有干劲的笑脸」(>‿<) 的像素字形；sp 为 1 列间隔，避免眼睛与括号粘连
+        ["sp"] = new[] { ".", ".", ".", ".", ".", ".", "." },
+        ["gt"] = new[] { "#..", ".#.", "..#", ".#.", "#..", "...", "..." },
+        ["lt"] = new[] { "..#", ".#.", "#..", ".#.", "..#", "...", "..." },
+        ["smile"] = new[] { "...", "...", "...", "...", "...", ".#.", "#.#" },
     };
     private static readonly string[] Face = Compose("(", "∧", "_", "∧", ")");
+    // [v3.6.7+] 正常模式 = (∧_∧) 保持不变；到底模式开启 = (>‿<) 有干劲的笑脸
+    private static readonly string[] FaceBottom = Compose("(", "sp", "gt", "sp", "smile", "sp", "lt", "sp", ")");
     private static readonly string[] Check =
     {
         "........",

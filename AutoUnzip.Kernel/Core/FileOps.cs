@@ -8,7 +8,47 @@ public static class FileOps
 {
     public const string StagePrefix = ".auto_unzip_";
     public const string MoveFailedDirName = "移动失败";
+    // [v3.6.4+] 到底模式：临时解压目录里的上下文标记文件，记录原拖入文件夹的路径与名字（仅内部用，整理前删除）
+    public const string ContextMarkerName = ".auto_unzip_context.txt";
     private static int _stageCounter = 0;
+
+    /// <summary>
+    /// [v3.6.4+] 到底模式：在本次临时解压目录里写一份上下文标记（原拖入文件夹的完整路径 + 原文件夹名）。
+    /// 整理落点时以标记里的「原文件夹名」为准，不再靠 placeMode / 压缩包所在目录去猜，
+    /// 从而稳定得到：a\v\666.mp4 → a\666.mp4（多文件）或 a.mp4（仅一个文件）。
+    /// </summary>
+    public static void WriteContextMarker(string stageDir, string rootPath, string rootName)
+    {
+        try
+        {
+            var marker = Path.Combine(stageDir, ContextMarkerName);
+            File.WriteAllLines(marker, new[] { rootPath ?? "", rootName ?? "" }, new System.Text.UTF8Encoding(false));
+        }
+        catch (Exception) { }
+    }
+
+    /// <summary>读取并删除临时解压目录里的上下文标记；不存在或损坏返回 null。</summary>
+    public static (string rootPath, string rootName)? ReadContextMarker(string stageDir)
+    {
+        try
+        {
+            var marker = Path.Combine(stageDir, ContextMarkerName);
+            if (!File.Exists(marker)) return null;
+            var lines = File.ReadAllLines(marker, System.Text.Encoding.UTF8);
+            try { File.Delete(marker); } catch (Exception) { }
+            if (lines.Length == 0) return null;
+            var rootPath = lines[0].Trim();
+            var rootName = lines.Length > 1 ? lines[1].Trim() : "";
+            if (rootPath.Length == 0 && rootName.Length == 0) return null;
+            if (rootName.Length == 0 && rootPath.Length > 0)
+            {
+                try { rootName = Path.GetFileName(rootPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)); }
+                catch (Exception) { rootName = ""; }
+            }
+            return (rootPath, rootName);
+        }
+        catch (Exception) { return null; }
+    }
 
     /// <summary>取下一个临时名计数器（供分卷改名等临时命名用）。</summary>
     public static int NextStageCounter() => Interlocked.Increment(ref _stageCounter);
@@ -54,6 +94,18 @@ public static class FileOps
         return null;
     }
 
+    /// <summary>[v3.6.6+] 覆盖/删除前清掉只读属性（压缩包内带只读属性的文件会导致覆盖移动失败）。</summary>
+    private static void ClearReadOnly(string file)
+    {
+        try
+        {
+            var attrs = File.GetAttributes(file);
+            if ((attrs & FileAttributes.ReadOnly) != 0)
+                File.SetAttributes(file, attrs & ~FileAttributes.ReadOnly);
+        }
+        catch (Exception) { }
+    }
+
     /// <summary>清空目录内容（保留目录本身）。</summary>
     public static void ClearDir(string directory)
     {
@@ -64,7 +116,7 @@ public static class FileOps
                 try
                 {
                     if (Directory.Exists(child)) Directory.Delete(child, true);
-                    else File.Delete(child);
+                    else { ClearReadOnly(child); File.Delete(child); }
                 }
                 catch (Exception) { }
             }
@@ -132,6 +184,7 @@ public static class FileOps
                     if ((File.Exists(target) || Directory.Exists(target)) && !Directory.Exists(target))
                     {
                         if (!overwrite) continue;
+                        ClearReadOnly(target);
                         File.Delete(target);
                     }
                     Directory.CreateDirectory(target);
@@ -145,7 +198,7 @@ public static class FileOps
                     {
                         if (!overwrite) continue;
                         if (Directory.Exists(target)) Directory.Delete(target, true);
-                        else File.Delete(target);
+                        else { ClearReadOnly(target); File.Delete(target); }
                     }
                     Directory.CreateDirectory(System.IO.Path.GetDirectoryName(target)!);
                     File.Move(entry, target);
@@ -179,7 +232,7 @@ public static class FileOps
                 else
                 {
                     if (Directory.Exists(target)) Directory.Delete(target, true);
-                    else File.Delete(target);
+                    else { ClearReadOnly(target); File.Delete(target); }
                 }
             }
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(target)!);
@@ -197,7 +250,7 @@ public static class FileOps
         {
             if ((File.Exists(dst) || Directory.Exists(dst)) && !Directory.Exists(dst))
             {
-                if (overwrite) File.Delete(dst);
+                if (overwrite) { ClearReadOnly(dst); File.Delete(dst); }
                 else dst = UniqueTarget(System.IO.Path.GetDirectoryName(dst)!, System.IO.Path.GetFileName(dst));
             }
             if (!File.Exists(dst) && !Directory.Exists(dst))
@@ -390,8 +443,24 @@ public static class FileOps
         catch (Exception) { }
     }
 
+    /// <summary>
+    /// [v3.6.0+] 去掉名称中的括号密码段（与默认括号规则 6 种情形对应）：
+    /// 成对括号 ()/（） 及混用、尾部只有前半括号（xxx(密码）、开头只有后半括号（密码)xxx）。
+    /// </summary>
+    public static string StripPasswordBrackets(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return text;
+        var result = System.Text.RegularExpressions.Regex.Replace(text, @"[（(][^（）()]{1,64}[）)]", "");
+        // 开头只有后半括号：密码)xxx → xxx
+        result = System.Text.RegularExpressions.Regex.Replace(result, @"^[^（）()]{1,64}[）)]", "");
+        // 结尾只有前半括号：xxx(密码 → xxx
+        result = System.Text.RegularExpressions.Regex.Replace(result, @"[（(][^（）()]{1,64}$", "");
+        return result.Trim();
+    }
+
     /// <summary>压缩包名去掉分卷号与压缩后缀，用作解压出来的文件夹名。</summary>
     /// [v3.0.0+] stripPasswordBracket：成功后清理名称中的密码括号（兼容 ()/（） 及混用）。
+    /// [v3.6.0+] 括号清理统一走 <see cref="StripPasswordBrackets"/>（含开头只有后半括号等 6 种情形）。
     public static string ArchiveStem(string path, bool stripPasswordBracket = false)
     {
         var name = System.IO.Path.GetFileName(path);
@@ -415,12 +484,7 @@ public static class FileOps
         }
         var result = name.Trim();
         if (stripPasswordBracket)
-        {
-            // 去掉成对括号 () / （） / （) / (） 及其内容；以及无闭合左括号到结尾/点号前的内容
-            result = System.Text.RegularExpressions.Regex.Replace(result, @"[（(][^（）()]{1,64}[）)]", "");
-            result = System.Text.RegularExpressions.Regex.Replace(result, @"[（(][^（）()]{1,64}(?:\.|$)", "");
-            result = result.Trim();
-        }
+            result = StripPasswordBrackets(result);
         return result.Length > 0 ? result : System.IO.Path.GetFileNameWithoutExtension(path);
     }
 
@@ -428,6 +492,7 @@ public static class FileOps
     /// [v3.4.2+] apate 还原产物（压缩包/文件夹）的主干名：先去掉最外层伪装后缀，再剥掉残留的压缩包后缀。
     /// 例：xxx.7Z.mp4 → xxx.7Z → xxx；abc.zip.mp4 → abc；普通单后缀 xxx.mp4 → xxx。
     /// 与 <see cref="ArchiveStem"/> 同口径（不区分大小写、最多连剥 3 层），但不读磁盘。
+    /// [v3.6.0+] 同时去掉名称中的括号密码段（xxx(密码).7z.mp4 → xxx）。
     /// </summary>
     public static string RestoredArchiveStem(string sourcePath)
     {
@@ -449,6 +514,8 @@ public static class FileOps
             if (!stripped) break;
         }
         name = name.Trim();
+        var noBracket = StripPasswordBrackets(name);
+        if (noBracket.Length > 0) name = noBracket;
         return name.Length > 0 ? name : raw;
     }
 

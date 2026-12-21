@@ -207,16 +207,38 @@ public static class VolumePrecheck
             ?? throw new ArgumentException("不是已知分卷命名", nameof(representative));
         var key = repPart.GroupKey;
 
-        // 同编号优先取同目录 / 同批中先出现的路径
-        var members = new Dictionary<int, string>();
+        // [v3.6.6+] 目录优先：同目录已自成完整分卷组时，不与其它目录的同名分卷混算，
+        //   避免 正常\(001,002) 与 分开\(001,002) 预检时串成一组。
+        var repDir = Path.GetDirectoryName(representative) ?? "";
+        var sameKey = new List<string>();
         foreach (var p in pool)
         {
+            var part0 = Parse(p);
+            if (part0 != null && part0.GroupKey == key) sameKey.Add(p);
+        }
+        var byDir = sameKey.GroupBy(p => Path.GetDirectoryName(p) ?? "", StringComparer.OrdinalIgnoreCase).ToList();
+        var completeDirs = byDir.Where(g => VolumeDetect.IsCompleteDirectoryGroup(g)).Select(g => g.Key)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        bool repDirComplete = completeDirs.Contains(repDir);
+
+        // 同编号优先取同目录 / 同批中先出现的路径
+        var members = new Dictionary<int, string>();
+        foreach (var p in sameKey)
+        {
+            var pDir = Path.GetDirectoryName(p) ?? "";
+            if (repDirComplete)
+            {
+                if (!string.Equals(pDir, repDir, StringComparison.OrdinalIgnoreCase)) continue;
+            }
+            else if (!string.Equals(pDir, repDir, StringComparison.OrdinalIgnoreCase) && completeDirs.Contains(pDir))
+            {
+                continue;
+            }
             var part = Parse(p);
-            if (part == null || part.GroupKey != key) continue;
+            if (part == null) continue;
             if (members.TryGetValue(part.Number, out var existing))
             {
-                var repDir = Path.GetDirectoryName(representative) ?? "";
-                bool better = string.Equals(Path.GetDirectoryName(p), repDir, StringComparison.OrdinalIgnoreCase)
+                bool better = string.Equals(pDir, repDir, StringComparison.OrdinalIgnoreCase)
                     && !string.Equals(Path.GetDirectoryName(existing), repDir, StringComparison.OrdinalIgnoreCase);
                 if (!better) continue;
             }
