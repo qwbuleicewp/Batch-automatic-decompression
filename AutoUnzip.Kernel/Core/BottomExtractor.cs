@@ -31,6 +31,8 @@ public sealed class BottomExtractor
     private string? _topOutput;
     private bool _bottomReached;
     private bool _cancelled;
+    // [第四节 新想法 3] 全局自定义输出目录：到底模式递归时保持同一落点
+    private string? _outputDir;
 
     private static readonly HashSet<string> JpgExts = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -87,8 +89,9 @@ public sealed class BottomExtractor
     // ==================== 入口 ====================
 
     public FileReport Process(string path, IEnumerable<string>? batchPaths = null, string placeMode = "archive",
-        string? extractRoot = null)
+        string? extractRoot = null, string? outputDir = null)
     {
+        _outputDir = outputDir;
         _visited.Clear();
         _matchedPassword = "";
         _extractCount = 0;
@@ -136,7 +139,7 @@ public sealed class BottomExtractor
         EntryResult res;
         try
         {
-            res = ProcessFile(path, placeMode, extractRoot, batchPaths?.ToList(), topLevel: true);
+            res = ProcessFile(path, placeMode, extractRoot, batchPaths?.ToList(), topLevel: true, outputDir);
         }
         catch (Exception ex)
         {
@@ -202,8 +205,10 @@ public sealed class BottomExtractor
 
     // ==================== 单文件处理（压缩包 / 伪装 / 非压缩包） ====================
 
-    private EntryResult ProcessFile(string path, string placeMode, string? extractRoot, List<string>? pool, bool topLevel)
+    private EntryResult ProcessFile(string path, string placeMode, string? extractRoot, List<string>? pool,
+        bool topLevel, string? outputDir = null)
     {
+        outputDir ??= _outputDir;
         if (_abort()) { _cancelled = true; return EntryResult.Fail("已取消"); }
         if (!File.Exists(path)) return EntryResult.Skip("文件不存在");
 
@@ -262,11 +267,11 @@ public sealed class BottomExtractor
         }
 
         // 解压前快照（只针对可能产生输出的目录），成功后用差异精确找出本次新产生/变更的文件
-        var scopes = BuildSnapScopes(path, placeMode, extractRoot, topLevel);
+        var scopes = BuildSnapScopes(path, placeMode, extractRoot, topLevel, outputDir);
         var before = SnapshotScopes(scopes);
         if (_abort()) { _cancelled = true; return EntryResult.Fail("已取消"); }
 
-        var report = _processor.ProcessOne(path, pool, placeMode, extractRoot);
+        var report = _processor.ProcessOne(path, pool, placeMode, extractRoot, outputDir);
         if (_abort()) { _cancelled = true; return EntryResult.Fail("已取消"); }
         if (report.Status != "success")
         {
@@ -571,7 +576,8 @@ public sealed class BottomExtractor
 
     // ==================== 解压前后快照（只找出本次新产生/变更的文件） ====================
 
-    private List<(string Dir, bool Recursive)> BuildSnapScopes(string path, string placeMode, string? extractRoot, bool topLevel)
+    private List<(string Dir, bool Recursive)> BuildSnapScopes(string path, string placeMode, string? extractRoot,
+        bool topLevel, string? outputDir = null)
     {
         var scopes = new List<(string Dir, bool Recursive)>();
         void Add(string? dir, bool recursive)
@@ -606,6 +612,8 @@ public sealed class BottomExtractor
                 var trimmed = System.IO.Path.GetFullPath(extractRoot).TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
                 Add(System.IO.Path.GetDirectoryName(trimmed), false);
             }
+            // [第四节 新想法 3] 自定义输出目录与源包不同盘时也必须纳入快照，才能发现到底模式递归产物
+            if (!string.IsNullOrEmpty(outputDir) && Directory.Exists(outputDir)) Add(outputDir, true);
         }
         return scopes;
     }

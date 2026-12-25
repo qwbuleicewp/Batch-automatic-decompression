@@ -10,8 +10,22 @@ public class Processor
     private readonly Func<bool> _abort;
     private readonly Func<List<string>> _passwordProvider;
     private readonly Action<string>? _onPasswordSuccess;
+    // [新想法1] 当前在跑的批量解压任务数（由 AppController 注入）；并行试解按此缩减线程预算
+    private readonly Func<int>? _activeTasksProvider;
+    // [新想法1] 并行度测试覆盖（仅验证工程使用；正常为 null，跟随设置与 CPU）
+    private readonly int? _parallelLimitOverride;
+    // [新想法1] 在途并行试解引擎登记：暂停/终止/关闭时立即 Kill 全部子进程
+    private readonly object _activeLock = new();
+    private readonly List<IExtractEngine> _activeTrialEngines = new();
 
     public string? LastOutput { get; private set; }
+    /// <summary>最近一次处理是否走了「运行内存加速（Ring Buffer）」路径（诊断/验证用）。</summary>
+    public bool LastUsedMemoryAccel { get; private set; }
+
+    // [暂停修复] 引擎返回中断标记或 _abort() 为真时置位：停止试密码/降级/落点，绝不删原包
+    private volatile bool _cancelled;
+    private bool Aborted => _cancelled || _abort();
+    private static FileReport CancelledReport(string path) => new(path, "cancelled", "已中断（暂停）");
 
     // 最近一次解压尝试的记录，供「坏包结果.txt」使用
     private List<string> _lastTried = new();
@@ -21,7 +35,9 @@ public class Processor
 
     public Processor(IExtractEngine engine, SettingsStore settings, Action<string> log,
         Func<bool> abort, Func<List<string>> passwordProvider,
-        Action<string>? onPasswordSuccess = null)
+        Action<string>? onPasswordSuccess = null,
+        Func<int>? activeTasksProvider = null,
+        int? parallelLimitOverride = null)
     {
         _engine = engine;
         _settings = settings;
@@ -29,19 +45,62 @@ public class Processor
         _abort = abort;
         _passwordProvider = passwordProvider;
         _onPasswordSuccess = onPasswordSuccess;
+        _activeTasksProvider = activeTasksProvider;
+        _parallelLimitOverride = parallelLimitOverride;
+    }
+
+    /// <summary>
+    /// [新想法1] 立即中断主引擎与所有在途并行试解引擎（暂停 / StopAll / Shutdown 共用）。
+    /// 绝不等待当前密码跑完；CliEngine 的取消代次把结果标为 CancelledMarker。
+    /// </summary>
+    public void CancelActive()
+    {
+        List<IExtractEngine> snapshot;
+        lock (_activeLock) snapshot = new List<IExtractEngine>(_activeTrialEngines);
+        foreach (var eng in snapshot)
+        {
+            try { eng.Cancel(); } catch (Exception) { }
+        }
+        try { _engine.Cancel(); } catch (Exception) { }
+    }
+
+    private void RegisterTrialEngine(IExtractEngine eng)
+    {
+        lock (_activeLock) _activeTrialEngines.Add(eng);
+    }
+
+    private void UnregisterTrialEngine(IExtractEngine eng)
+    {
+        lock (_activeLock) _activeTrialEngines.Remove(eng);
+    }
+
+    /// <summary>[新想法1] 计算本包并行试解度：上限 ≤4、按 CPU 夹取、按在跑批量任务数缩减（最低 1）。</summary>
+    private int ResolveParallelDegree(out int configured, out int cpuCap, out int activeTasks)
+    {
+        cpuCap = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+        configured = _parallelLimitOverride.HasValue
+            ? Math.Clamp(_parallelLimitOverride.Value, 1, 4)
+            : _settings.PasswordParallel;
+        int maxDegree = Math.Min(configured, cpuCap);
+        activeTasks = Math.Max(1, _activeTasksProvider?.Invoke() ?? 1);
+        return Math.Max(1, Math.Min(maxDegree, maxDegree - (activeTasks - 1)));
     }
 
     public FileReport ProcessOne(string path, IEnumerable<string>? batchPaths = null, string placeMode = "archive",
-        string? extractRoot = null)
+        string? extractRoot = null, string? outputDir = null)
     {
         _lastTried = new List<string>();
         _lastMatched = "";
         _lastReason = "";
+        _cancelled = false;
+        LastUsedMemoryAccel = false;
+        if (Aborted) return CancelledReport(path);
         // [v3.0.0+] 移除坏包结果 txt 生成：失败信息只在队列/日志显示，不再在包旁写「包名结果.txt」
-        return ProcessOneImpl(path, batchPaths, placeMode, extractRoot);
+        return ProcessOneImpl(path, batchPaths, placeMode, extractRoot, outputDir);
     }
 
-    private FileReport ProcessOneImpl(string path, IEnumerable<string>? batchPaths, string placeMode, string? extractRoot)
+    private FileReport ProcessOneImpl(string path, IEnumerable<string>? batchPaths, string placeMode,
+        string? extractRoot, string? outputDir)
     {
         try
         {
@@ -73,11 +132,15 @@ public class Processor
                 }
                 else
                 {
-                    var report = ProcessVolumeGroup(group, path, placeMode, extractRoot);
+                    var report = ProcessVolumeGroup(group, path, placeMode, extractRoot, outputDir);
+                    if (Aborted) return CancelledReport(path);
                     if (report.Status == "success") return report;
+                    // [v3.7.7+] 空间预检已明确判失败：不再按单个文件重复尝试，直接保留分卷原名与失败原因
+                    if (report.StatusLabel == SpacePrecheck.FailStatusLabel) return report;
                     _log("  · 按分卷解压未成功，改按单个文件尝试");
                 }
             }
+            if (Aborted) return CancelledReport(path);
 
             // 2) 按单个文件尝试
             var target = VolumeDetect.ResolveArchivePath(path);
@@ -85,10 +148,12 @@ public class Processor
                 _log($"  · 解析到主卷：{System.IO.Path.GetFileName(target)}");
             if (ArchiveSniff.IsProbablyArchive(target))
             {
-                var report = ProcessArchive(target, path, placeMode, extractRoot);
+                var report = ProcessArchive(target, path, placeMode, extractRoot, outputDir);
+                if (Aborted) return CancelledReport(path);
                 if (report.Status == "success") return report;
                 if (!_settings.StrongMode) return report;
             }
+            if (Aborted) return CancelledReport(path);
 
             // 3) 强转 / 跳过
             if (!_settings.StrongMode)
@@ -97,7 +162,7 @@ public class Processor
                 return new FileReport(path, "skipped", "非压缩文件，强转模式未开启");
             }
 
-            return ProcessStrong(path, placeMode, extractRoot);
+            return ProcessStrong(path, placeMode, extractRoot, outputDir);
         }
         catch (Exception ex)
         {
@@ -106,8 +171,10 @@ public class Processor
         }
     }
 
-    private FileReport ProcessVolumeGroup(List<string> group, string display, string placeMode, string? extractRoot = null)
+    private FileReport ProcessVolumeGroup(List<string> group, string display, string placeMode,
+        string? extractRoot = null, string? outputDir = null)
     {
+        if (Aborted) return CancelledReport(display);
         if (group.Count == 0) return new FileReport(display, "failed", "空分卷组");
 
         var firstInfo = VolumeDetect.SplitVolumeInfo(group[0]);
@@ -154,9 +221,10 @@ public class Processor
                 renamed.Add((final, original));
             }
 
-            var report = ProcessArchive(finalPaths[0], display, placeMode, extractRoot);
-            succeeded = report.Status == "success";
-            return report;
+            var report = ProcessArchive(finalPaths[0], display, placeMode, extractRoot, outputDir);
+            // 中断时 finally 负责把分卷改回原名，不进入后续落点/删包
+            succeeded = !Aborted && report.Status == "success";
+            return Aborted ? CancelledReport(display) : report;
         }
         catch (Exception ex)
         {
@@ -184,17 +252,19 @@ public class Processor
         }
     }
 
-    private FileReport ProcessArchive(string archive, string display, string placeMode, string? extractRoot = null)
+    private FileReport ProcessArchive(string archive, string display, string placeMode,
+        string? extractRoot = null, string? outputDir = null)
     {
         var (ok, _, detail) = ExtractAndFinish(archive, placeMode, System.IO.Path.GetFileName(display),
-            System.IO.Path.GetFileName(display), extractRoot: extractRoot);
+            System.IO.Path.GetFileName(display), null, extractRoot, outputDir, out var statusLabel);
+        if (Aborted) return CancelledReport(display);
         if (ok)
             return new FileReport(display, "success", detail, LastOutput, _lastMatched);
         _log($"  · 跳过该文件：{detail}");
-        return new FileReport(display, "failed", detail);
+        return new FileReport(display, "failed", detail) { StatusLabel = statusLabel };
     }
 
-    private FileReport ProcessStrong(string path, string placeMode, string? extractRoot = null)
+    private FileReport ProcessStrong(string path, string placeMode, string? extractRoot = null, string? outputDir = null)
     {
         var kind = ArchiveSniff.SniffKindDeep(path);
         if (kind.Length == 0)
@@ -211,7 +281,8 @@ public class Processor
 
         foreach (var suffix in order)
         {
-            if (_abort()) return new FileReport(path, "cancelled", "已取消");
+            if (Aborted) return CancelledReport(path);
+            bool spaceFailed = false;
             var candidate = path + suffix;
             if (File.Exists(candidate))
             {
@@ -238,7 +309,9 @@ public class Processor
                 var strongStem = FileOps.StripPasswordBrackets(System.IO.Path.GetFileNameWithoutExtension(path));
                 if (strongStem.Length == 0) strongStem = System.IO.Path.GetFileNameWithoutExtension(path);
                 (ok, _, detail) = ExtractAndFinish(candidate, placeMode,
-                    strongStem, System.IO.Path.GetFileName(path), stemOverride: strongStem, extractRoot: extractRoot);
+                    strongStem, System.IO.Path.GetFileName(path), strongStem,
+                    extractRoot, outputDir, out var spaceLabel);
+                if (spaceLabel != null) spaceFailed = true;
             }
             catch (Exception ex)
             {
@@ -257,7 +330,11 @@ public class Processor
                     return new FileReport(path, "failed", $"无法还原文件名：{ex.Message}");
                 }
             }
+            // 还原原文件名后立刻退出降级/后缀循环，避免中断后继续尝试
+            if (Aborted) return CancelledReport(path);
 
+            // [v3.7.7+] 空间预检判失败：原文件已还原，立即停止尝试其余后缀
+            if (spaceFailed) return new FileReport(path, "failed", detail) { StatusLabel = SpacePrecheck.FailStatusLabel };
             if (ok) return new FileReport(path, "success", detail, LastOutput, _lastMatched);
             if (detail.Contains("密码"))
             {
@@ -278,13 +355,80 @@ public class Processor
     // [v3.2.7+] stemOverride：强转时传入「去掉伪装后缀的原主干」，覆盖 ArchiveStem 的推导结果
     // [v3.6.4+] extractRoot：拖入文件夹本身（到底模式 bottom_root 用它作整理落点，并写进临时目录的上下文标记）
     private (bool ok, bool warning, string detail) ExtractAndFinish(string archive,
-        string placeMode, string avoidName, string originalName, string? stemOverride = null, string? extractRoot = null)
+        string placeMode, string avoidName, string originalName, string? stemOverride,
+        string? extractRoot, string? outputDir, out string? statusLabel)
     {
+        statusLabel = null;
+        if (Aborted) return (false, false, CliEngine.CancelledMarker);
         var parent = System.IO.Path.GetDirectoryName(archive) ?? "";
         LastOutput = null;
+
+        if (_abort()) return (false, false, "已取消");
+
+        // [第四节 新想法 3] 自定义输出目录优先级最高：不存在时自动创建，失败则回退原文件夹输出并写明日志
+        var customDir = ResolveLandingDir(outputDir);
+        // [v3.7.7+] 创建 .auto_unzip_* 临时目录、启动解压子进程与试密码之前先做磁盘空间预检。
+        // stage 与最终落点（自定义输出目录或到底模式的原拖入文件夹）分盘检查；不足则直接判失败并保留原包。
+        var finalDir = customDir ?? (placeMode == "bottom_root"
+            ? (!string.IsNullOrEmpty(extractRoot) && Directory.Exists(extractRoot) ? extractRoot! : parent)
+            : parent);
+        var space = SpacePrecheck.Check(archive, parent, finalDir, _engine, _log);
+        if (space.Block)
+        {
+            statusLabel = SpacePrecheck.FailStatusLabel;
+            return (false, false, space.Message);
+        }
+
         var stage = FileOps.MakeStageDir(parent);
         if (stage == null)
             return (false, false, $"无法在 {parent} 创建临时目录（可能无写权限）");
+
+        // [新想法 2] 运行内存加速解压（环形缓冲）：仅对满足保守条件的 ZIP/TAR 启用。
+        // 不满足条件 → 完整回退常规引擎；中途异常 → 清理 stage 后回退常规引擎；
+        // 取消 → 立即清理并退回队首；非法路径 → 拦截并保原包。后续 PlaceExtracted / 删包逻辑完全共用。
+        LastUsedMemoryAccel = false;
+        var accel = MemoryAccelExtractor.TryExtract(archive, stage, _settings, () => Aborted, _log);
+        if (accel.Outcome == MemoryAccelOutcome.Cancelled)
+        {
+            TryDeleteDir(stage);
+            _cancelled = true;
+            return (false, false, CliEngine.CancelledMarker);
+        }
+        if (accel.Outcome == MemoryAccelOutcome.UnsafePath)
+        {
+            TryDeleteDir(stage);
+            return (false, false, accel.Detail);
+        }
+        bool accelSuccess = accel.Outcome == MemoryAccelOutcome.Success;
+        if (accelSuccess)
+        {
+            LastUsedMemoryAccel = true;
+            if (Aborted)
+            {
+                TryDeleteDir(stage);
+                _cancelled = true;
+                return (false, false, CliEngine.CancelledMarker);
+            }
+        }
+        else if (accel.Outcome == MemoryAccelOutcome.Failed)
+        {
+            TryDeleteDir(stage);
+            stage = FileOps.MakeStageDir(parent);
+            if (stage == null)
+                return (false, false, $"无法在 {parent} 创建临时目录（可能无写权限）");
+        }
+        else
+        {
+            _log("  · 内存加速跳过：" + accel.Detail);
+        }
+
+        if (accelSuccess)
+        {
+            _log("  · 解压成功（无密码，内存加速）");
+            _lastMatched = "";
+            return FinishExtraction(stage, archive, placeMode, avoidName, originalName,
+                stemOverride, extractRoot, "", false, new List<string>(), customDir, out statusLabel);
+        }
 
         var matchPath = originalName.Length > 0
             ? System.IO.Path.Combine(parent, originalName)
@@ -344,12 +488,19 @@ public class Processor
         (bool ok, bool warning, string message)? emptyProbe = null;
         if (preTriedEmpty)
         {
-            if (_abort())
+            if (Aborted)
             {
                 TryDeleteDir(stage);
-                return (false, false, "已取消");
+                _cancelled = true;
+                return (false, false, CliEngine.CancelledMarker);
             }
             var probe = _engine.Extract(archive, stage, "");
+            if (CliEngine.IsCancelled(probe.message))
+            {
+                TryDeleteDir(stage);
+                _cancelled = true;
+                return (false, false, CliEngine.CancelledMarker);
+            }
             emptyProbe = probe;
             if (probe.ok)
             {
@@ -365,14 +516,52 @@ public class Processor
             }
         }
 
+        // [新想法1] 并行碰撞密码：按候选顺序分批启动有上限的独立线程（每线程独立 Engine + 独立 stage）。
+        // 同批多个命中时以顺序靠前者为准；命中后立即取消顺序更靠后的线程，等待靠前者结束以保证确定性。
+        // 全部失败或并行异常 → 自动回退单线程串行重试一次，绝不因并行引入假失败。
+        var degree = ResolveParallelDegree(out var configured, out var cpuCap, out var activeTasks);
+        bool tryParallel = !found && !Aborted && degree >= 2
+            && candidates.Count >= 2 && _engine is not BuiltinEngine;
+        if (tryParallel)
+        {
+            _log($"  · 并行试解启动：并发上限 {degree}（CPU {Environment.ProcessorCount} 核 / 设置 {configured} / 在跑任务 {activeTasks}）");
+            TryDeleteDir(stage);
+            var parallel = TryPasswordParallel(archive, parent, candidates, preTriedEmpty, emptyProbe,
+                degree, reasons, ref triedIndex);
+            if (parallel.Cancelled || Aborted)
+            {
+                _cancelled = true;
+                return (false, false, CliEngine.CancelledMarker);
+            }
+            if (parallel.Winner != null)
+            {
+                found = true;
+                warning = parallel.Winner.Result!.Warning;
+                successPassword = parallel.Winner.Password;
+                message = parallel.Winner.Result.Message;
+                stage = parallel.Winner.Stage!;
+            }
+            else
+            {
+                _log($"  · 并行试解未命中（已尝试 {parallel.TriedCount} 个密码" +
+                     (parallel.Fatal.Length > 0 ? $"，{parallel.Fatal}" : "") + "），回退单线程串行重试一次");
+                reasons.Clear();
+                triedIndex = 0;
+                stage = FileOps.MakeStageDir(parent);
+                if (stage == null)
+                    return (false, false, $"无法在 {parent} 创建临时目录（可能无写权限）");
+            }
+        }
+
         foreach (var password in candidates)
         {
             if (found) break;
             triedIndex++;
-            if (_abort())
+            if (Aborted)
             {
                 TryDeleteDir(stage);
-                return (false, false, "已取消");
+                _cancelled = true;
+                return (false, false, CliEngine.CancelledMarker);
             }
 
             // 空密码已预试过：直接复用预试结果，只照常记一条失败日志，不再调用引擎
@@ -391,6 +580,13 @@ public class Processor
             }
 
             var (ok, warn, msg) = _engine.Extract(archive, stage, password);
+            // 子进程被暂停/终止中断：清理 stage，按取消退出，绝不记为一次密码失败
+            if (CliEngine.IsCancelled(msg))
+            {
+                TryDeleteDir(stage);
+                _cancelled = true;
+                return (false, false, CliEngine.CancelledMarker);
+            }
             if (ok)
             {
                 found = true;
@@ -412,6 +608,12 @@ public class Processor
             }
         }
 
+        if (Aborted)
+        {
+            TryDeleteDir(stage);
+            _cancelled = true;
+            return (false, false, CliEngine.CancelledMarker);
+        }
         if (!found)
         {
             TryDeleteDir(stage);
@@ -426,6 +628,26 @@ public class Processor
             _lastReason = reason;
             return (false, false, $"{reason}（已尝试 {triedCount} 个密码）");
         }
+
+        // 解压成功但用户刚好点了暂停：不记密码、不落点、不删原包，直接退回队列重来
+        if (Aborted)
+        {
+            TryDeleteDir(stage);
+            _cancelled = true;
+            return (false, false, CliEngine.CancelledMarker);
+        }
+
+        return FinishExtraction(stage, archive, placeMode, avoidName, originalName,
+            stemOverride, extractRoot, successPassword, warning, priority, customDir, out statusLabel);
+    }
+
+    /// <summary>解压成功后的统一后置流程：过滤 → 到底标记 → PlaceExtracted → 删原包（v3.7.6 先落点后删包）。</summary>
+    private (bool ok, bool warning, string detail) FinishExtraction(string stage, string archive,
+        string placeMode, string avoidName, string originalName, string? stemOverride, string? extractRoot,
+        string successPassword, bool warning, List<string> priority, string? customDir, out string? statusLabel)
+    {
+        statusLabel = null;
+        var parent = System.IO.Path.GetDirectoryName(archive) ?? "";
 
         if (successPassword.Length > 0)
             _log($"  · 解压成功（密码：{PasswordRules.DisplayPassword(successPassword)}）");
@@ -452,18 +674,9 @@ public class Processor
         if (_settings.FilterDelete)
             FilterByHash(stage);
 
-        var deleteError = "";
         var keepArchive = warning && _settings.KeepOnWarning;
         if (keepArchive)
-        {
             _log("  · 解压工具报告警告，压缩包已保留");
-        }
-        else
-        {
-            deleteError = DeleteArchive(archive);
-            if (deleteError.Length > 0) _log($"  ! 删除压缩包失败：{deleteError}");
-            else _log("  · 已删除压缩包");
-        }
 
         if (placeMode == "bottom_root")
         {
@@ -484,13 +697,30 @@ public class Processor
             FileOps.WriteContextMarker(stage, rootFull, rootName);
         }
 
-        var (placed, detail) = PlaceExtracted(stage, archive, placeMode, avoidName, stemOverride, extractRoot);
+        if (Aborted)
+        {
+            TryDeleteDir(stage);
+            _cancelled = true;
+            return (false, false, CliEngine.CancelledMarker);
+        }
+        var (placed, detail) = PlaceExtracted(stage, archive, placeMode, avoidName, stemOverride, extractRoot, customDir);
         if (!placed)
         {
             var failedDir = FileOps.RenameFailedStage(stage, parent);
             _log($"  ! 整理/移动到目标文件夹失败：{detail}");
             _log($"  · 解压出的内容已保留在：{System.IO.Path.GetFileName(failedDir)}");
+            _log("  · 原压缩包已保留，可直接重试");
             return (false, false, $"移动失败：{detail}（内容保留在 {System.IO.Path.GetFileName(failedDir)}）");
+        }
+
+        // [v3.7.6+] 先确认整理落点成功，再删原包：避免移动失败时原包已在回收站（分卷组因卷已改名更难回滚）
+        // [暂停修复] 中断时绝不提前删包，保住 v3.7.6 不变式
+        var deleteError = "";
+        if (!keepArchive && !Aborted)
+        {
+            deleteError = DeleteArchive(archive);
+            if (deleteError.Length > 0) _log($"  ! 删除压缩包失败：{deleteError}");
+            else _log("  · 已删除压缩包");
         }
 
         if (deleteError.Length > 0)
@@ -510,18 +740,48 @@ public class Processor
         return longer;
     }
 
+    /// <summary>[第四节 新想法 3] 校验并按需创建自定义输出目录；无效或失败一律回退原文件夹输出。</summary>
+    private string? ResolveLandingDir(string? outputDir)
+    {
+        if (string.IsNullOrWhiteSpace(outputDir)) return null;
+        try
+        {
+            if (!System.IO.Path.IsPathRooted(outputDir)) return null;
+            var full = System.IO.Path.GetFullPath(outputDir)
+                .TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+            if (File.Exists(full))
+            {
+                _log($"  · 自定义输出文件夹指向文件（{full}），已回退原文件夹输出");
+                return null;
+            }
+            if (!Directory.Exists(full))
+            {
+                Directory.CreateDirectory(full);
+                _log($"  · 已自动创建自定义输出文件夹：{full}");
+            }
+            return full;
+        }
+        catch (Exception ex)
+        {
+            _log($"  · 自定义输出文件夹不可用（{ex.Message}），已回退原文件夹输出：{outputDir}");
+            return null;
+        }
+    }
+
     // [v3.2.7+] stemOverride：强转时指定命名主干，避免残留伪装后缀
     // [v3.6.4+] extractRoot：到底模式 bottom_root 的拖入文件夹（无标记时的兜底落点）
+    // [第四节 新想法 3] customDir：自定义输出目录；非空时所有落点以它为根，且单文件不外移出该目录
     private (bool placed, string detail) PlaceExtracted(string stage, string archive, string placeMode, string avoidName,
-        string? stemOverride = null, string? extractRoot = null)
+        string? stemOverride = null, string? extractRoot = null, string? customDir = null)
     {
-        var parent = System.IO.Path.GetDirectoryName(archive) ?? "";
+        var parent = customDir ?? (System.IO.Path.GetDirectoryName(archive) ?? "");
         LastOutput = null;
 
         // [v3.6.4+] 先读取并删除临时目录里的上下文标记（原拖入文件夹路径/名字）
         var context = FileOps.ReadContextMarker(stage);
         if (placeMode == "bottom_root")
-            return PlaceBottomRoot(stage, parent, extractRoot, context?.rootPath, context?.rootName);
+            return PlaceBottomRoot(stage, System.IO.Path.GetDirectoryName(archive) ?? "", extractRoot,
+                context?.rootPath, context?.rootName, customDir);
 
         var flattened = FileOps.FlattenSameNameNesting(stage);
         if (flattened > 0)
@@ -604,7 +864,8 @@ public class Processor
                 }
             }
 
-            if (placeMode == "into_root")
+            // [第四节 新想法 3] 自定义输出时绝不把单文件外移出用户指定目录（外移会删除该目录）
+            if (placeMode == "into_root" && customDir == null)
             {
                 var hoistedTo = HoistSingleFileOut(parent);
                 if (hoistedTo != null)
@@ -742,11 +1003,12 @@ public class Processor
     ///   · 平铺后还有多个文件：保留 a 文件夹，文件直接放在 a 下。
     /// </summary>
     private (bool placed, string detail) PlaceBottomRoot(string stage, string archiveParent, string? extractRoot,
-        string? markerRoot, string? markerName)
+        string? markerRoot, string? markerName, string? customDir = null)
     {
         LastOutput = null;
         var targetRoot = "";
-        if (!string.IsNullOrEmpty(markerRoot) && Directory.Exists(markerRoot)) targetRoot = markerRoot!;
+        if (!string.IsNullOrEmpty(customDir)) targetRoot = customDir!;
+        else if (!string.IsNullOrEmpty(markerRoot) && Directory.Exists(markerRoot)) targetRoot = markerRoot!;
         else if (!string.IsNullOrEmpty(extractRoot) && Directory.Exists(extractRoot)) targetRoot = extractRoot!;
         else targetRoot = archiveParent;
         if (string.IsNullOrEmpty(targetRoot)) return (false, "找不到原拖入文件夹");
@@ -796,6 +1058,40 @@ public class Processor
             _log(entries.Count == 0
                 ? $"  · 解压结果为空（可能已被过滤）：{rawName}"
                 : $"  · 解压结果已摊入：{rawName}");
+        }
+
+        if (customDir != null)
+        {
+            // [第四节 新想法 3] 自定义输出目录是用户选定的最终落点：绝不外移文件、绝不删除该目录；
+            // 若平铺后只剩一个文件，按原拖入文件夹名在目录内改名，保持到底模式的命名习惯。
+            if (hadFiles)
+            {
+                var remaining = ArchiveSniff.IterFiles(targetRoot, 2).ToList();
+                if (remaining.Count == 1)
+                {
+                    var source = remaining[0];
+                    var suffix = System.IO.Path.GetExtension(source);
+                    var baseName = FileOps.StripPasswordBrackets(rawName);
+                    if (baseName.Length == 0) baseName = "解压结果";
+                    var name = suffix.Length > 0 ? baseName + suffix : baseName;
+                    if (!string.Equals(System.IO.Path.GetFileName(source), name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        try
+                        {
+                            var dest = FileOps.UniqueTarget(targetRoot, name);
+                            File.Move(source, dest);
+                            _log($"  · 自定义输出：单文件按原文件夹名改名为 {System.IO.Path.GetFileName(dest)}");
+                            LastOutput = dest;
+                            return (true, "");
+                        }
+                        catch (Exception ex) { _log($"  · 单文件改名失败（保留原名）：{ex.Message}"); }
+                    }
+                    LastOutput = source;
+                    return (true, "");
+                }
+            }
+            LastOutput = targetRoot;
+            return (true, "");
         }
 
         if (hadFiles)
@@ -1002,6 +1298,261 @@ public class Processor
         }
 
         return found;
+    }
+
+    // ---- [新想法1] 多线程并行碰撞密码 ----
+
+    private sealed class TrialResult
+    {
+        public bool Ok;
+        public bool Warning;
+        public string Message = "";
+        public bool Cancelled;
+    }
+
+    private sealed class TrialSlot
+    {
+        public int Index;
+        public string Password = "";
+        public IExtractEngine? Engine;
+        public string? Stage;
+        public Thread? Thread;
+        public TrialResult? Result;
+    }
+
+    private sealed class ParallelTrialOutcome
+    {
+        public bool Cancelled;
+        public TrialSlot? Winner;
+        public int TriedCount;
+        public string Fatal = "";
+    }
+
+    /// <summary>
+    /// 有上限分批并行试解：同批 degree 个候选各自独占 Engine.Clone() 与 MakeStageDir(parent)。
+    /// 候选顺序语义完全由「按 index 升序遍历收集结果」保证；取消只作用于已确定不可能胜出的线程。
+    /// </summary>
+    private ParallelTrialOutcome TryPasswordParallel(string archive, string parent, List<string> candidates,
+        bool preTriedEmpty, (bool ok, bool warning, string message)? emptyProbe,
+        int degree, List<string> reasons, ref int triedIndex)
+    {
+        var outcome = new ParallelTrialOutcome();
+        TrialSlot?[]? slots = null;
+        int cursor = 0;
+        try
+        {
+            while (cursor < candidates.Count)
+            {
+                if (Aborted) { outcome.Cancelled = true; return outcome; }
+                int batchCount = Math.Min(degree, candidates.Count - cursor);
+                slots = new TrialSlot?[batchCount];
+                for (int k = 0; k < batchCount; k++)
+                {
+                    int index = cursor + k;
+                    string password = candidates[index];
+                    var slot = new TrialSlot { Index = index, Password = password };
+                    slots[k] = slot;
+                    // 空密码预试结果复用：不占线程、不重复调用引擎，日志/顺序仍按候选位置输出
+                    if (preTriedEmpty && password.Length == 0 && emptyProbe.HasValue)
+                    {
+                        slot.Result = new TrialResult
+                        {
+                            Ok = emptyProbe.Value.ok,
+                            Warning = emptyProbe.Value.warning,
+                            Message = emptyProbe.Value.message,
+                        };
+                        continue;
+                    }
+                    IExtractEngine engine;
+                    string? trialStage;
+                    try
+                    {
+                        // 必须按同配置构造独立实例：CliEngine._proc 共享单字段不可跨线程复用
+                        engine = EngineFactory.BuildIndependent(_engine);
+                        trialStage = FileOps.MakeStageDir(parent);
+                    }
+                    catch (Exception ex)
+                    {
+                        slot.Result = new TrialResult { Message = $"{ex.GetType().Name}: {ex.Message}" };
+                        continue;
+                    }
+                    if (trialStage == null)
+                    {
+                        slot.Result = new TrialResult { Message = $"无法在 {parent} 创建临时目录（可能无写权限）" };
+                        continue;
+                    }
+                    slot.Engine = engine;
+                    slot.Stage = trialStage;
+                    RegisterTrialEngine(engine);
+                    var captured = slot;
+                    slot.Thread = new Thread(() =>
+                    {
+                        try
+                        {
+                            var (ok, warn, msg) = engine.Extract(archive, trialStage, password);
+                            bool cancelled = CliEngine.IsCancelled(msg) || Aborted;
+                            captured.Result = new TrialResult
+                            {
+                                Ok = ok && !cancelled,
+                                Warning = warn,
+                                Message = msg,
+                                Cancelled = cancelled,
+                            };
+                        }
+                        catch (Exception ex)
+                        {
+                            captured.Result = new TrialResult
+                            {
+                                Message = $"{ex.GetType().Name}: {ex.Message}",
+                                Cancelled = Aborted,
+                            };
+                        }
+                    })
+                    { IsBackground = true, Name = $"pwd-try-{index + 1}" };
+                    slot.Thread.Start();
+                }
+
+                // 监控本批：暂停/终止立即 Kill 全部子进程；任一命中立即取消顺序更靠后的线程，
+                // 同时等待顺序更靠前的候选结束，确保「多个同时命中取最靠前者」的确定性。
+                bool batchDone = false;
+                while (!batchDone)
+                {
+                    if (Aborted)
+                    {
+                        CancelSlots(slots);
+                        _cancelled = true;
+                        WaitSlots(slots);
+                        CleanupSlots(slots, null);
+                        outcome.Cancelled = true;
+                        return outcome;
+                    }
+                    var hit = slots.Where(s => s?.Result?.Ok == true).OrderBy(s => s!.Index).FirstOrDefault();
+                    if (hit != null)
+                    {
+                        foreach (var s in slots)
+                            if (s != null && s.Index > hit.Index && s.Thread?.IsAlive == true)
+                                TryCancelEngine(s.Engine);
+                        if (slots.Where(s => s != null && s.Index <= hit.Index)
+                            .All(s => s!.Thread == null || !s.Thread.IsAlive))
+                            batchDone = true;
+                    }
+                    if (!slots.Any(s => s?.Thread?.IsAlive == true)) batchDone = true;
+                    if (!batchDone) Thread.Sleep(10);
+                }
+
+                TrialSlot? winner = null;
+                bool structural = false;
+                foreach (var slot in slots)
+                {
+                    if (slot == null) continue;
+                    triedIndex++;
+                    outcome.TriedCount++;
+                    var r = slot.Result;
+                    if (r == null)
+                    {
+                        WaitSlot(slot);
+                        r = slot.Result;
+                    }
+                    if (r == null) continue;
+                    if (r.Cancelled || CliEngine.IsCancelled(r.Message))
+                    {
+                        if (Aborted)
+                        {
+                            CancelSlots(slots);
+                            WaitSlots(slots);
+                            CleanupSlots(slots, null);
+                            _cancelled = true;
+                            outcome.Cancelled = true;
+                            return outcome;
+                        }
+                        continue; // 命中后主动取消的败者，不记为密码失败
+                    }
+                    if (r.Ok)
+                    {
+                        if (winner == null)
+                        {
+                            winner = slot;
+                            _log($"    - 第 {triedIndex} 个密码（{PasswordRules.DisplayPassword(slot.Password)}）命中（并行试解）");
+                        }
+                        continue;
+                    }
+                    var reason = ClassifyFailure(r.Message);
+                    reasons.Add(reason);
+                    _log($"    - 第 {triedIndex} 个密码（{PasswordRules.DisplayPassword(slot.Password)}）失败：{reason}");
+                    if (IsStructuralError(reason)) structural = true;
+                }
+
+                if (winner != null)
+                {
+                    CancelSlots(slots);
+                    WaitSlots(slots);
+                    CleanupSlots(slots, winner);
+                    _log($"  · 并行试解命中第 {winner.Index + 1} 个密码，已取消其余试解线程并清理临时目录");
+                    outcome.Winner = winner;
+                    return outcome;
+                }
+                CleanupSlots(slots, null);
+                slots = null;
+                if (structural)
+                {
+                    _log("    - 结构性错误，停止尝试其余密码");
+                    return outcome;
+                }
+                cursor += batchCount;
+            }
+        }
+        catch (Exception ex)
+        {
+            outcome.Fatal = $"{ex.GetType().Name}: {ex.Message}";
+            _log($"  ! 并行试解异常：{outcome.Fatal}");
+            if (slots != null)
+            {
+                CancelSlots(slots);
+                WaitSlots(slots);
+                CleanupSlots(slots, null);
+            }
+        }
+        return outcome;
+    }
+
+    private static void TryCancelEngine(IExtractEngine? engine)
+    {
+        if (engine == null) return;
+        try { engine.Cancel(); } catch (Exception) { }
+    }
+
+    private static void CancelSlots(IEnumerable<TrialSlot?> slots)
+    {
+        foreach (var slot in slots)
+            if (slot != null) TryCancelEngine(slot.Engine);
+    }
+
+    private static void WaitSlot(TrialSlot slot)
+    {
+        var thread = slot.Thread;
+        if (thread == null) return;
+        try { if (thread.IsAlive) thread.Join(5000); } catch (Exception) { }
+    }
+
+    private static void WaitSlots(IEnumerable<TrialSlot?> slots)
+    {
+        foreach (var slot in slots)
+            if (slot != null) WaitSlot(slot);
+    }
+
+    private void CleanupSlots(IEnumerable<TrialSlot?> slots, TrialSlot? keepWinner)
+    {
+        foreach (var slot in slots)
+        {
+            if (slot == null) continue;
+            if (!ReferenceEquals(slot, keepWinner))
+            {
+                TryCancelEngine(slot.Engine);
+                WaitSlot(slot);
+                if (slot.Stage != null) TryDeleteDir(slot.Stage);
+            }
+            if (slot.Engine != null) UnregisterTrialEngine(slot.Engine);
+        }
     }
 
     private static void TryDeleteDir(string path)

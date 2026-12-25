@@ -80,6 +80,9 @@ public partial class MainWindow : Window
     private PluginWindow? _pluginWindow;
     // [v3.0.3+] 日志默认隐藏（新需求 6）：初值改 false，构造末尾应用隐藏态
     private bool _logVisible = false;
+    // [v3.7.7+] 后台展开拖入项的轻量提示计数（与 Busy 解耦）
+    private const string DefaultDropHintText = "⬇  把压缩包 / 文件夹拖到本窗口任意位置（可一次拖多个）  ⬇";
+    private int _expandingCount;
 
     // 设置面板：左侧列菜单 → 右侧内容（键 = 页面名，值 = 内容控件）
     private readonly Dictionary<string, object> _settingsPages = new();
@@ -165,6 +168,7 @@ public partial class MainWindow : Window
     public MainWindow(List<string>? args = null)
     {
         InitializeComponent();
+        DropHint.Text = DefaultDropHintText;
         // [v3.7.4] 设置面板滚轮修复：页面内容统一由外层 SettingsScroller 滚动，
         // 鼠标停在内部列表/下拉框/多行框上时，若它们自己还能滚就交给它们，否则一律滚动设置页。
         SettingsScroller.PreviewMouseWheel += OnSettingsScrollerPreviewWheel;
@@ -176,6 +180,8 @@ public partial class MainWindow : Window
         _args = args ?? new List<string>();
 
         Controller = new AppController();
+        // [第四节 新想法 3] 恢复「输出位置」勾选状态与自定义目录（settings.json）
+        InitOutputDirUi();
         _trayIcon = new TrayIcon(this);
 
         QueueGrid.ItemsSource = _queueRows;
@@ -259,9 +265,6 @@ public partial class MainWindow : Window
                 case UiMessage.Status st:
                     if (_rowMap.TryGetValue(st.Iid, out var row)) { row.Status = st.Text; row.Detail = st.Detail; }
                     break;
-                case UiMessage.RowStatus rs:
-                    if (_rowMap.TryGetValue(rs.Iid, out var r2)) { /* status 由 Done 更新 */ }
-                    break;
                 case UiMessage.Done done:
                     Controller.OnDone(done.Iid, done.Report);
                     if (_rowMap.TryGetValue(done.Iid, out var r3))
@@ -335,6 +338,13 @@ public partial class MainWindow : Window
                         qdRow.DupTip = qd.Tip;
                     }
                     break;
+                case UiMessage.Expanding ex:
+                    // [v3.7.7+] 后台展开中：仅改拖拽提示文字，不动 Busy/Progress，避免 Busy 不配对
+                    _expandingCount = Math.Max(0, _expandingCount + (ex.Value ? 1 : -1));
+                    DropHint.Text = _expandingCount > 0
+                        ? "正在展开拖入项…（枚举与识别在后台进行）"
+                        : DefaultDropHintText;
+                    break;
                 case UiMessage.QueueAdded qa:
                     // [v3.0.0+] 建队列行：旧版 AddPaths 只写 Controller.RowInfo，
                     // UI 的 _queueRows 没有任何新增点，队列永远空白。
@@ -403,13 +413,23 @@ public partial class MainWindow : Window
     private static string Truncate(string s, int n) => s.Length <= n ? s : s[..n];
 
     // ---------------- 日志 ----------------
+    private int _logAppendCount;
+
     public void Log(string text)
     {
         Controller.Logger.Write(text);
         var stamp = DateTime.Now.ToString("HH:mm:ss");
         foreach (var line in (text ?? "").Split('\n'))
             LogBox.AppendText($"[{stamp}] {line}\r\n");
-        LogBox.ScrollToEnd();
+        // [v3.7.6+] 隐藏时不滚动；并限制日志框历史行数，避免长期运行（尤其日志保存=不保存时）无限增长
+        if (_logVisible) LogBox.ScrollToEnd();
+        if (++_logAppendCount >= 200)
+        {
+            _logAppendCount = 0;
+            int excess = LogBox.LineCount - 1500;
+            if (excess > 0)
+                LogBox.Text = LogBox.Text[LogBox.GetCharacterIndexFromLineIndex(excess)..];
+        }
     }
 
     // ---------------- 统计 / 按钮状态 ----------------
@@ -441,7 +461,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void RefreshStrongButton()
+    internal void RefreshStrongButton()
     {
         bool on = Controller.Settings.StrongMode;
         BtnStrong.Content = on ? "强转模式：已开启" : "强转模式：已关闭";
@@ -450,7 +470,7 @@ public partial class MainWindow : Window
     }
 
     // [v3.6.0+] 直接解压到底模式按钮状态
-    private void RefreshBottomButton()
+    internal void RefreshBottomButton()
     {
         bool on = Controller.Settings.BottomMode;
         BtnBottom.Content = on ? "到底模式：已开启" : "到底模式：已关闭";
@@ -521,7 +541,11 @@ public partial class MainWindow : Window
 
     private void RefreshPauseButton()
     {
-        BtnPause.Content = Controller.Paused ? "▶ 继续" : "⏸ 暂停";
+        var paused = Controller.Paused;
+        BtnPause.Content = paused ? "▶ 继续" : "⏸ 暂停";
+        BtnPause.ToolTip = paused
+            ? "继续：重新处理暂停时退回队列的当前项，随后继续队列"
+            : "暂停：立即中断当前项并退回队列，继续时重新处理（保留队列与原包）";
     }
 
     // ---------------- 顶部按钮 ----------------
@@ -585,11 +609,111 @@ public partial class MainWindow : Window
         RefreshStats();
     }
 
+    // ---------------- [第四节 新想法 3] 输出位置（原文件夹 / 自定义文件夹） ----------------
+    private bool _outputUiReady;
+    private void InitOutputDirUi()
+    {
+        ChkOriginalOutput.IsChecked = Controller.Settings.OutputOriginalDir;
+        TxtCustomOutput.Text = Controller.Settings.OutputCustomDir;
+        TxtCustomOutput.TextChanged += (_, _) =>
+        {
+            // 实时同步到内存设置：用户填完立即拖入也能生效；失焦时落盘
+            Controller.Settings.Data["output_custom_dir"] = TxtCustomOutput.Text.Trim();
+            UpdateOutputDirHint();
+        };
+        TxtCustomOutput.LostFocus += (_, _) => SaveOutputCustomDir();
+        UpdateOutputDirUi();
+        _outputUiReady = true;
+    }
+
+    private void SaveOutputCustomDir()
+    {
+        Controller.Settings.Data["output_custom_dir"] = TxtCustomOutput.Text.Trim();
+        Controller.Settings.Save();
+        UpdateOutputDirHint();
+    }
+
+    private void UpdateOutputDirUi()
+    {
+        bool original = ChkOriginalOutput.IsChecked == true;
+        CustomOutputRow.Visibility = original ? Visibility.Collapsed : Visibility.Visible;
+        UpdateOutputDirHint();
+    }
+
+    private void UpdateOutputDirHint()
+    {
+        if (ChkOriginalOutput.IsChecked == true)
+        {
+            TxtOutputHint.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var note = SettingsStore.ValidateOutputDirText(TxtCustomOutput.Text, out var hint) == null
+            ? hint
+            : "取消勾选后所有解压产物统一输出到上方文件夹；不同盘空间不足时会提前拦截。";
+        TxtOutputHint.Text = note;
+        TxtOutputHint.Visibility = string.IsNullOrEmpty(note) ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void OnOriginalOutputChanged(object sender, RoutedEventArgs e)
+    {
+        if (!_outputUiReady) return; // 恢复设置时不重复写盘/写日志
+        bool original = ChkOriginalOutput.IsChecked == true;
+        Controller.Settings.Data["output_original_dir"] = original;
+        Controller.Settings.Save();
+        UpdateOutputDirUi();
+        Log(original ? "输出位置：原文件夹输出。" : "输出位置：自定义输出文件夹。");
+    }
+
+    private void OnPickCustomOutput(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog { Title = "选择输出文件夹", InitialDirectory = AppPaths.AppRoot() };
+        if (dlg.ShowDialog(this) == true)
+        {
+            TxtCustomOutput.Text = dlg.FolderName;
+            SaveOutputCustomDir();
+        }
+    }
+
+    private void OnOpenCustomOutput(object sender, RoutedEventArgs e)
+    {
+        var dir = TxtCustomOutput.Text.Trim();
+        if (dir.Length == 0 || !Directory.Exists(dir))
+        {
+            MessageBox.Show("输出文件夹不存在或为空。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        ShellInterop.OpenPath(dir);
+    }
+
+    private void OnCustomOutputDragOver(object sender, DragEventArgs e)
+    {
+        e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+        e.Handled = true;
+    }
+
+    private void OnCustomOutputDrop(object sender, DragEventArgs e)
+    {
+        e.Handled = true;
+        if (e.Data.GetDataPresent(DataFormats.FileDrop) && e.Data.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
+        {
+            var dir = files[0];
+            if (Directory.Exists(dir))
+            {
+                TxtCustomOutput.Text = dir; // 只接受文件夹
+                SaveOutputCustomDir();
+            }
+            else
+            {
+                MessageBox.Show("请拖入文件夹，不要拖入文件。", "输出位置", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+        }
+    }
+
     private void OnPickFiles(object sender, RoutedEventArgs e)
     {
         var dlg = new OpenFileDialog { Multiselect = true, Title = "选择压缩包" };
         if (dlg.ShowDialog(this) == true)
-            Controller.AddPaths(dlg.FileNames);
+            Controller.AddPathsAsync(dlg.FileNames);
     }
 
     // ---------------- 拖放 ----------------
@@ -647,7 +771,8 @@ public partial class MainWindow : Window
             AddPluginQueue(paths);
             return;
         }
-        Controller.AddPaths(paths);
+        // [v3.7.7+] 目录枚举 / 头尾 sniff / 分卷分组全部移出 UI 线程，完成后一次性回 UI 入队
+        Controller.AddPathsAsync(paths);
     }
 
     private bool IsOverPluginPanel()

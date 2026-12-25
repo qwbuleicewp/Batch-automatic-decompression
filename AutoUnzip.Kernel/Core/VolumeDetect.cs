@@ -44,7 +44,9 @@ public static class VolumeDetect
         return IsSelfContainedGroup(map);
     }
 
-    /// <summary>规范化目录写法，用于同目录判断。</summary>
+    /// <summary>规范化目录写法，用于同目录判断与调用方目录缓存键。</summary>
+    public static string NormalizeDirKey(string? dir) => NormalizeDir(dir);
+
     private static string NormalizeDir(string? dir)
     {
         if (string.IsNullOrEmpty(dir)) return "";
@@ -84,7 +86,8 @@ public static class VolumeDetect
     ///   避免「正常\(001,002)」与「分开\1\(001)+分开\2\(002)」互相污染；
     ///   只有目录内分卷不完整时，才在其它「不完整目录组」里按编号补全（仍支持真正跨目录分卷）。
     ///   伪装名（如 2.7z.003.jpg）由 SplitVolumeInfo 解析出 stem=2.7z/num=003 即可命中。
-    public static List<string> FindVolumeGroup(string path, IEnumerable<string>? batchPaths = null)
+    public static List<string> FindVolumeGroup(string path, IEnumerable<string>? batchPaths = null,
+        IReadOnlyDictionary<string, string[]>? directoryFiles = null, bool batchPathsVerified = false)
     {
         var info = SplitVolumeInfo(path);
         if (info == null) return new List<string>();
@@ -97,15 +100,21 @@ public static class VolumeDetect
         try
         {
             var dir = System.IO.Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
-                pool.AddRange(Directory.GetFiles(dir));
+            if (!string.IsNullOrEmpty(dir))
+            {
+                // [v3.7.6+] 命中调用方按目录缓存时不再重复 Directory.GetFiles
+                if (directoryFiles != null && directoryFiles.TryGetValue(NormalizeDir(dir), out var cached))
+                    pool.AddRange(cached);
+                else if (Directory.Exists(dir))
+                    pool.AddRange(Directory.GetFiles(dir));
+            }
         }
         catch (Exception) { }
         if (batchPaths != null)
             foreach (var item in batchPaths)
             {
                 var p = ArchiveSniff.CleanPathText(item);
-                if (File.Exists(p)) pool.Add(p);
+                if (batchPathsVerified || File.Exists(p)) pool.Add(p);
             }
 
         // 按目录组织候选：dir -> (number -> path)
@@ -123,8 +132,17 @@ public static class VolumeDetect
         if (!byDir.TryGetValue(pathDir, out var ownDir)) ownDir = new Dictionary<string, string>(StringComparer.Ordinal);
         ownDir.TryAdd(number, path);
 
+        // 同一次调用里按目录缓存自包含判定，避免同目录文件头被反复读
+        var selfContained = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        bool IsSelfContainedCached(string dir, Dictionary<string, string> local)
+        {
+            if (!selfContained.TryGetValue(dir, out var ok))
+                selfContained[dir] = ok = IsSelfContainedGroup(local);
+            return ok;
+        }
+
         // 1) path 所在目录自身已完整：直接返回，绝不跨目录串组
-        if (IsSelfContainedGroup(ownDir))
+        if (IsSelfContainedCached(pathDir, ownDir))
             return ownDir.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => kv.Value).ToList();
 
         // 2) 目录内不完整：排除其它「已自成完整组」的目录，避免把两套完整分卷混拼
@@ -132,7 +150,7 @@ public static class VolumeDetect
         foreach (var kv in byDir)
         {
             if (kv.Key == pathDir) continue;
-            if (!IsSelfContainedGroup(kv.Value)) incomplete.Add(kv.Value);
+            if (!IsSelfContainedCached(kv.Key, kv.Value)) incomplete.Add(kv.Value);
         }
         // 先放 path 所在目录的卷（同编号冲突时以 path 所在目录优先），再补其它不完整目录
         var members = new Dictionary<string, string>(StringComparer.Ordinal);

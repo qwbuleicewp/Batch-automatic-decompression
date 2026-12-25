@@ -8,6 +8,8 @@ public class BuiltinEngine : IExtractEngine
 {
     public string Name => "内置 .NET 引擎";
 
+    public IExtractEngine Clone() => new BuiltinEngine();
+
     public void Cancel() { }
 
     public (bool ok, bool warning, string message) Extract(string archive, string outDir, string password)

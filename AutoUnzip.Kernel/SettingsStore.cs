@@ -10,6 +10,12 @@ public class SettingsStore
 {
     public const string DefaultFilterFileName = "filter_hashes.txt";
 
+    // 已删除的历史死配置（无任何读取点）：加载旧 settings.json 时丢弃，保存时自动清理残留键
+    private static readonly string[] LegacyRemovedKeys =
+    {
+        "external_tool_enable", "external_tool_path", "external_tool_args",
+    };
+
     // [v3.4.1+] 过滤哈希外部文件（与 passwords.txt 同风格：UTF-8 纯文本，一行一条，# 开头为注释）
     private const string FilterFileHeader =
         "# 过滤删除记录：一行一个 SHA-256 哈希（可选 TAB + 原文件名）；# 开头为注释行\n" +
@@ -65,6 +71,9 @@ public class SettingsStore
         {
             // 读坏就退回默认，不阻断启动
         }
+
+        // 丢弃旧 settings.json 中残留的历史死配置，避免加载后出现幽灵设置项
+        DropLegacyKeys();
 
         // [v3.0.7+] System.Text.Json 反序列化到 object 时，JSON 数组会得到 JsonElement 而非
         // List<object>；旧实现直接判 `is not List<object>` 就重置为空列表，导致 settings.json 里
@@ -320,6 +329,7 @@ public class SettingsStore
             try
             {
                 Directory.CreateDirectory(Dir);
+                DropLegacyKeys();
                 var tmp = Path + ".tmp";
                 File.WriteAllText(tmp, JsonSerializer.Serialize(Data, WriteOpts), new System.Text.UTF8Encoding(false));
                 File.Move(tmp, Path, overwrite: true);
@@ -329,6 +339,11 @@ public class SettingsStore
                 // 静默忽略
             }
         }
+    }
+
+    private void DropLegacyKeys()
+    {
+        foreach (var key in LegacyRemovedKeys) Data.Remove(key);
     }
 
     public static int ClampLogMode(object? value)
@@ -344,6 +359,14 @@ public class SettingsStore
 
     private string GetStr(string key, string def = "") =>
         Data.TryGetValue(key, out var v) && v != null ? v.ToString() ?? def : def;
+
+    // [不同盘并行] 解压工作线程上限：仅接受 1 / 2 / 4，其余回落保守默认 4
+    public static int ClampExtractParallel(object? value)
+    {
+        if (value is int i) return i is 1 or 2 or 4 ? i : 4;
+        if (value != null && int.TryParse(value.ToString(), out var n)) return n is 1 or 2 or 4 ? n : 4;
+        return 4;
+    }
 
     // ---- 便捷属性 ----
     public bool StrongMode => GetBool("strong_mode");
@@ -361,6 +384,112 @@ public class SettingsStore
     public bool LongNameRule => GetBool("long_name_rule", true);
     public bool FilterDelete => GetBool("filter_delete");
     public int LogMode => ClampLogMode(Data["log_mode"]);
+
+    // [不同盘并行] 工作线程上限（1/2/4，默认 4；同盘仍严格串行）。
+    public int ExtractParallel => ClampExtractParallel(Data.TryGetValue("extract_parallel", out var v) ? v : null);
+    public void SetExtractParallel(int value)
+    {
+        Data["extract_parallel"] = ClampExtractParallel(value);
+        Save();
+    }
+
+    /// <summary>[新想法1] 并行密码试解的线程上限（1~4，按 CPU 核数夹取；由在跑任务数进一步缩减）。</summary>
+    public int PasswordParallel
+    {
+        get
+        {
+            int configured = Data.TryGetValue("password_parallel", out var v) && v is int i && i > 0 ? i : 2;
+            int cpuCap = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+            return Math.Clamp(configured, 1, cpuCap);
+        }
+    }
+
+    /// <summary>[新想法 2] 运行内存加速解压（环形缓冲）总开关，默认开；满足保守条件才自动启用。</summary>
+    public bool MemAccelEnable => GetBool("mem_accel_enable", true);
+
+    /// <summary>
+    /// [第四节 新想法 3] 只做语法/存在性校验（不创建目录），供界面即时提示使用。
+    /// 返回规范化完整路径；path 为 null 表示应回退原文件夹输出，note 为面向用户的清晰原因。
+    /// </summary>
+    public static string? ValidateOutputDirText(string? raw, out string note)
+    {
+        note = "";
+        var text = (raw ?? "").Trim();
+        if (text.Length == 0)
+        {
+            note = "未填写输出文件夹，将按原文件夹输出。";
+            return null;
+        }
+        if (!System.IO.Path.IsPathRooted(text))
+        {
+            note = "输出文件夹需填写完整路径（含盘符），将按原文件夹输出。";
+            return null;
+        }
+        try
+        {
+            var invalid = System.IO.Path.GetInvalidFileNameChars();
+            var full = System.IO.Path.GetFullPath(text);
+            var root = System.IO.Path.GetPathRoot(full) ?? "";
+            var rest = full.Substring(root.Length);
+            foreach (var part in rest.Split(new[] { System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar },
+                         StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (part.IndexOfAny(invalid) >= 0)
+                {
+                    note = $"输出文件夹路径含非法字符，将按原文件夹输出：{text}";
+                    return null;
+                }
+            }
+            if (File.Exists(full))
+            {
+                note = $"输出文件夹指向的是文件而非文件夹，将按原文件夹输出：{full}";
+                return null;
+            }
+            if (!Directory.Exists(full))
+                note = $"输出文件夹不存在，解压时将自动创建：{full}";
+            return full.TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+        }
+        catch (Exception ex)
+        {
+            note = $"输出文件夹路径无效（{ex.Message}），将按原文件夹输出：{text}";
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// [第四节 新想法 3] 解析本次拖入生效的自定义输出目录：
+    /// 勾选「原文件夹输出」时返回 null；未勾选且路径有效时自动创建目录并返回完整路径；
+    /// 空/非法/创建失败均回退 null，并通过 note 给出清晰提示（不抛异常）。
+    /// </summary>
+    public string? ResolveOutputDir(out string note)
+    {
+        note = "";
+        if (OutputOriginalDir) return null;
+        var full = ValidateOutputDirText(OutputCustomDir, out note);
+        if (full == null) return null;
+        try
+        {
+            if (!Directory.Exists(full))
+            {
+                Directory.CreateDirectory(full);
+                note = $"已自动创建输出文件夹：{full}";
+            }
+            else if (note.Length > 0)
+            {
+                note = "";
+            }
+            return full;
+        }
+        catch (Exception ex)
+        {
+            note = $"无法创建/访问输出文件夹（{ex.Message}），已回退原文件夹输出：{full}";
+            return null;
+        }
+    }
+
+    // [第四节 新想法 3] 输出位置：默认勾选「原文件夹输出」；取消勾选后使用自定义输出文件夹
+    public bool OutputOriginalDir => GetBool("output_original_dir", true);
+    public string OutputCustomDir => GetStr("output_custom_dir", "").Trim();
 
     // ---- [v3.7.0+] 解压哈希记录 / Krokiet 查重设置 ----
     /// <summary>解压成功后是否记录哈希并查重提醒（默认开）。</summary>

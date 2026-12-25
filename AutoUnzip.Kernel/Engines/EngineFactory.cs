@@ -14,6 +14,9 @@ public static class EngineFactory
         return new BuiltinEngine();
     }
 
+    /// <summary>[新想法1] 按同配置构造独立引擎实例，供并行密码试解线程独占（避免共享 CliEngine._proc）。</summary>
+    public static IExtractEngine BuildIndependent(IExtractEngine template) => template.Clone();
+
     public static string? FindBandizip(string custom = "")
     {
         var candidates = new List<string>();

@@ -39,9 +39,11 @@
         <Border DockPanel.Dock="Bottom" Padding="10,0,10,8" Background="#f0f0f0">
             <DockPanel>
                 <Button x:Name="BtnStop" Content="⏹ 终止" DockPanel.Dock="Right"
-                        Click="OnStopAll" Padding="10,3"/>
+                        Click="OnStopAll" Padding="10,3"
+                        ToolTip="终止：立即中断当前解压并清空整个队列（原包保留，不恢复）"/>
                 <Button x:Name="BtnPause" Content="⏸ 暂停" DockPanel.Dock="Right"
-                        Margin="0,0,8,0" Click="OnTogglePause" Padding="10,3"/>
+                        Margin="0,0,8,0" Click="OnTogglePause" Padding="10,3"
+                        ToolTip="暂停：立即中断当前项并退回队列，继续时重新处理（保留队列与原包）"/>
                 <TextBlock x:Name="LblStats" VerticalAlignment="Center" Margin="12,0,0,0"
                            Text="成功 0 ｜ 跳过 0 ｜ 失败 0"/>
                 <ProgressBar x:Name="Progress" Width="160" Height="16" IsIndeterminate="True"
@@ -124,6 +126,31 @@
                                        Foreground="#555555" VerticalAlignment="Center"
                                        TextWrapping="Wrap"/>
                         </DockPanel>
+                    </Border>
+                    <!-- [第四节 新想法 3] 输出位置（常驻一行；取消勾选后展开自定义输出文件夹行） -->
+                    <Border DockPanel.Dock="Top" Margin="0,0,0,6" Padding="6,3"
+                            Background="#f8fafc" BorderBrush="#d8e0e8" BorderThickness="1" CornerRadius="4">
+                        <StackPanel>
+                            <CheckBox x:Name="ChkOriginalOutput" Content="原文件夹输出（默认勾选；取消勾选后解压到下方指定文件夹）"
+                                      IsChecked="True" Checked="OnOriginalOutputChanged" Unchecked="OnOriginalOutputChanged"
+                                      VerticalAlignment="Center"/>
+                            <Border x:Name="CustomOutputRow" Visibility="Collapsed" Margin="0,4,0,0" Padding="6"
+                                    Background="#f2f7ff" BorderBrush="#9ab8dc" BorderThickness="1" CornerRadius="4"
+                                    AllowDrop="True" DragOver="OnCustomOutputDragOver" Drop="OnCustomOutputDrop">
+                                <DockPanel>
+                                    <Button Content="打开" DockPanel.Dock="Right" Padding="10,2"
+                                            Click="OnOpenCustomOutput"
+                                            ToolTip="打开当前填写的输出文件夹"/>
+                                    <Button Content="选择…" DockPanel.Dock="Right" Margin="6,0,0,0" Padding="10,2"
+                                            Click="OnPickCustomOutput"
+                                            ToolTip="浏览选择输出文件夹"/>
+                                    <TextBox x:Name="TxtCustomOutput" VerticalContentAlignment="Center"
+                                             ToolTip="可手填完整文件夹路径，或直接把文件夹拖到这里"/>
+                                </DockPanel>
+                            </Border>
+                            <TextBlock x:Name="TxtOutputHint" Visibility="Collapsed" Margin="2,2,0,0"
+                                       Foreground="#a05000" FontSize="11" TextWrapping="Wrap"/>
+                        </StackPanel>
                     </Border>
                     <DataGrid x:Name="QueueGrid" AutoGenerateColumns="False" IsReadOnly="True"
                               CanUserAddRows="False" HeadersVisibility="Column"

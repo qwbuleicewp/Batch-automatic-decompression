@@ -20,6 +20,7 @@ public class BallWindow : Window
     private double _size0;
     // [v3.2.3+] 文件拖入悬停中：避免把「放下文件」误判成小球左键单击（红叉态会退出悬浮球）
     private bool _dropHover;
+    private ContextMenu? _menu;
 
     // [v3.2.3+] 取屏幕绝对光标位置（物理像素），再按当前 DPI 换算成 WPF 单位。
     // Python 版用的是 event.x_root/y_root；旧 C# 移植误用 e.GetPosition(null)——
@@ -274,8 +275,9 @@ public class BallWindow : Window
             // [v3.2.4+] 旧实现只 AddPaths 不改球态：上一次的 success/failed 图标会一直挂着不变。
             // 新文件真正入队（added>0）后立即切回 busy 转圈，worker 的 Busy(true/false) 会继续驱动，
             // 批次结束由 OnBatchFinished 落新结果图标。无文件真正入队（重复/过滤）则保持原状。
-            int added = _main.Controller.AddPaths(files.ToList());
-            if (added > 0) SetState("busy");
+            // [v3.7.7+] 走与 HandleDrop 相同的后台展开入口；回调在 BallWindow UI 线程执行
+            _main.Controller.AddPathsAsync(files.ToList(),
+                onAdded: added => { if (added > 0) SetState("busy"); });
         }
         e.Handled = true;
         // 给随后的 MouseUp 留个标记窗口，之后自动清除，避免影响下次单击
@@ -293,15 +295,24 @@ public class BallWindow : Window
         var strongItem = new MenuItem { Header = "强转模式", IsCheckable = true, IsChecked = _main.Controller.Settings.StrongMode };
         strongItem.Click += (_, _) =>
         {
-            _main.Controller.Settings.Data["strong_mode"] = strongItem.IsChecked;
+            // [v4.0.0+] WPF MenuItem.OnClick 先触发 Click 再翻转 IsChecked：
+            // 旧实现直接读 IsChecked 拿到旧值，导致右键切换根本没生效。改为按当前设置取反。
+            var next = !_main.Controller.Settings.StrongMode;
+            _main.Controller.Settings.Data["strong_mode"] = next;
             _main.Controller.Settings.Save();
+            _main.RefreshStrongButton();
+            Dispatcher.BeginInvoke(new Action(() => strongItem.IsChecked = _main.Controller.Settings.StrongMode));
         };
         // [v3.6.0+] 直接解压到底模式
         var bottomItem = new MenuItem { Header = "到底模式", IsCheckable = true, IsChecked = _main.Controller.Settings.BottomMode };
         bottomItem.Click += (_, _) =>
         {
-            _main.Controller.Settings.Data["bottom_mode"] = bottomItem.IsChecked;
+            var next = !_main.Controller.Settings.BottomMode;
+            _main.Controller.Settings.Data["bottom_mode"] = next;
             _main.Controller.Settings.Save();
+            _main.RefreshBottomButton();
+            // 延后同步勾选态，避免 OnClick 随后的自动翻转把它改回去
+            Dispatcher.BeginInvoke(new Action(() => bottomItem.IsChecked = _main.Controller.Settings.BottomMode));
             // [v3.6.7+] 切换后立即更新待机像素脸
             RefreshFace();
         };
@@ -316,6 +327,7 @@ public class BallWindow : Window
         menu.Items.Add(new Separator());
         menu.Items.Add(minItem);
         menu.Items.Add(closeItem);
+        _menu = menu;
         menu.IsOpen = true;
         e.Handled = true;
     }

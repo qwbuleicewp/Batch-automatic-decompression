@@ -50,6 +50,36 @@ public static class FileOps
         catch (Exception) { return null; }
     }
 
+    /// <summary>
+    /// [新想法 2] 严格校验压缩包内相对路径并解析到 outDir 下的安全绝对路径。
+    /// 拦截：绝对路径、盘符、UNC、NTFS 数据流冒号、.. / .、非法文件名字符、Windows 末尾点/空格、
+    /// 以及任何解析后逃出 outDir 的路径；任何异常或不合法返回 null。
+    /// </summary>
+    public static string? SafePathUnder(string outDir, string relativeName)
+    {
+        if (string.IsNullOrWhiteSpace(outDir) || string.IsNullOrWhiteSpace(relativeName)) return null;
+        var name = relativeName.Replace('\\', '/');
+        if (name.StartsWith('/') || name.Contains(':')) return null;
+        var parts = name.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0) return null;
+        foreach (var part in parts)
+        {
+            if (part is "." or "..") return null;
+            if (part.Length == 0 || part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return null;
+            if (part.EndsWith(' ') || part.EndsWith('.')) return null;
+        }
+        try
+        {
+            var fullRoot = Path.GetFullPath(outDir)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var prefix = fullRoot + Path.DirectorySeparatorChar;
+            var fullDest = Path.GetFullPath(Path.Combine(fullRoot, Path.Combine(parts)));
+            if (!fullDest.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
+            return fullDest;
+        }
+        catch (Exception) { return null; }
+    }
+
     /// <summary>取下一个临时名计数器（供分卷改名等临时命名用）。</summary>
     public static int NextStageCounter() => Interlocked.Increment(ref _stageCounter);
 
@@ -236,7 +266,17 @@ public static class FileOps
                 }
             }
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(target)!);
-            if (Directory.Exists(entry)) Directory.Move(entry, target);
+            if (Directory.Exists(entry))
+            {
+                // [第四节 新想法 3] 自定义输出目录可能在另一块盘：Directory.Move 跨卷失败时回退逐文件合并
+                try { Directory.Move(entry, target); }
+                catch (Exception)
+                {
+                    var mergeError = MergeTree(entry, target, overwrite);
+                    if (mergeError != null) return mergeError;
+                    try { Directory.Delete(entry, true); } catch (Exception) { }
+                }
+            }
             else File.Move(entry, target);
         }
         catch (Exception ex) { return ex.Message; }
