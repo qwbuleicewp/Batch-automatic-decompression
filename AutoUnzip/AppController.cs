@@ -266,6 +266,7 @@ public class AppController
         ThreadLog(Settings.MemAccelEnable
             ? "  · 运行内存加速：已启用（ZIP/TAR 解压后总大小 ≤ 空余物理内存 80% 时自动走环形缓冲）"
             : "  · 运行内存加速：已关闭（mem_accel_enable=false）");
+        ThreadLog("  · 并行碰撞密码：自适应（上限由 password_parallel 设置；实时按 CPU、可用物理内存 80% 安全线 − 512MB 预留、解压后总大小、在跑任务数动态夹取；可用内存 <1GB 强制并发 1）");
     }
 
     public void Shutdown()

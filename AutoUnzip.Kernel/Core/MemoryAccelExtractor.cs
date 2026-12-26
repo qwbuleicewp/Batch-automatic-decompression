@@ -57,6 +57,31 @@ public static class MemoryAccelExtractor
     /// <summary>测试注入：在落盘每个条目时注入异常；返回 null 表示正常。</summary>
     public static Func<string, Exception?>? InjectWriteError { get; set; }
 
+    /// <summary>
+    /// 集中判定内存加速的 80% 内存门槛：解压后总大小 ≤ 可用物理内存 × 80%，
+    /// 等价于「空余物理内存 ≥ 1.25 × 解压后总大小」。
+    /// availableBytes 为 null 时实时查询 Win32（仍受 AvailableMemoryOverride 注入）。
+    /// </summary>
+    public static (bool Allowed, long ThresholdBytes, long AvailableBytes, string Reason)
+        EvaluateAdmission(long estimatedBytes, long? availableBytes = null)
+    {
+        var avail = availableBytes ?? MemoryStatus.AvailablePhysicalMemoryBytes();
+        if (avail == null || avail.Value <= 0)
+            return (false, 0, 0, "无法查询空余物理内存");
+
+        var threshold = (long)(avail.Value * AvailableMemoryRatio);
+        double rawRequired = estimatedBytes > 0 ? estimatedBytes / AvailableMemoryRatio : 0;
+        var required = rawRequired >= long.MaxValue ? long.MaxValue : (long)Math.Ceiling(rawRequired);
+        var note = $"可用 {Mb(avail.Value)} MB（需空余 ≥ 1.25×，即 ≥ {Mb(required)} MB）";
+        if (estimatedBytes <= 0)
+            return (false, threshold, avail.Value, $"解压后大小未知/为空：{note}");
+        if (estimatedBytes > threshold)
+            return (false, threshold, avail.Value,
+                $"解压后约 {Mb(estimatedBytes)} MB > 可用内存 80%（阈值 {Mb(threshold)} MB），{note}");
+        return (true, threshold, avail.Value,
+            $"解压后约 {Mb(estimatedBytes)} MB ≤ 可用内存 80%（阈值 {Mb(threshold)} MB），{note}");
+    }
+
     private sealed record ZipEntryInfo(string Name, long Size, uint Crc32, bool IsDirectory, bool IsUnsafe);
 
     /// <summary>
@@ -104,19 +129,18 @@ public static class MemoryAccelExtractor
                 return Skip("TAR 目录不可靠：" + inspectNote);
         }
 
-        var avail = MemoryStatus.AvailablePhysicalMemoryBytes();
-        if (avail == null || avail.Value <= 0)
-            return Skip("无法查询空余物理内存");
+        var admission = EvaluateAdmission(estimated);
+        if (!admission.Allowed)
+            return SkipMemoryGate(admission.Reason, estimated,
+                admission.AvailableBytes, admission.ThresholdBytes);
 
-        var threshold = (long)(avail.Value * AvailableMemoryRatio);
-        if (estimated <= 0 || estimated > threshold)
-            return Skip($"解压后约 {Mb(estimated)} MB > 可用内存 80%（可用 {Mb(avail.Value)} MB）",
-                estimated, avail, threshold);
+        var avail = admission.AvailableBytes;
+        var threshold = admission.ThresholdBytes;
 
         var blocks = RingBufferWriter.DefaultBlockCount;
         var blockSize = RingBufferWriter.DefaultBlockSize;
         log($"  · 内存加速：解压后约 {Mb(estimated)} MB ≤ 可用内存 80%" +
-            $"（可用 {Mb(avail.Value)} MB），环形缓冲 {blocks} × {Mb(blockSize)} MB");
+            $"（可用 {Mb(avail)} MB），环形缓冲 {blocks} × {Mb(blockSize)} MB");
 
         try
         {
@@ -209,12 +233,22 @@ public static class MemoryAccelExtractor
         if (abort()) throw new OperationCanceledException();
     }
 
+    /// <summary>格式/加密/分卷/ZIP64 等准入条件不满足，完整回退常规流程。</summary>
     private static MemoryAccelResult Skip(string reason, long? estimated = null,
         long? avail = null, long? threshold = null)
     {
         Interlocked.Increment(ref RingBufferWriter.FallbackCount);
-        return new MemoryAccelResult(MemoryAccelOutcome.NotApplicable, reason,
-            null, estimated, avail, threshold);
+        return new MemoryAccelResult(MemoryAccelOutcome.NotApplicable,
+            "准入条件不满足：" + reason, null, estimated, avail, threshold);
+    }
+
+    /// <summary>80% 内存门槛不满足（总大小超阈值 / 无法查询可用内存），完整回退常规流程。</summary>
+    private static MemoryAccelResult SkipMemoryGate(string reason, long? estimated = null,
+        long? avail = null, long? threshold = null)
+    {
+        Interlocked.Increment(ref RingBufferWriter.FallbackCount);
+        return new MemoryAccelResult(MemoryAccelOutcome.NotApplicable,
+            "内存门槛不满足：" + reason, null, estimated, avail, threshold);
     }
 
     private static string Mb(long bytes) => $"{(bytes / (1024.0 * 1024.0)):0.##}";

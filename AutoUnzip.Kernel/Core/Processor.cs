@@ -74,16 +74,26 @@ public class Processor
         lock (_activeLock) _activeTrialEngines.Remove(eng);
     }
 
-    /// <summary>[新想法1] 计算本包并行试解度：上限 ≤4、按 CPU 夹取、按在跑批量任务数缩减（最低 1）。</summary>
-    private int ResolveParallelDegree(out int configured, out int cpuCap, out int activeTasks)
+    /// <summary>
+    /// [v4.0.0 自适应快速碰撞密码] 按实时空余物理内存 + CPU + 在跑任务数 + 解压后总大小计算并发度。
+    /// 解压后大小未知时传 0（不按大小限流）；内存查询失败由 AdaptiveParallel.Resolve 保守处理。
+    /// </summary>
+    private AdaptiveParallelPlan ResolveParallelDegree(double uncompressedSizeMB)
     {
-        cpuCap = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
-        configured = _parallelLimitOverride.HasValue
-            ? Math.Clamp(_parallelLimitOverride.Value, 1, 4)
+        int configured = _parallelLimitOverride.HasValue
+            ? Math.Clamp(_parallelLimitOverride.Value, 1, AdaptiveParallel.MaxDegree)
             : _settings.PasswordParallel;
-        int maxDegree = Math.Min(configured, cpuCap);
-        activeTasks = Math.Max(1, _activeTasksProvider?.Invoke() ?? 1);
-        return Math.Max(1, Math.Min(maxDegree, maxDegree - (activeTasks - 1)));
+        int activeTasks = Math.Max(1, _activeTasksProvider?.Invoke() ?? 1);
+        return AdaptiveParallel.Resolve(configured, activeTasks, _settings.MemAccelEnable, uncompressedSizeMB);
+    }
+
+    /// <summary>输出自适应并发度决策明细，便于用户核对限流原因。</summary>
+    private void LogParallelDecision(AdaptiveParallelPlan plan, string prefix)
+    {
+        _log($"{prefix}并发上限 {plan.Degree}（CPU {Environment.ProcessorCount} 核 / 设置 {plan.Configured} / " +
+             $"可用内存 {plan.AvailMB:0.#} MB / 预算 {plan.MemBudgetMB:0.#} MB / " +
+             $"解压后约 {plan.UncompressedSizeMB:0.#} MB / 内存加速{(plan.MemAccelEnabled ? "开" : "关")} / " +
+             $"在跑任务 {plan.ActiveTasks} / 限流：{plan.LimitReason}）");
     }
 
     public FileReport ProcessOne(string path, IEnumerable<string>? batchPaths = null, string placeMode = "archive",
@@ -516,18 +526,25 @@ public class Processor
             }
         }
 
-        // [新想法1] 并行碰撞密码：按候选顺序分批启动有上限的独立线程（每线程独立 Engine + 独立 stage）。
+        // [v4.0.0 自适应快速碰撞密码] 解压后总大小由空间预检的 NeededBytes 折算（除以安全系数），
+        // 未知时传 0；并行试解按实时内存动态决定并发度，并在途按滑动窗口补发候选消除批间空等。
         // 同批多个命中时以顺序靠前者为准；命中后立即取消顺序更靠后的线程，等待靠前者结束以保证确定性。
         // 全部失败或并行异常 → 自动回退单线程串行重试一次，绝不因并行引入假失败。
-        var degree = ResolveParallelDegree(out var configured, out var cpuCap, out var activeTasks);
+        double uncompressedSizeMB = space.NeededBytes is long neededBytes && neededBytes > 0
+            ? neededBytes / SpacePrecheck.SafetyFactor / (1024.0 * 1024.0)
+            : 0;
+        var plan = ResolveParallelDegree(uncompressedSizeMB);
+        int degree = plan.Degree;
         bool tryParallel = !found && !Aborted && degree >= 2
             && candidates.Count >= 2 && _engine is not BuiltinEngine;
+        // 无论是否启动并行，都输出一次自适应决策明细，便于用户核对限流原因
+        if (!found && !Aborted)
+            LogParallelDecision(plan, tryParallel ? "  · 并行试解启动：" : "  · 并行试解评估：");
         if (tryParallel)
         {
-            _log($"  · 并行试解启动：并发上限 {degree}（CPU {Environment.ProcessorCount} 核 / 设置 {configured} / 在跑任务 {activeTasks}）");
             TryDeleteDir(stage);
             var parallel = TryPasswordParallel(archive, parent, candidates, preTriedEmpty, emptyProbe,
-                degree, reasons, ref triedIndex);
+                uncompressedSizeMB, reasons, ref triedIndex);
             if (parallel.Cancelled || Aborted)
             {
                 _cancelled = true;
@@ -1329,190 +1346,235 @@ public class Processor
     }
 
     /// <summary>
-    /// 有上限分批并行试解：同批 degree 个候选各自独占 Engine.Clone() 与 MakeStageDir(parent)。
-    /// 候选顺序语义完全由「按 index 升序遍历收集结果」保证；取消只作用于已确定不可能胜出的线程。
+    /// [v4.0.0] 有上限滑动窗口并行试解：每轮派发前实时重算并发度，在途线程数始终 ≤ degree；
+    /// 任一槽位完成即刻补发下一个候选，消除分批屏障空等。每个候选独占 EngineFactory.BuildIndependent(_engine)
+    /// 与 FileOps.MakeStageDir(parent)。候选顺序语义由「按 Index 升序收集结果」保证；
+    /// 命中后取消所有 Index &gt; 命中者 的在途线程，等待 Index ≤ 命中者 的在途线程结束再收集。
     /// </summary>
     private ParallelTrialOutcome TryPasswordParallel(string archive, string parent, List<string> candidates,
         bool preTriedEmpty, (bool ok, bool warning, string message)? emptyProbe,
-        int degree, List<string> reasons, ref int triedIndex)
+        double uncompressedSizeMB, List<string> reasons, ref int triedIndex)
     {
         var outcome = new ParallelTrialOutcome();
-        TrialSlot?[]? slots = null;
-        int cursor = 0;
+        var window = new List<TrialSlot>(); // 按 Index 升序：已派发但尚未收集/清理的槽位
+        int nextIndex = 0;
+        int lastDegree = 0;
+        var lastDegreeLog = DateTime.MinValue;
         try
         {
-            while (cursor < candidates.Count)
+            while (true)
             {
-                if (Aborted) { outcome.Cancelled = true; return outcome; }
-                int batchCount = Math.Min(degree, candidates.Count - cursor);
-                slots = new TrialSlot?[batchCount];
-                for (int k = 0; k < batchCount; k++)
+                if (Aborted)
                 {
-                    int index = cursor + k;
-                    string password = candidates[index];
-                    var slot = new TrialSlot { Index = index, Password = password };
-                    slots[k] = slot;
-                    // 空密码预试结果复用：不占线程、不重复调用引擎，日志/顺序仍按候选位置输出
-                    if (preTriedEmpty && password.Length == 0 && emptyProbe.HasValue)
-                    {
-                        slot.Result = new TrialResult
-                        {
-                            Ok = emptyProbe.Value.ok,
-                            Warning = emptyProbe.Value.warning,
-                            Message = emptyProbe.Value.message,
-                        };
-                        continue;
-                    }
-                    IExtractEngine engine;
-                    string? trialStage;
-                    try
-                    {
-                        // 必须按同配置构造独立实例：CliEngine._proc 共享单字段不可跨线程复用
-                        engine = EngineFactory.BuildIndependent(_engine);
-                        trialStage = FileOps.MakeStageDir(parent);
-                    }
-                    catch (Exception ex)
-                    {
-                        slot.Result = new TrialResult { Message = $"{ex.GetType().Name}: {ex.Message}" };
-                        continue;
-                    }
-                    if (trialStage == null)
-                    {
-                        slot.Result = new TrialResult { Message = $"无法在 {parent} 创建临时目录（可能无写权限）" };
-                        continue;
-                    }
-                    slot.Engine = engine;
-                    slot.Stage = trialStage;
-                    RegisterTrialEngine(engine);
-                    var captured = slot;
-                    slot.Thread = new Thread(() =>
-                    {
-                        try
-                        {
-                            var (ok, warn, msg) = engine.Extract(archive, trialStage, password);
-                            bool cancelled = CliEngine.IsCancelled(msg) || Aborted;
-                            captured.Result = new TrialResult
-                            {
-                                Ok = ok && !cancelled,
-                                Warning = warn,
-                                Message = msg,
-                                Cancelled = cancelled,
-                            };
-                        }
-                        catch (Exception ex)
-                        {
-                            captured.Result = new TrialResult
-                            {
-                                Message = $"{ex.GetType().Name}: {ex.Message}",
-                                Cancelled = Aborted,
-                            };
-                        }
-                    })
-                    { IsBackground = true, Name = $"pwd-try-{index + 1}" };
-                    slot.Thread.Start();
+                    CancelSlots(window);
+                    WaitSlots(window);
+                    CleanupSlots(window, null);
+                    _cancelled = true;
+                    outcome.Cancelled = true;
+                    return outcome;
                 }
 
-                // 监控本批：暂停/终止立即 Kill 全部子进程；任一命中立即取消顺序更靠后的线程，
-                // 同时等待顺序更靠前的候选结束，确保「多个同时命中取最靠前者」的确定性。
-                bool batchDone = false;
-                while (!batchDone)
+                // 每轮派发前按实时内存重算并发度；仅在档位变化时写一行简短日志并限频，避免内存抖动刷屏
+                int degree = Math.Max(1, ResolveParallelDegree(uncompressedSizeMB).Degree);
+                if (lastDegree != 0 && degree != lastDegree)
                 {
+                    var now = DateTime.UtcNow;
+                    if (now - lastDegreeLog >= TimeSpan.FromSeconds(1) || (degree == 1 && lastDegree > 1))
+                    {
+                        _log($"  · 并行试解并发度实时调整为 {degree}（在途 " +
+                             $"{window.Count(s => s.Thread?.IsAlive == true)} / 已派发 {nextIndex}）");
+                        lastDegreeLog = now;
+                    }
+                }
+                lastDegree = degree;
+
+                // 任一命中：取消 Index > 命中者 的线程，等待 Index ≤ 命中者 结束，按索引升序收集
+                var hit = window.Where(s => s.Result?.Ok == true).OrderBy(s => s.Index).FirstOrDefault();
+                if (hit != null)
+                {
+                    foreach (var s in window)
+                        if (s.Index > hit.Index) TryCancelEngine(s.Engine);
+                    foreach (var s in window)
+                        if (s.Index <= hit.Index) WaitSlot(s);
                     if (Aborted)
                     {
-                        CancelSlots(slots);
+                        CancelSlots(window);
+                        WaitSlots(window);
+                        CleanupSlots(window, null);
                         _cancelled = true;
-                        WaitSlots(slots);
-                        CleanupSlots(slots, null);
                         outcome.Cancelled = true;
                         return outcome;
                     }
-                    var hit = slots.Where(s => s?.Result?.Ok == true).OrderBy(s => s!.Index).FirstOrDefault();
-                    if (hit != null)
-                    {
-                        foreach (var s in slots)
-                            if (s != null && s.Index > hit.Index && s.Thread?.IsAlive == true)
-                                TryCancelEngine(s.Engine);
-                        if (slots.Where(s => s != null && s.Index <= hit.Index)
-                            .All(s => s!.Thread == null || !s.Thread.IsAlive))
-                            batchDone = true;
-                    }
-                    if (!slots.Any(s => s?.Thread?.IsAlive == true)) batchDone = true;
-                    if (!batchDone) Thread.Sleep(10);
-                }
-
-                TrialSlot? winner = null;
-                bool structural = false;
-                foreach (var slot in slots)
-                {
-                    if (slot == null) continue;
-                    triedIndex++;
-                    outcome.TriedCount++;
-                    var r = slot.Result;
-                    if (r == null)
-                    {
-                        WaitSlot(slot);
-                        r = slot.Result;
-                    }
-                    if (r == null) continue;
-                    if (r.Cancelled || CliEngine.IsCancelled(r.Message))
-                    {
-                        if (Aborted)
-                        {
-                            CancelSlots(slots);
-                            WaitSlots(slots);
-                            CleanupSlots(slots, null);
-                            _cancelled = true;
-                            outcome.Cancelled = true;
-                            return outcome;
-                        }
-                        continue; // 命中后主动取消的败者，不记为密码失败
-                    }
-                    if (r.Ok)
-                    {
-                        if (winner == null)
-                        {
-                            winner = slot;
-                            _log($"    - 第 {triedIndex} 个密码（{PasswordRules.DisplayPassword(slot.Password)}）命中（并行试解）");
-                        }
-                        continue;
-                    }
-                    var reason = ClassifyFailure(r.Message);
-                    reasons.Add(reason);
-                    _log($"    - 第 {triedIndex} 个密码（{PasswordRules.DisplayPassword(slot.Password)}）失败：{reason}");
-                    if (IsStructuralError(reason)) structural = true;
-                }
-
-                if (winner != null)
-                {
-                    CancelSlots(slots);
-                    WaitSlots(slots);
-                    CleanupSlots(slots, winner);
-                    _log($"  · 并行试解命中第 {winner.Index + 1} 个密码，已取消其余试解线程并清理临时目录");
+                    var prefix = window.Where(s => s.Index <= hit.Index).OrderBy(s => s.Index).ToList();
+                    // 同时在途多个命中时，只取索引最靠前者为胜者，其余命中仅计数不覆盖结果
+                    var winner = prefix.FirstOrDefault(s => s.Result?.Ok == true);
+                    foreach (var s in prefix)
+                        CollectSlot(s, reasons, ref triedIndex, outcome, ReferenceEquals(s, winner));
+                    CancelSlots(window);
+                    WaitSlots(window);
+                    CleanupSlots(window, winner);
+                    if (winner != null)
+                        _log($"  · 并行试解命中第 {winner.Index + 1} 个密码，已取消其余试解线程并清理临时目录");
                     outcome.Winner = winner;
                     return outcome;
                 }
-                CleanupSlots(slots, null);
-                slots = null;
+
+                // 按索引升序收集已完成前缀；已收集的非胜者立刻清理，不积压 stage
+                bool structural = false;
+                for (int k = 0; k < window.Count; )
+                {
+                    var slot = window[k];
+                    if (slot.Result == null)
+                    {
+                        if (slot.Thread?.IsAlive == true) break;
+                        WaitSlot(slot);
+                    }
+                    window.RemoveAt(k);
+                    if (CollectSlot(slot, reasons, ref triedIndex, outcome))
+                    {
+                        CancelSlots(window);
+                        WaitSlots(window);
+                        CleanupSlots(window, slot);
+                        _log($"  · 并行试解命中第 {slot.Index + 1} 个密码，已取消其余试解线程并清理临时目录");
+                        outcome.Winner = slot;
+                        return outcome;
+                    }
+                    var r = slot.Result;
+                    bool isStructural = r != null && !r.Cancelled && !CliEngine.IsCancelled(r.Message)
+                        && IsStructuralError(ClassifyFailure(r.Message));
+                    CleanupSlots(new[] { slot }, null);
+                    if (isStructural) { structural = true; break; }
+                }
                 if (structural)
                 {
+                    CancelSlots(window);
+                    WaitSlots(window);
+                    CleanupSlots(window, null);
                     _log("    - 结构性错误，停止尝试其余密码");
                     return outcome;
                 }
-                cursor += batchCount;
+
+                // 滑动窗口补发：在途试解线程数始终 ≤ 当前实时 degree；
+                // 同时限制 window 总槽位数，避免小索引候选长时间卡住时积压大量已结束槽位与空 stage 目录
+                int running = window.Count(s => s.Thread?.IsAlive == true);
+                while (running < degree && window.Count < degree + AdaptiveParallel.MaxDegree
+                       && nextIndex < candidates.Count)
+                {
+                    int index = nextIndex++;
+                    var slot = CreateTrialSlot(archive, parent, candidates[index], index,
+                        preTriedEmpty, emptyProbe);
+                    window.Add(slot);
+                    if (slot.Thread?.IsAlive == true) running++;
+                }
+
+                if (nextIndex >= candidates.Count && window.Count == 0) break;
+                Thread.Sleep(10);
             }
         }
         catch (Exception ex)
         {
             outcome.Fatal = $"{ex.GetType().Name}: {ex.Message}";
             _log($"  ! 并行试解异常：{outcome.Fatal}");
-            if (slots != null)
-            {
-                CancelSlots(slots);
-                WaitSlots(slots);
-                CleanupSlots(slots, null);
-            }
+            CancelSlots(window);
+            WaitSlots(window);
+            CleanupSlots(window, null);
         }
         return outcome;
+    }
+
+    /// <summary>构造单个试解槽位：空密码预试结果直接复用（不占线程），否则独占 Engine 与 stage 启动线程。</summary>
+    private TrialSlot CreateTrialSlot(string archive, string parent, string password, int index,
+        bool preTriedEmpty, (bool ok, bool warning, string message)? emptyProbe)
+    {
+        var slot = new TrialSlot { Index = index, Password = password };
+        // 空密码预试结果复用：不占线程、不重复调用引擎，日志/顺序仍按候选位置输出
+        if (preTriedEmpty && password.Length == 0 && emptyProbe.HasValue)
+        {
+            slot.Result = new TrialResult
+            {
+                Ok = emptyProbe.Value.ok,
+                Warning = emptyProbe.Value.warning,
+                Message = emptyProbe.Value.message,
+            };
+            return slot;
+        }
+        IExtractEngine engine;
+        string? trialStage;
+        try
+        {
+            // 必须按同配置构造独立实例：CliEngine._proc 共享单字段不可跨线程复用
+            engine = EngineFactory.BuildIndependent(_engine);
+            trialStage = FileOps.MakeStageDir(parent);
+        }
+        catch (Exception ex)
+        {
+            slot.Result = new TrialResult { Message = $"{ex.GetType().Name}: {ex.Message}" };
+            return slot;
+        }
+        if (trialStage == null)
+        {
+            slot.Result = new TrialResult { Message = $"无法在 {parent} 创建临时目录（可能无写权限）" };
+            return slot;
+        }
+        slot.Engine = engine;
+        slot.Stage = trialStage;
+        RegisterTrialEngine(engine);
+        var captured = slot;
+        slot.Thread = new Thread(() =>
+        {
+            try
+            {
+                var (ok, warn, msg) = engine.Extract(archive, trialStage, password);
+                bool cancelled = CliEngine.IsCancelled(msg) || Aborted;
+                captured.Result = new TrialResult
+                {
+                    Ok = ok && !cancelled,
+                    Warning = warn,
+                    Message = msg,
+                    Cancelled = cancelled,
+                };
+            }
+            catch (Exception ex)
+            {
+                captured.Result = new TrialResult
+                {
+                    Message = $"{ex.GetType().Name}: {ex.Message}",
+                    Cancelled = Aborted,
+                };
+            }
+        })
+        { IsBackground = true, Name = $"pwd-try-{index + 1}" };
+        slot.Thread.Start();
+        return slot;
+    }
+
+    /// <summary>按候选顺序收集一个已结束槽位的结果；返回 true 表示该槽位命中。</summary>
+    private bool CollectSlot(TrialSlot slot, List<string> reasons, ref int triedIndex,
+        ParallelTrialOutcome outcome, bool logHit = true)
+    {
+        triedIndex++;
+        outcome.TriedCount++;
+        var r = slot.Result;
+        if (r == null) return false;
+        if (r.Cancelled || CliEngine.IsCancelled(r.Message))
+        {
+            if (Aborted)
+            {
+                _cancelled = true;
+                outcome.Cancelled = true;
+            }
+            return false; // 命中后主动取消的败者，不记为密码失败
+        }
+        if (r.Ok)
+        {
+            if (logHit)
+                _log($"    - 第 {triedIndex} 个密码（{PasswordRules.DisplayPassword(slot.Password)}）命中（并行试解）");
+            return true;
+        }
+        var reason = ClassifyFailure(r.Message);
+        reasons.Add(reason);
+        _log($"    - 第 {triedIndex} 个密码（{PasswordRules.DisplayPassword(slot.Password)}）失败：{reason}");
+        return false;
     }
 
     private static void TryCancelEngine(IExtractEngine? engine)
