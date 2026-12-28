@@ -2924,7 +2924,7 @@ public partial class MainWindow : Window
             saveBtn.Click += (_, _) => SaveRestoreabPassword(name, state);
             pwdRow.Children.Add(saveBtn);
             WireEditorShortcuts(pwd, () => SaveRestoreabPassword(name, state)); // Ctrl+S
-            top.Children.Add(MutedHint("保存后写入优先规则「文件:restoreab:<密码>」；re 密码只尝试 coop（95%+）与空密码（规则密码优先）。"));
+            top.Children.Add(MutedHint("保存后写入优先规则「文件:restoreab:<密码>」；re 密码优先尝试 此密码 → coop（95%+）→ 空密码；仍失败再兜底尝试优先规则、文件名括号、记住的密码与密码组。"));
             // [v3.4.5+] 解除伪装成功后是否把原伪装文件移入回收站（默认关，持久化 restoreab_recycle_source）
             if (Controller.Settings.Data.TryGetValue("restoreab_recycle_source", out var rrsv))
                 state.RestoreabRecycleSource = rrsv is true;
@@ -2956,7 +2956,7 @@ public partial class MainWindow : Window
             }
             suffixBox.LostFocus += (_, _) => SaveSuffixRule();
             suffixBox.KeyDown += (_, e) => { if (e.Key == Key.Enter) SaveSuffixRule(); };
-            top.Children.Add(MutedHint("re 解密的合并文件目前只会是 .pdf（默认只填 .pdf 即可）；其他后缀的伪装文件交给 apate 或强转模式改后缀处理。密码只尝试 coop（95%+）与空密码。留空 = 关闭 .pdf 的 re 优先规则。"));
+            top.Children.Add(MutedHint("re 解密的合并文件目前只会是 .pdf（默认只填 .pdf 即可）；其他后缀的伪装文件交给 apate 或强转模式改后缀处理。密码优先试 coop（95%+）与空密码，失败再兜底密码组等候选。留空 = 关闭 .pdf 的 re 优先规则。"));
         }
         else if (kind == "apate")
         {
@@ -3277,7 +3277,7 @@ public partial class MainWindow : Window
                 return
                     "【restoreab 插件页 · 详细介绍】\n\n" +
                     "· 用途：解除 restoreab 伪装（把伪装文件还原成真实压缩包 / 文件）。\n" +
-                    "· 密码：页面里填写的密码保存为优先规则「文件:restoreab:<密码>」，执行顺序：此密码 → 空密码 → 密码组。\n" +
+                    "· 密码：页面里填写的密码保存为优先规则「文件:restoreab:<密码>」，执行顺序：此密码 → coop → 空密码 → 优先规则/括号密码 → 记住的密码 → 密码组。\n" +
                     "· 解除伪装后：可勾选「将文件移入回收站」（默认关，可还原）。\n" +
                     "· 队列：拖入文件后点「开始」，过程与结果（成功 / 失败 / 跳过 + 落点或原因）显示在队列「状态 / 说明」列。";
             case "apate":

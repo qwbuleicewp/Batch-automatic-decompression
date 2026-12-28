@@ -1,0 +1,1655 @@
+<?xml version="1.0"?>
+<doc>
+    <assembly>
+        <name>AutoUnzip.Kernel</name>
+    </assembly>
+    <members>
+        <member name="T:AutoUnzip.Kernel.AppInfo">
+            <summary>全局常量与默认配置（对应 auto_unzip.py 顶部的常量区）。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.AppInfo.License">
+            <summary>MIT 开源许可（完整文本见项目 LICENSE 文件）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.FileTypes">
+            <summary>默认不解压的安装包/驱动类后缀（强转模式关闭时跳过）。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.FileTypes.StrongSuffixes">
+            <summary>强转模式依次追加的后缀（顺序即尝试顺序）。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.FileTypes.KindSuffix">
+            <summary>文件头识别出的真实格式 → 强转时优先试的后缀。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.FileTypes.KindExt">
+            <summary>真实格式 → 还原成文件时该补的后缀。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.DefaultSettings">
+            <summary>默认设置（对应 DEFAULT_SETTINGS）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.AppPaths">
+            <summary>程序路径工具（对应 _app_root / _res_root / _pick_data_dir）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.AppPaths.AppRoot">
+            <summary>程序自身所在目录（exe 所在目录）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.AppPaths.PickDataDir">
+            <summary>配置目录：优先程序目录（绿色便携），不可写时退回 %APPDATA%。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.AdaptiveParallelPlan">
+            <summary>
+            [v4.0.0 自适应快速碰撞密码] 实时并发度计算结果，供日志与 Processor 调度使用。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.AdaptiveParallelPlan.#ctor(System.Int32,System.Int32,System.Int32,System.Int32,System.Int32,System.Double,System.Double,System.Double,System.Boolean,System.String)">
+            <summary>
+            [v4.0.0 自适应快速碰撞密码] 实时并发度计算结果，供日志与 Processor 调度使用。
+            </summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.AdaptiveParallel">
+            <summary>
+            [v4.0.0 自适应快速碰撞密码] 纯计算的实时并发度评估：
+            综合设置上限、CPU 核数、实时空余物理内存、内存加速解压后大小及在跑任务数。
+            不产生任何副作用，不读写文件或状态（<see cref="M:AutoUnzip.Kernel.AdaptiveParallel.Resolve(System.Int32,System.Int32,System.Boolean,System.Double,System.Nullable{System.Int32})"/> 仅读取实时内存快照）。
+            </summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.AdaptiveParallel.VerifyMaxDegree">
+            <summary>[v4.1.2] 内置解码「只校验密码不落盘」阶段的并发上限（轻量 CPU 任务，不再受外部试解上限 4 约束）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.AdaptiveParallel.Evaluate(System.Int32,System.Int32,System.Int32,System.Double,System.Boolean,System.Double)">
+            <summary>按给定参数纯计算自适应并发度（无副作用）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.AdaptiveParallel.Resolve(System.Int32,System.Int32,System.Boolean,System.Double,System.Nullable{System.Int32})">
+            <summary>读取 <see cref="T:AutoUnzip.Kernel.MemoryStatus"/> 实时空余物理内存并评估并发度；查不到时按 0 保守处理。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.ApateSniff">
+            <summary>
+            [v3.4.5+] apate 伪装文件识别（只读，算法与 mod/apate_reveal/adapter.py 的 _inspect 保持一致）。
+            伪装结构：[面具数据 M 字节][原始文件头逆序 L 字节][int32 小端 M]，L = min(M, 原始文件长度)。
+            需要同时满足：尾部长度标记合理、开头是已知面具文件头、逆序还原出的原始文件头可识别。
+            </summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.ApateSniff.MaxMaskLength">
+            <summary>与上游 apate 的 maximumMaskLength 一致（2147483647 / 7 ≈ 292.6MB）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ApateSniff.IsApateFile(System.String)">
+            <summary>是否为 apate 伪装文件（只读检测，不修改文件）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ApateSniff.IsArchiveChainDisguise(System.String)">
+            <summary>
+            [v4.1.3] 文件名是否为「压缩包后缀 + 媒体/图片后缀」的双重后缀（如 a.7z.mp4）：大概率是 apate 伪装。
+            仅做命名判断，不读文件内容。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ApateSniff.IsApateSuspectedName(System.String)">
+            <summary>
+            [v4.1.3/4.1.4] 到底模式下应优先尝试 apate 的命名特征：
+              ① 压缩包后缀 + 媒体/图片后缀（如 a.7z.mp4、a.zip.mp4）；
+              ② 重复媒体/图片后缀链（如 a.mp4.mp4、a.mp4.mp4.mp4，apate 多次伪装常见命名）。
+            仅用于到底模式自动判定；插件页不受影响，仍对任意文件通用。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ApateSniff.StripTrailingDisguiseSuffixes(System.String)">
+            <summary>
+            [v4.1.5] 去掉文件名末尾连续的媒体/图片/PDF 伪装后缀（如 a.mp4.mp4.mp4 → a、a.jpg.jpg → a）。
+            仅用于 apate 还原后的命名主干推导，不改原文件；至少保留一个非空字符。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ApateSniff.Inspect(System.String)">
+            <summary>按 apate 伪装结构校验文件；失败时 Reason 说明原因。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ApateSniff.GuessExtension(System.String)">
+            <summary>按还原文件的内容猜一个常见扩展名（仅当目标名没有扩展名时用）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ApateSniff.HeadKind(System.Byte[])">
+            <summary>识别文件头类型：已知魔数 / 常见容器 / 文本；都不像则返回空字符串。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.ArchiveSniff">
+            <summary>文件类型识别（对应 sniff_kind / header_is_archive / is_probably_archive 等）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ArchiveSniff.SniffKind(System.String)">
+            <summary>按文件头识别真实格式，返回 zip/rar/7z/gzip/bzip2/xz/cab/zstd/tar/""。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ArchiveSniff.SniffKindDeep(System.String)">
+            <summary>识别"双格式"文件：文件头是视频/图片，尾部还挂着 zip 目录。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ArchiveSniff.ContainsEmbeddedArchiveDeep(System.String)">
+            <summary>
+            [v3.6.0+] 粗略判断文件头/尾部是否嵌有压缩包签名（ZIP/RAR/7z），
+            供到底模式在调用 restoreab 插件前做廉价预筛，避免对普通图片/文本反复起插件进程。
+            扫描文件开头 64KB 与末尾 1MB（restoreab 查找 ZIP EOCD 的范围也是末尾 1MB）。
+            </summary>
+            <summary>
+            [v4.0.9] 全文分块扫描是否含 ZIP/RAR/7z 签名。用于「后缀优先交给 re」时绕过
+            MayContainArchive 只扫头 64KB + 尾 1MB 的局限：内层是 RAR/7z 且体积较大时，
+            其起始签名位于文件中部，尾 1MB 里没有 PK EOCD，会被廉价预筛漏掉。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ArchiveSniff.HeaderIsArchiveOrPrefixed(System.String)">
+            <summary>[v4.2.0] 文件头是压缩格式，或字节定位器发现带前缀的压缩包（copy /b 伪装）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ArchiveSniff.IsProbablyArchive(System.String)">
+            <summary>按后缀判断是否压缩包（含带编号的分卷名）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ArchiveSniff.CleanPathText(System.String)">
+            <summary>把用户给的路径洗干净：去空白、去首尾引号（中英文引号都处理）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ArchiveSniff.IterFiles(System.String,System.Int32)">
+            <summary>递归列出文件（跳过 STAGE_PREFIX 前缀目录），上限 limit。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ArchiveSniff.CollectArchives(System.String,System.Int32)">
+            <summary>在一个文件夹里（含子文件夹）找出所有压缩包。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ArchiveSniff.CollectFolderJobs(System.String,System.Boolean,System.Int32,System.Collections.Generic.IEnumerable{System.String})">
+            <summary>列出拖入文件夹里"要处理"的文件（含子文件夹）。</summary>
+            [v3.0.5+] 改为"先跨子目录全量收集 → 全局按 stem 统计 → 再过滤"，
+            使分散在多个子文件夹、或带伪装后缀（2.7z.003.jpg）的分卷也能被识别收集。
+        </member>
+        <member name="M:AutoUnzip.Kernel.ArchiveSniff.PickFirstVolumes(System.Collections.Generic.IEnumerable{System.String})">
+            <summary>同一组分卷只保留编号最小的那一卷。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.BottomExtractor">
+            <summary>
+            [v3.6.0+] 直接解压到底模式：
+              1) 自动、静默调用 apate(AT) / restoreab(RE) 插件解除伪装（有插件才用，不显示插件界面）；
+              2) 解除伪装后正常走解压流程（密码规则、强转模式等沿用主流程）；
+              3) 每次解压成功后、进入下一个队列项之前：
+                 - 强转模式开启：先判断本次解压出的文件是否「到底」——
+                     · 媒体格式 ≥ 2 种（JPG 与视频，或不同视频格式）且媒体文件数 &gt; 5；
+                     · 或仅单一媒体格式且媒体文件数 &gt; 10；
+                   达到即判定到底，停止递归、继续下一个队列项；未达到则把本次解压出的每个文件再走一遍强转流程；
+                 - 强转模式关闭：遇到非压缩包（且不是可解除伪装的插件文件）直接跳过，只递归解压压缩包。
+              4) 递归在当前队列项内完成，不再二次入队；按「解压前/后目录快照差异」只递归本次新产生/变更的文件，
+                 并记录已访问路径，避免二次/多次套娃。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.BottomExtractor.MediaKind(System.String)">
+            <summary>媒体格式分类：JPG 归为一类 "jpg"；视频按扩展名各自一类；其余返回空串。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.BottomExtractor.IsBottomReached(System.Collections.Generic.IEnumerable{System.String},System.Int32@,System.Int32@)">
+            <summary>
+            判断一组解压产物是否已经「到底」：
+              ① 媒体格式 ≥ 2 种 且 媒体文件总数 &gt; 5；
+              ② 单一媒体格式 且 媒体文件总数 &gt; 10。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.BottomExtractor.TryApatePath(System.String,System.Boolean)">
+            <summary>[v4.1.5] 到底模式调用 at 插件解除 apate 伪装；失败返回 null 让调用方继续常规流程。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.BottomExtractor.IsRestoreabCandidate(System.String)">
+            <summary>
+            [v4.1.5] RE 伪装候选：优先按内容结构识别（PDF/图片前缀 + 合法 ZIP EOCD/中央目录或 RAR/7z 容器）；
+            结构未命中时再兼容用户配置的「RE 优先」后缀 + 全文压缩包签名兜底。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.BottomExtractor.HandleRevealedSeeds(System.String,System.Collections.Generic.List{System.String})">
+            <summary>解除伪装后对插件产物依次处理：压缩包正常解压并递归；普通文件直接作为最终产物。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.BottomExtractor.Expand(System.Collections.Generic.List{System.String})">
+            <summary>解压成功后按强转开关处理本次产物：到底判定 / 逐文件强转递归 / 非压缩包跳过。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.BottomExtractor.TryMarkBottomFromFinals(AutoUnzip.Kernel.BottomExtractor.EntryResult)">
+            <summary>
+            [v4.1.3] 按本次最终产物复核是否已到底（只看本次新产出的文件；排除拖入前已有文件与直接拖入的源文件）。
+            只要最终产物满足 IsBottomReached 条件即标记 _bottomReached 并记录日志。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.BottomExtractor.TryRevealWithRestoreab(System.String)">
+            <summary>尝试用 re 插件解除伪装并处理产物；返回 null 表示没成功（调用方继续后续流程）。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.BottomExtractor.RestoreabPrioritySuffixesDefault">
+            <summary>
+            [v4.0.9] 默认「RE 优先」文件后缀；[v4.1.3] re 解密的合并文件目前只会伪装成 .pdf，
+            因此默认只保留 .pdf（历史上的一长串后缀见 Legacy 常量，仅用于 settings.json 自动迁移）。
+            </summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.BottomExtractor.RestoreabPrioritySuffixesLegacyDefault">
+            <summary>[v4.0.9~v4.1.2] 旧版默认后缀列表：加载旧 settings.json 时自动替换为只含 .pdf 的新默认。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.BottomExtractor.RestoreabPrioritySuffixes">
+            <summary>读取「RE 优先」后缀列表（settings.json 的 restoreab_priority_suffixes；留空=禁用该规则）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.BottomExtractor.IsRestoreabPrioritySuffix(System.String)">
+            <summary>文件后缀是否命中「RE 优先」规则。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.BottomExtractor.IsRestoreabPasswordProblem(AutoUnzip.Kernel.PluginResult)">
+            <summary>
+            [v4.2.3] 插件失败是否属于「密码不对/需要密码」：新版插件用 password_error=true 明确回报；
+            旧版插件（无该字段）按错误文案兜底识别。只有这类失败才值得继续换下一个候选密码。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.BottomExtractor.BuildRestoreabOptions">
+            <summary>re 插件请求选项：app_dir（主程序目录）+ 本机 Bandizip bz.exe 路径（处理 AES 等加密 ZIP 用）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.BottomExtractor.DeliverRestoreabFiles(System.String,System.String,AutoUnzip.Kernel.PluginResult,System.Collections.Generic.List{System.String})">
+            <summary>
+            把 re 插件还原出的文件搬到源文件旁：单个文件放源旁；多个文件放「&lt;原名&gt;_还原\」目录，
+            [v4.0.6] 保留压缩包内相对目录结构（a/x.txt、b/x.txt 不再因重名互相覆盖导致整个还原失败），
+            重名时用 UniqueTarget 避让。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.BottomExtractor.BuildRestoreabCandidates(System.String)">
+            <summary>
+            [v4.2.3] re 插件密码候选：先走快速路径「规则密码（插件页 / 文件:restoreab:…）→ coop → 空密码」，
+            与 v4.1.3 起的顺序一致（95%+ 的 RE 包前两次就命中）。
+            都失败时再按普通解压同款来源兜底，兼容少数非 coop 密码的 RE 包：
+            优先规则命中 → 文件名/父文件夹括号密码 → 记住的密码（known_passwords，上次密码在最前）→ 密码组（使用次数优化）。
+            </summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.BottomExtractor.RestoreabDefaultPassword">
+            <summary>re 插件默认解压密码（优先规则文件缺少「文件:restoreab:…」时的兜底）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.BottomExtractor.TryFinalizeBottomSingleFile(AutoUnzip.Kernel.BottomExtractor.EntryResult)">
+            <summary>
+            [v4.0.10] 到底模式最终产物收尾：递归解压内层压缩包时 PlaceBottomRoot 不参与（内层按 archive 落点），
+            且文件夹里可能原本就有封面/说明/系统隐藏文件。按「本次新产出的文件」判定：
+              · 本次只产出 1 个文件且文件夹里再无其它文件 → 按「原文件夹名 + 后缀」改名到上一层并删除文件夹；
+              · 本次只产出 1 个文件但文件夹里还有原有文件 → 保留文件夹，把该文件改名为「原文件夹名 + 后缀」放到文件夹内；
+              · 产出 0 个或 ≥2 个、KeepShell、自定义输出模式 → 不改名不移动。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.BottomExtractor.TryFinalizeDirectFileSingle(AutoUnzip.Kernel.BottomExtractor.EntryResult)">
+            <summary>
+            [v4.1.0] 直接拖入单个文件（含 apate/restoreab 伪装还原出的中间压缩包链）的收尾：
+            递归全部结束后，如果本次只在源文件所在目录新产出 1 个文件（可能套在 1589 之类中间文件夹里、
+            名字是内层的 123.mp4），把它摊平到源文件所在目录并改名为「原文件名主干 + 实际后缀」，
+            如 拖入 45678.mp4 → 还原出 1589\123.mp4 ⇒ 45678.mp4（不再留下套娃文件夹/内层名）。
+            多文件产物、自定义输出、KeepShell、源文件仍保留（警告保留）时不动。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.BottomExtractor.TryNormalizeDirectMultiFile(System.Collections.Generic.List{System.String},System.String,AutoUnzip.Kernel.BottomExtractor.EntryResult)">
+            <summary>
+            [v4.1.1] 直接拖入单个文件解出多个文件时的整理：
+              · 若产物都落在同一个中间文件夹（如伪装链的 1589\、原名_还原\、原名.mp4\）里，
+                去掉这层套娃文件夹，按原文件名主干建文件夹（45678\），产物直接放进去（文件保留原名）；
+              · 若产物已在「原文件名主干」文件夹里，保持不动（原有正常归档规则）；
+              · 零散/多根产物则归拢到「原文件名主干」文件夹并保持相对路径。
+            </summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.CaesiumOptions">
+            <summary>
+            CaesiumCLT 压缩选项（设置 → 压缩图片，对应 settings.json 的 caesium_* 键）。
+            默认值与 Caesium 原版选项窗口一致；可由 <see cref="M:AutoUnzip.Kernel.CaesiumOptions.FromSettings(AutoUnzip.Kernel.SettingsStore)"/> 容错读取。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.CaesiumOptions.FromSettings(AutoUnzip.Kernel.SettingsStore)">
+            <summary>从 settings.Data 容错读取全部 caesium_* 键（bool/int/long/double/string 均可解析，非法值回落默认）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.CaesiumImageKind">
+            <summary>图片文件内容分类结果（用于排除非图片与简单伪装图片）。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.CaesiumImageKind.Compressible">
+            <summary>扩展名受支持、文件头与扩展名一致且不是伪装文件，可以交给 caesiumclt 压缩。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.CaesiumImageKind.Unsupported">
+            <summary>扩展名不在支持范围内（非 JPG/JPEG/PNG/WebP/GIF）。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.CaesiumImageKind.NonImage">
+            <summary>扩展名像图片，但内容不是有效的对应格式图片（空文件 / 文本 / 压缩包改名 / 扩展名与内容不符）。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.CaesiumImageKind.Disguised">
+            <summary>
+            简单伪装图片：图片头有效，但文件里追加/内嵌了完整 ZIP（如 imgzip「封面 + zip」伪装文件）。
+            交给 caesiumclt 压缩会丢掉内嵌 ZIP，必须原样跳过。
+            </summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.CaesiumCompressResult">
+            <summary>一次 Caesium 压缩（自动流水线 / 手动压缩）的汇总结果。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.CaesiumCompressResult.Files">
+            <summary>候选图片数（内容有效的支持图片；已排除非图片与伪装图片；手动模式为选择的文件数）。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.CaesiumCompressResult.Compressed">
+            <summary>成功压缩并写回/写出。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.CaesiumCompressResult.Skipped">
+            <summary>保留原图（不够小 / min-savings / 不支持）。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.CaesiumCompressResult.Failed">
+            <summary>CLI 报错或异常。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.CaesiumCompressResult.Disguised">
+            <summary>排除的简单伪装图片数（图片头 + 内嵌 ZIP，如 imgzip 封面伪装文件）。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.CaesiumCompressResult.NotImage">
+            <summary>排除的非图片数（扩展名像图片但内容不是有效图片）。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.CaesiumCompressResult.OutputDir">
+            <summary>自动流水线最终输出文件夹（指定输出文件夹时的目标文件夹，例如 D:\B\123）；未指定时为空。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.CaesiumProcessResult">
+            <summary>caesiumclt 进程执行结果（可由 ProcessRunnerOverride 替身返回）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.CaesiumCompressor">
+            <summary>
+            CaesiumCLT（caesiumclt.exe v1.5.0）C# 侧封装：
+              - 自动流水线：<see cref="M:AutoUnzip.Kernel.CaesiumCompressor.CompressStage(System.String,AutoUnzip.Kernel.SettingsStore,System.Action{System.String},System.Func{System.Boolean},System.String)"/> 在临时解压目录 stage 内原位压缩图片（写 HDD 前减小字节数）；
+              - imgzip 封面预压缩：<see cref="M:AutoUnzip.Kernel.CaesiumCompressor.CompressCoverImage(System.String,AutoUnzip.Kernel.SettingsStore,System.String,System.Action{System.String})"/>；
+              - 手动压缩：<see cref="M:AutoUnzip.Kernel.CaesiumCompressor.CompressFiles(System.Collections.Generic.IReadOnlyList{System.String},AutoUnzip.Kernel.SettingsStore,System.Action{System.String},System.Func{System.Boolean})"/>（按输出页设置写出）。
+            仅接受「输出文件存在且比原图小」的结果替换/写出，任何失败都保留原图，不抛异常。
+            </summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.CaesiumCompressor.ProcessRunnerOverride">
+            <summary>测试缝：非 null 时用替身代替真实 caesiumclt 进程（参数：exePath, args, timeoutMs, abort）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.CaesiumCompressor.ClassifyImage(System.String)">
+            <summary>
+            识别图片文件真实内容：① 扩展名是否受支持；② 文件头魔数是否与扩展名一致（排除改名/空文件）；
+            ③ 是否在图片后追加了完整 ZIP（imgzip「封面 + zip」等简单伪装）——这类文件压缩会破坏内嵌压缩包，
+            必须整文件跳过。只读文件头与尾部，不解码整图，不抛异常。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.CaesiumCompressor.HasAppendedZip(System.String,System.Int64)">
+            <summary>
+            判断文件是否是「前面是图片、后面追加了完整 ZIP」的简单伪装（imgzip 输出的封面 + zip 即此结构）。
+            从文件尾向前找 ZIP EOCD 记录，校验中央目录 / zip 起点都落在文件内且 zip 起点之前还有数据（图片前缀），
+            防止把普通图片里的偶然字节误判为伪装。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.CaesiumCompressor.TryGetZipLayout(System.String,System.Byte[],System.Int32,System.Int64,System.Int64@,System.UInt64@)">
+            <summary>根据 EOCD（及 zip64 记录）推算 zip 起点与条目数；结构不自洽返回 false。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.CaesiumCompressor.LocateExe(AutoUnzip.Kernel.SettingsStore)">
+            <summary>
+            定位 caesiumclt.exe：1) settings.Data["caesium_exe"]；2) 环境变量 AUTOUNZIP_CAESIUM_EXE；
+            3) 数据目录；4) 程序目录 mod/caesiumclt；5) 程序目录 tools/caesiumclt。找不到返回 null。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.CaesiumCompressor.CompressStage(System.String,AutoUnzip.Kernel.SettingsStore,System.Action{System.String},System.Func{System.Boolean},System.String)">
+            <summary>
+            自动流水线：在临时解压目录 stage 内原位压缩图片（是否启用由调用方判断 settings.CaesiumEnable）。
+            不支持的格式（tif/bmp 等）忽略；扩展名像图片但不是有效图片的「非图片」、以及图片头后追加了 ZIP 的
+            「简单伪装图片」（imgzip 封面伪装文件等）会被排除、原样保留。没有可压缩图片时 Files=0 且不调用引擎。
+            outputDir：本次解压的最终输出文件夹（如指定输出文件夹时的 指定文件夹\包名\），仅用于回填
+            <see cref="F:AutoUnzip.Kernel.CaesiumCompressResult.OutputDir"/> 供调用方记录/展示「输出到指定文件夹」；压缩结果仍随
+            解压产物一起落点到该文件夹。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.CaesiumCompressor.CompressCoverImage(System.String,AutoUnzip.Kernel.SettingsStore,System.String,System.Action{System.String})">
+            <summary>
+            把 coverImagePath 压缩到 workDir 下的独立临时目录；成功且比原图小则返回压缩后的文件路径
+            （workDir/cover_compressed_&lt;guid&gt;&lt;原扩展名&gt;），否则返回 null（调用方用原图）。不检查 Enabled，不抛异常。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.CaesiumCompressor.CompressFiles(System.Collections.Generic.IReadOnlyList{System.String},AutoUnzip.Kernel.SettingsStore,System.Action{System.String},System.Func{System.Boolean})">
+            <summary>
+            手动压缩（设置页「选择图片压缩…」）：按输出页设置（同目录/输出目录、保留目录结构、后缀、格式、跳过更大、
+            移动原始文件）写结果；仅当输出更小才写出/替换。
+            </summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.CaesiumCompressor.DestMode.Stage">
+            <summary>自动流水线：stage 内原位替换；改名输出时删除原图。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.CaesiumCompressor.DestMode.ManualSameFolder">
+            <summary>手动 · 输出到原文件夹：原位替换或另存新名（保留原图）。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.CaesiumCompressor.DestMode.ManualOutputDir">
+            <summary>手动 · 输出到输出文件夹：写到目标目录；成功后按 MoveOriginal 决定是否移动/删除原图。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.CaesiumCompressor.ApplyOutput(AutoUnzip.Kernel.CaesiumCompressor.Job,System.String,AutoUnzip.Kernel.CaesiumOptions,AutoUnzip.Kernel.CaesiumCompressor.DestMode)">
+            <summary>把已确认更小的输出文件替换/写出到目标位置，并按开关回写文件时间。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.CaesiumCompressor.MoveFileSafe(System.String,System.String)">
+            <summary>移动文件（覆盖目标）；跨盘时 File.Move 会失败，退回复制后删除，兼容手动压缩多盘选图。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.CaesiumCompressor.RunProcess(System.String,System.Collections.Generic.IReadOnlyList{System.String},System.Int32,System.Func{System.Boolean})">
+            <summary>
+            执行 caesiumclt：隐藏窗口、关闭 stdin、BelowNormal 优先级、30 分钟超时；取消时 Kill 整棵进程树。
+            非取消的启动失败/超时返回负退出码（由上层按批失败处理）。
+            </summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.ContextMenuManager">
+            <summary>
+            [v4.2.0] 资源管理器右键菜单集成（仅写 HKCU，无需管理员权限）：
+              - 文件 / 文件夹 → 「添加到自动解压队列(Q)」：主窗口入队自动解压；
+              - 文件 / 文件夹 → 「添加到插件队列(W)」二级菜单：按已安装 mod/ 插件动态生成子项；
+              - 由「设置 → 常规」的 context_menu_enable 开关控制，关闭时清理全部注册表项。
+            二级菜单采用 ExtendedSubCommandsKey（REG_SZ 值指向 HKCU\Software\Classes\AutoUnzipPluginMenu），
+            子动词放在该键的 shell 子键下；注意 ExtendedSubCommandsKey 必须是「值」而不是「子键」，
+            否则资源管理器只显示父项、不生成级联子菜单（已用 IContextMenu::QueryContextMenu 实测）。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ContextMenuManager.Sync(AutoUnzip.Kernel.SettingsStore,System.String)">
+            <summary>按设置同步右键菜单；返回错误文本（空 = 成功）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ContextMenuManager.WritePluginVerbs(System.String,System.Collections.Generic.List{AutoUnzip.Kernel.PluginInfo})">
+            <summary>在 HKCU\Software\Classes\AutoUnzipPluginMenu\shell 下写入每个插件的子动词。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.DupEntryStatus">
+            <summary>[v3.7.0+] 合并查重条目的在线状态。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.DupEntry">
+            <summary>[v3.7.0+] 合并查重条目（Krokiet 缓存 / 本软件解压记录 / 扫描到的新文件）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.DupEntry.Source">
+            <summary>来源：Krokiet / 解压记录 / Krokiet+解压记录 / 新文件。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.DupEntry.Retained">
+            <summary>按冷盘/在线清理策略后是否保留在记录集合里（false = 已清理的失效/冷盘记录，仅用于展示）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.DupGroup">
+            <summary>[v3.7.0+] 哈希重复组。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.DupGroup.Confirmed">
+            <summary>[v3.7.2+] true = Blake3 + SHA256 双表均命中的「确认重复」；false = 仅 Blake3 单表命中的「疑似重复」。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.DupAnalysisResult">
+            <summary>[v3.7.0+] 查重分析结果。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.DupAnalysisResult.Groups">
+            <summary>[v3.7.2+] 确认重复组（双表 AND）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.DupAnalysisResult.SuspiciousGroups">
+            <summary>[v3.7.2+] 疑似重复组（仅 Blake3 单表命中，例如 Krokiet 缓存来源）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.DupAnalysisResult.EverythingMode">
+            <summary>[v3.7.2+] Everything 来源：SDK / es.exe / 无。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.DupAnalyzer">
+            <summary>
+            [v3.7.0+] 查重分析核心：
+            ① 按盘符在线状态 + 文件是否存在 标注 在线/冷盘/失效；
+            ② 同一 Blake3 的重复组按 3 条清理策略标记「记录是否保留」（只清理记录，不动物理文件）：
+              · 整盘符离线且在线盘符均无该文件名 → 判为冷盘备份，删除组内除冷盘备份外的失效记录；
+              · 重复项全部位于冷盘 → 全部保留；
+              · 重复项在线盘存在（组内有在线记录，或在线盘按名字能找到同名文件）→ 删除冷盘那份记录（在线优先）。
+            ③ 所选排查文件夹里扫描到的文件：路径不在缓存/记录中 → 新文件，仅按文件名配对提示。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.DupAnalyzer.Analyze(System.Collections.Generic.IReadOnlyList{AutoUnzip.Kernel.DupEntry},System.Func{System.String,System.Boolean},System.Func{System.String,System.Collections.Generic.IReadOnlyList{System.String}},System.Collections.Generic.IEnumerable{System.String},System.Action{System.String},AutoUnzip.Kernel.EverythingBridge.EverythingIndex)">
+            <summary>
+            分析入口。
+            entries：已合并的缓存/解压记录（会被就地写入状态/保留标记）；
+            isDriveOnline：传入盘符根（如 "D:\"）返回该盘是否在线；
+            findOnlinePathsByName：按文件名粗筛返回候选路径（Everything 或内部索引；可为 null）；
+            scanFiles：用户选择排查文件夹里枚举出的文件全路径（用于「新文件」仅名字配对；可为 null）。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.DupAnalyzer.BuildDisplayRows(AutoUnzip.Kernel.DupAnalysisResult,System.Int32)">
+            <summary>给 UI 生成扁平展示行（最多 maxRows 行）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.DupNameIndex">
+            <summary>[v3.7.0+] 解压完成即时名字配对：文件夹名匹配且内部文件名命中 ≥ 阈值（默认 75%）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.DupNameIndex.FindHint(System.String,System.Int32)">
+            <summary>
+            给本次解压落点找「可能重复」候选：产物是文件夹，文件夹名相同且内部文件名命中比例 ≥ thresholdPercent。
+            返回提示文本或 null。
+            </summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.DupReminder">
+            <summary>[v3.7.0+] 即时提醒阈值与常量。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.DupReminder.ParseThreshold(System.Object)">
+            <summary>从设置值解析阈值（1~100，非法退回 75）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.EverythingBridge">
+            <summary>
+            [v3.7.0+] Everything 可选加速：本机没装 es.exe（Everything 官方 CLI）时自动回退内部名字索引，
+            不影响查重正确性（Everything 仅作在线/名字粗筛，最终以文件存在 + 哈希为准）。
+            </summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.EverythingBridge.EverythingIndex">
+            <summary>[v3.7.2+] Everything 一次全盘扫描得到的在线路径/名字索引，仅用于存在性校准与名字粗筛。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.EverythingBridge.IsAvailable(System.String)">
+            <summary>
+            [v3.7.2+] 是否可直连本机 Everything（优先官方 SDK，其次 es.exe）。
+            SDK 路径：本机 Everything 在后台运行即可，无需 es.exe/DLL 外置。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.EverythingBridge.IsSdkAvailable">
+            <summary>是否由官方 SDK 直连（供 UI 显示来源）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.EverythingBridge.BuildIndexAuto(System.String,System.Int32)">
+            <summary>
+            [v3.7.2+] 扫描一遍 Everything 建立在线路径/名字索引（SDK 优先，es.exe 回退）。
+            用于确认记录文件是否仍在线。返回 null = 无可用 Everything（调用方回退 File.Exists）。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.EverythingBridge.QueryByNameAuto(System.String,System.String,System.Int32)">
+            <summary>
+            [v3.7.2+] 按文件名查询完整路径（SDK 优先，es.exe 回退）；全部不可用时返回空。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.EverythingBridge.BuildIndex(System.String,System.Int32,System.Int32)">
+            <summary>
+            [v3.7.2+] 整体扫描一遍 Everything 索引（es.exe -no-header -p *），建立在线路径/名字索引，
+            用于确认记录文件是否仍在线。超时/异常时返回已读到的部分索引或 null（调用方回退 File.Exists）。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.EverythingBridge.QueryByName(System.String,System.String,System.Int32)">
+            <summary>用 es.exe 按文件名粗筛（返回完整路径行）；不可用/超时返回空。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.DupCheckService">
+            <summary>
+            [v3.7.0+] 内置查重插件页的后台扫描服务：独立线程 + 暂停/继续/终止。
+            流程：读 Krokiet 全哈希缓存（.bin 优先 / .json 回退）+ 本软件解压记录 → 合并条目 →
+            扫描所选排查文件夹 → Everything（可用时）或内部索引按名字粗筛 → DupAnalyzer 分析。
+            </summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.DupCheckService.Options.Store">
+            <summary>[v3.7.2+] 传入主程序持有的双表存储；后台并行算出的新文件会实时追加落盘。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.DupCheckService.IsDriveOnline(System.String)">
+            <summary>盘符是否在线：盘存在且就绪。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.DuplicateBat">
+            <summary>
+            [v3.7.1+] 在本次解压文件夹里生成「重复.bat」：双击跳转到重复文件当前所在的文件夹。
+            定位优先用 Everything（es.exe）按重复文件名搜索现路径（排除本次刚解压出来的新副本）；
+            没有 Everything 或搜不到时回退到解压记录里的原文件夹（文件大概率已被移动）。
+            最终解压结果为单个文件时跳过（不生成 bat）。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.DuplicateBat.ResolveFolders(System.Collections.Generic.IEnumerable{System.String},System.String,System.String,System.Func{System.String,System.Collections.Generic.IReadOnlyList{System.String}},System.Int32)">
+            <summary>
+            为重复记录解析可跳转的文件夹：
+            ① 有 Everything（es.exe）时按重复文件名搜索现路径，排除本次解压目录里的新副本，取所在文件夹；
+            ② 搜不到或没有 es.exe（跳过名字搜索）时，回退到解压记录里的原文件夹
+               （即使当前盘离线也写入，双击运行时再检查是否存在）。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.DuplicateBat.Create(System.String,System.Collections.Generic.IEnumerable{System.String},System.String,System.Func{System.String,System.Collections.Generic.IReadOnlyList{System.String}})">
+            <summary>
+            在 outputPath（必须是文件夹；单文件结果直接跳过）里写 重复.bat。
+            esExe 为空/不存在时跳过 Everything 名字搜索，直接用记录路径回退。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.DuplicateBat.BuildContent(System.Collections.Generic.IReadOnlyList{System.String},System.Collections.Generic.IReadOnlyList{System.String})">
+            <summary>生成 重复.bat 内容（UTF-8 无 BOM + CRLF；脚本首行切 65001 中文路径正常）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.DuplicateBat.EscapeBatch(System.String)">
+            <summary>批处理文件里的路径转义：% 需写成 %%（引号内的 &amp; ( ) ! 无需处理）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.EverythingSdk">
+            <summary>
+            [v3.7.2+] Everything 官方 SDK（Everything64.dll）直连封装。
+            不依赖 es.exe：本机只要有 Everything 在后台运行（IPC 窗口存在），即可按文件名查询全盘路径与大小。
+            
+            DLL 以嵌入资源随程序发布，首次使用时释放到数据目录（exe 同目录，绿色便携），
+            再通过 NativeLibrary.SetDllImportResolver 从该绝对路径加载，兼容单文件发布。
+            
+            与 EverythingBridge 的关系：本类负责「能否连上 + 按名字查询」；EverythingBridge.EverythingIndex
+            负责缓存一次全盘扫描结果做存在性校准。若 DLL 缺失 / 架构不符 / Everything 未运行，
+            IsAvailable() 返回 false，调用方回退为「只配对记录值，不更新在线状态变动」。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.EverythingSdk.IsAvailable">
+            <summary>释放内嵌 DLL 到数据目录并加载；返回是否可用（Everything 在运行且 DB 已加载）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.EverythingSdk.LoadedPath">
+            <summary>Release DLL 绝对路径（供诊断显示）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.EverythingSdk.QueryByName(System.String,System.Int32)">
+            <summary>按文件名（全字匹配）查询完整路径；Everything 不可用/超时返回空列表。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.EverythingSdk.BuildIndex(System.Int32)">
+            <summary>一次全盘扫描（搜索 "*"）建立在线路径索引；上限防止超大盘失控。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.FileOps">
+            <summary>文件系统操作（对应 make_stage_dir / merge_tree / 去壳整理 / 回收站 / 哈希等）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.WriteContextMarker(System.String,System.String,System.String)">
+            <summary>
+            [v3.6.4+] 到底模式：在本次临时解压目录里写一份上下文标记（原拖入文件夹的完整路径 + 原文件夹名）。
+            整理落点时以标记里的「原文件夹名」为准，不再靠 placeMode / 压缩包所在目录去猜，
+            从而稳定得到：a\v\666.mp4 → a\666.mp4（多文件）或 a.mp4（仅一个文件）。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.ReadContextMarker(System.String)">
+            <summary>读取并删除临时解压目录里的上下文标记；不存在或损坏返回 null。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.SafePathUnder(System.String,System.String)">
+            <summary>
+            [新想法 2] 严格校验压缩包内相对路径并解析到 outDir 下的安全绝对路径。
+            拦截：绝对路径、盘符、UNC、NTFS 数据流冒号、.. / .、非法文件名字符、Windows 末尾点/空格、
+            以及任何解析后逃出 outDir 的路径；任何异常或不合法返回 null。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.NextStageCounter">
+            <summary>取下一个临时名计数器（供分卷改名等临时命名用）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.RenameFailedStage(System.String,System.String)">
+            <summary>把"解压成功但移动失败"的暂存目录改成易识别的名字。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.MakeStageDir(System.String)">
+            <summary>在 parent 下建一个临时解压目录。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.ClearReadOnly(System.String)">
+            <summary>[v3.6.6+] 覆盖/删除前清掉只读属性（压缩包内带只读属性的文件会导致覆盖移动失败）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.DeleteTreeForce(System.String)">
+            <summary>
+            [v4.1.6] 强制删除目录树：先递归清掉只读属性再删除。
+            压缩包内常带只读文件（如 -r--r--r-- 的 txt），并行试解取消后直接 Directory.Delete 会失败并残留 .auto_unzip_* 临时目录。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.ClearDir(System.String)">
+            <summary>清空目录内容（保留目录本身）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.ListEntries(System.String)">
+            <summary>列出目录下的直接子项（失败返回空）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.SingleFilePayload(System.String,System.Int32)">
+            <summary>解压结果里"只有一个文件"时返回这个文件，否则返回 null。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.UniqueTarget(System.String,System.String)">
+            <summary>在 folder 下得到一个不冲突的名字：a.txt → a(2).txt → …</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.MergeTree(System.String,System.String,System.Boolean)">
+            <summary>把 src 下的内容合并进 dst。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.MoveInto(System.String,System.String,System.Boolean)">
+            <summary>把 entry 移到 folder 下（同名按 overwrite 决定覆盖/改名）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.MoveDirAs(System.String,System.String,System.Boolean)">
+            <summary>把目录 src 整个搬到 dst。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.HoistSingleFileChildren(System.String)">
+            <summary>把"每个子文件夹里都只有一个文件"的文件提到 container 里。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.CollapseSingleChain(System.String)">
+            <summary>省略套娃：只要 container 里"只有一个文件夹"，就把它的内容提到 container。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.MergeUpSafe(System.String,System.String)">
+            <summary>把 inner 里的内容合并进 parent，同名不覆盖（冲突改名 xx(2)）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.FlattenSameNameNesting(System.String,System.Int32)">
+            <summary>省略"同名套娃"：任何目录里若还有同名的子目录，就把子目录内容合并上来。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.FlattenFilesInto(System.String,System.String,System.Boolean)">
+            <summary>把 source 下所有文件摊到 target 根，目录只留空骨架；同名冲突按 overwrite 决定覆盖或改名。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.PruneEmptyDirs(System.String)">
+            <summary>删掉 root 内部所有空目录（root 自己保留）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.StripPasswordBrackets(System.String)">
+            <summary>
+            [v3.6.0+] 去掉名称中的括号密码段（与默认括号规则 6 种情形对应）：
+            成对括号 ()/（） 及混用、尾部只有前半括号（xxx(密码）、开头只有后半括号（密码)xxx）。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.ArchiveStem(System.String,System.Boolean)">
+            <summary>压缩包名去掉分卷号与压缩后缀，用作解压出来的文件夹名。</summary>
+            [v3.0.0+] stripPasswordBracket：成功后清理名称中的密码括号（兼容 ()/（） 及混用）。
+            [v3.6.0+] 括号清理统一走 <see cref="M:AutoUnzip.Kernel.FileOps.StripPasswordBrackets(System.String)"/>（含开头只有后半括号等 6 种情形）。
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.RestoredArchiveStem(System.String)">
+            <summary>
+            [v3.4.2+] apate 还原产物（压缩包/文件夹）的主干名：先去掉最外层伪装后缀，再剥掉残留的压缩包后缀。
+            例：xxx.7Z.mp4 → xxx.7Z → xxx；abc.zip.mp4 → abc；普通单后缀 xxx.mp4 → xxx。
+            与 <see cref="M:AutoUnzip.Kernel.FileOps.ArchiveStem(System.String,System.Boolean)"/> 同口径（不区分大小写、最多连剥 3 层），但不读磁盘。
+            [v3.6.0+] 同时去掉名称中的括号密码段（xxx(密码).7z.mp4 → xxx）。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.FileSha256(System.String)">
+            <summary>计算文件 SHA-256（失败返回空字符串）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FileOps.CopyDirectory(System.String,System.String)">
+            <summary>递归复制目录（对应 Python shutil.copytree；目标不存在才复制）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.FileReport">
+            <summary>单个文件处理结果（对应 FileReport dataclass）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.FileReport.Status">
+            <summary>success / skipped / failed / cancelled</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.FileReport.OutputPath">
+            <summary>解压成功的最终落点。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.FileReport.MatchedPassword">
+            <summary>解压成功时命中的密码（空 = 无密码）。供队列「密码」列明文显示。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.FileReport.StatusLabel">
+            <summary>[v3.4.0+] 队列「状态」列覆盖文案（如「分卷不完整」），空则取 StatusText。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.FlattenReport">
+            <summary>平摊整理结果统计（三模式共用）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.FlattenOrganizer">
+             <summary>
+             [v3.1.0+] 批量文件夹平摊整理（三模式）核心算法（三-四）。
+             纯逻辑、无 UI 依赖；直接操作用户原目录（需求明确「直接整理拖入目录、结果落回原目录」，
+             不走插件临时副本模式，由主程序专属流程在后台线程调用）。
+            
+             标记约定（模式一/二产出、模式三识别）：
+               -_x      同名不同内容（x 为同名序号，从 1 起；同名且哈希不同的文件全部加）
+               !_-_x_   不同名但内容相同（x 为组号，从 1 起；组内所有文件统一加前缀）
+            
+             哈希并行有上限（4 线程），不单核吃满；回收站批量分块调用，全部可还原。
+             </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.FlattenOrganizer.RecycleChunks(System.Collections.Generic.List{System.String},AutoUnzip.Kernel.FlattenReport,System.Boolean)">
+            <summary>分块移入回收站（SHFileOperation 单次路径长度有限，分块防超限）；只对成功块计数。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.HashTriple">
+            <summary>[v3.7.0+] 单个文件的三种哈希（小写十六进制，Blake3/SHA256 64 位，CRC32 8 位）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.HashTriple.#ctor(System.String,System.String,System.String)">
+            <summary>[v3.7.0+] 单个文件的三种哈希（小写十六进制，Blake3/SHA256 64 位，CRC32 8 位）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.Hashing">
+            <summary>
+            [v3.7.0+] 哈希工具：Blake3（纯 C# 流式实现，无第三方依赖）、SHA-256、CRC32（IEEE）
+            单趟读文件全部算出，供解压记录 / Krokiet 缓存比对使用。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Hashing.ComputeFile(System.String)">
+            <summary>单趟流式计算文件三种哈希；文件不存在/无权限时返回空字符串三元组。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Hashing.Blake3File(System.String)">
+            <summary>只算 Blake3（与 Krokiet 缓存哈希一致）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.Crc32Hasher">
+            <summary>[v3.7.0+] CRC32（IEEE 802.3，多项式 0xEDB88320，与 zip/Krokiet 一致）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.Blake3Hasher">
+            <summary>
+            [v3.7.0+] BLAKE3 流式哈希（hash 模式，256 位输出；纯 C# 实现，对齐官方参考实现）。
+            支持任意长度输入：1024 字节一个 chunk，64 字节一个 block，二进制 Merkle 树合并。
+            </summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.HashRecord">
+            <summary>[v3.7.2+] 本软件解压记录单条（Krokiet 风格字段 + SHA256 / CRC32）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.HashRecord.ModifiedDate">
+            <summary>文件修改时间（Unix 秒，与 Krokiet modified_date 一致）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.HashRecord.Blake3">
+            <summary>Blake3 64 位小写 hex（JSON 里字段名为 hash，兼容 Krokiet）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.HashRecord.Crc32">
+            <summary>CRC32 8 位小写 hex（仅作辅助显示，不参与判重）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.HashRecordStore">
+            <summary>
+            [v3.7.2+] 解压记录双表独立存储：
+            <list type="bullet">
+            <item><c>blake3_records.json</c>：按 Blake3 排序的数组，元素 path/modified_date/size/hash(=Blake3)；</item>
+            <item><c>sha256_records.json</c>：按 SHA256 排序的数组，元素 path/modified_date/size/hash(=SHA256)。</item>
+            </list>
+            两表按路径一一对应；CRC32 不进表、不参与判重。两张「哈希 → 路径列表」只读索引可在后台线程共享，
+            严格判定重复要求 Blake3 与 SHA256 两表都对得上。<br/>
+            [v3.7.2+] 兼容迁移：若目录里只有旧版 <c>unzip_records.json</c> / <c>unzip_records.bin</c>，
+            首次加载自动导入双表（旧文件保留不删）。
+            </summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.HashRecordStore.JsonFileName">
+            <summary>v3.7.0/3.7.1 旧格式文件名（只用于一次性迁移）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.HashRecordStore.DualFormat">
+            <summary>保留兼容属性：v3.7.2 起恒为 true（双表独立存储）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.HashRecordStore.GetIndexSnapshot">
+            <summary>取两张只读索引快照，供后台线程无锁共享（构建完成后不可变）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.HashRecordStore.ParseJson(System.String)">
+            <summary>解析完整记录 JSON（含三哈希，用于旧格式迁移与通用读取）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.HashRecordStore.ParseTable(System.String,System.Boolean,System.Boolean)">
+            <summary>解析单张哈希对照表：有 path 字段时原样返回；兼容「哈希 → 路径数组」形态。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.HashRecordStore.BuildTableJson(System.Collections.Generic.IEnumerable{AutoUnzip.Kernel.HashRecord},System.Boolean)">
+            <summary>生成单张哈希对照表：按对应哈希升序，字段 path/modified_date/size/hash。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.HashRecordStore.BuildJson(System.Collections.Generic.IEnumerable{AutoUnzip.Kernel.HashRecord})">
+            <summary>完整三哈希 JSON（仅用于旧格式兼容/调试，正常写双表）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.HashRecordStore.Upsert(AutoUnzip.Kernel.HashRecord,System.Boolean)">
+            <summary>新增或更新一条记录（按路径去重，并同步重建双索引）；返回是否为新路径。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.HashRecordStore.UpsertMany(System.Collections.Generic.IEnumerable{AutoUnzip.Kernel.HashRecord},System.Boolean)">
+            <summary>批量新增或更新，只写盘一次；返回新增路径数。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.HashRecordStore.MovePaths(System.Collections.Generic.IReadOnlyDictionary{System.String,System.String},System.Boolean)">
+            <summary>输出/移动文件后同步双表路径（oldPath → newPath），保留原哈希值。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.HashRecordStore.FindByHash(System.String,System.String,System.String,System.String)">
+            <summary>
+            严格双表 AND 查重：Blake3 与 SHA256 均提供且两者都对应同一路径才算确认重复。
+            只命中单表不算（请用 FindCandidatesByBlake3 作「疑似重复」）。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.HashRecordStore.FindCandidatesByBlake3(System.String,System.String)">
+            <summary>仅按 Blake3 单表查候选（供 Krokiet 来源或单哈希命中的「疑似重复」展示，不作确认判定）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.ImgZipReport">
+            <summary>imgzip 文件夹打包伪装结果（[v3.2.0+]）。Status = 成功 / 失败 / 跳过。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.ImgZipMaker">
+            <summary>
+            [v3.2.0+] imgzip 文件夹打包伪装核心算法（主程序专属流程，不依赖外部压缩软件与 Python）。
+            规则（项目进度说明 三-一~三-四之外的 imgzip 新需求）：
+              - 文件夹：不含压缩包、不含子文件夹；按文件名排序取第一张图片作封面，整个文件夹打包成 zip，
+                伪装为「封面 + zip」落在同目录 &lt;文件夹名&gt;&lt;封面后缀&gt;；
+              - 压缩包（zip/rar/7z）：按包内条目顺序取第一张可用图片作封面，伪装为「封面 + 原压缩包字节」
+                落在同目录 &lt;压缩包主干&gt;&lt;封面后缀&gt;，原压缩包内容保持不变；
+              - 封面内容校验（图片魔数，跳过 __MACOSX / ._ 资源叉与非图片内容）；
+              - 产物二次校验（总大小 + 封面偏移处原压缩包起始字节）；
+              - 成功后按选项把原文件夹 / 原压缩包移入回收站（默认开，可还原）。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ImgZipMaker.MakeFromArchive(System.String,System.Boolean,System.String,AutoUnzip.Kernel.SettingsStore)">
+            <summary>[imgzip v1.3.0] 压缩包输入：取包内首张可用图片作封面，拼「封面 + 原压缩包字节」简单伪装。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ImgZipMaker.ExtractFirstImage(System.String,System.String)">
+            <summary>按压缩包条目顺序取第一张内容确实是图片的条目（跳过 __MACOSX 与 ._ 资源叉），解到临时目录。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ImgZipMaker.DetectImageExt(System.String)">
+            <summary>按文件头魔数识别真实图片格式，返回规范扩展名；不是图片返回 null。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.KrokietCacheEntry">
+            <summary>[v3.7.0+] Krokiet / Czkawka 重复文件缓存单条（全哈希缓存，非 prehash）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.KrokietCacheEntry.Hash">
+            <summary>Blake3 64 位小写十六进制。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.KrokietCacheReader">
+            <summary>
+            [v3.7.0+] Krokiet / Czkawka 缓存读取器：<c>cache_duplicates_Blake3_120.bin</c>（优先）与
+            <c>cache_duplicates_Blake3_120.json</c>（回退）。不读取 prehash 缓存（<c>*prehash*</c>）。
+            <para>
+            .bin 格式（bincode varint，本机 12049 条实测逐字节吻合）：
+            <c>Vec&lt;DuplicateEntry&gt;</c> 长度 varint → 每条 = <c>path</c>(varint 字节数 + UTF-8) +
+            <c>modified_date</c>(varint Unix 秒) + <c>size</c>(varint) + <c>hash</c>(varint 长度 + ASCII 64 位 hex)；
+            整个列表按 path 字符串升序（BTreeMap 顺序）。
+            varint：首字节 &lt;251 直接用；251 + u16 小端；252 + u32 小端；253 + u64 小端。
+            </para>
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.KrokietCacheReader.DefaultCacheDir">
+            <summary>Krokiet/Czkawka 默认缓存目录（%LOCALAPPDATA%\Qarmin\Czkawka\cache，可用环境变量覆盖）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.KrokietCacheReader.FindFullHashCache(System.String)">
+            <summary>
+            查找全哈希重复缓存文件（不含 prehash）。优先 <c>cache_duplicates_Blake3_120.bin</c>，
+            其次 <c>_120.json</c>，再次其它版本 .bin / .json（版本号大的优先）。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.KrokietCacheReader.BuildJson(System.Collections.Generic.IEnumerable{AutoUnzip.Kernel.KrokietCacheEntry})">
+            <summary>按 Krokiet 字段写 JSON 数组（path / modified_date / size / hash）。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.MemoryAccelOutcome.NotApplicable">
+            <summary>不满足保守条件，完整回退常规外部引擎流程。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.MemoryAccelOutcome.Success">
+            <summary>内存加速解压成功，可进入原有整理/落点流程。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.MemoryAccelOutcome.Failed">
+            <summary>内存加速中途异常（解码/CRC/落盘），已清理 stage，可回退常规流程。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.MemoryAccelOutcome.Cancelled">
+            <summary>用户暂停/终止，两线程立即退出。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.MemoryAccelOutcome.NeedsPassword">
+            <summary>检测到加密压缩包：先由 Processor 并行碰撞密码，命中后再走内存加速解压。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.MemoryAccelOutcome.UnsafePath">
+            <summary>检测到路径穿越等非法条目，拦截并保原包（不回退可能写出目录外的外部引擎）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.MemoryAccelExtractor">
+             <summary>
+             [新想法 2 / 运行内存加速解压] 保守准入 + 托管解码直写 RingBuffer。
+            
+             准入条件（全部满足才启用，否则 NotApplicable 完整回退常规流程）：
+              1) 设置 mem_accel_enable = true；
+              2) 普通 .zip / .tar（文件头匹配、非分卷组、无强转伪装）；
+              3) ZIP 中央目录可完整解析：无加密、仅 Store/Deflate、无 ZIP64、条目路径全部合法；
+                 TAR 头可完整解析：仅普通文件/目录、路径全部合法；
+              4) 解压后总大小 &gt; 0 且 ≤ 当前空余物理内存 × 80%（GlobalMemoryStatusEx.ullAvailPhys）；
+              5) 本地可随机读 FileStream。
+             </summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.MemoryAccelExtractor.AvailableMemoryRatio">
+            <summary>与 80% 阈值对应的比例常量。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.MemoryAccelExtractor.MaxCentralDirectoryBytes">
+            <summary>中央目录单次读取上限（64 MiB），避免异常 ZIP 造成大内存分配。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.MemoryAccelExtractor.AvailableMemoryOverride">
+            <summary>测试注入：覆盖空余物理内存（字节）；null = 真实 Win32 查询。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.MemoryAccelExtractor.InjectDecodeError">
+            <summary>测试注入：在解码每个条目时注入异常；返回 null 表示正常。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.MemoryAccelExtractor.InjectWriteError">
+            <summary>测试注入：在落盘每个条目时注入异常；返回 null 表示正常。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.MemoryAccelExtractor.EvaluateAdmission(System.Int64,System.Nullable{System.Int64})">
+            <summary>
+            集中判定内存加速的 80% 内存门槛：解压后总大小 ≤ 可用物理内存 × 80%，
+            等价于「空余物理内存 ≥ 1.25 × 解压后总大小」。
+            availableBytes 为 null 时实时查询 Win32（仍受 AvailableMemoryOverride 注入）。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.MemoryAccelExtractor.TryExtract(System.String,System.String,AutoUnzip.Kernel.SettingsStore,System.Func{System.Boolean},System.Action{System.String})">
+            <summary>
+            尝试对 archive 执行内存加速解压，结果写入 stage 目录。
+            本方法不负责删除原包，也不做 PlaceExtracted；由 Processor 统一复用原有后置流程。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.MemoryAccelExtractor.VerifyPassword(System.String,System.String,System.Func{System.Boolean})">
+            <summary>[v4.1.0] 密码校验（供并行碰撞）：只读第一个加密条目的一小段触发解密校验，不落盘。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.MemoryAccelExtractor.TryExtractWithPassword(System.String,System.String,System.String,AutoUnzip.Kernel.SettingsStore,System.Func{System.Boolean},System.Action{System.String})">
+            <summary>[v4.1.0] 密码命中后按「内存加速」正式解压（SharpCompress 解码 + 环形缓冲）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.MemoryAccelExtractor.Skip(System.String,System.Nullable{System.Int64},System.Nullable{System.Int64},System.Nullable{System.Int64})">
+            <summary>格式/加密/分卷/ZIP64 等准入条件不满足，完整回退常规流程。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.MemoryAccelExtractor.SkipMemoryGate(System.String,System.Nullable{System.Int64},System.Nullable{System.Int64},System.Nullable{System.Int64})">
+            <summary>80% 内存门槛不满足（总大小超阈值 / 无法查询可用内存），完整回退常规流程。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.NameSimilar">
+            <summary>名字相似度（长名字规则，对应 names_are_similar / pick_longer_name）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.NameSimilar.SequenceRatio(System.String,System.String)">
+            <summary>difflib.SequenceMatcher.ratio 的等价实现（最长公共子序列比例）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.PasswordRules">
+            <summary>密码与优先规则（对应 load_password_file / load_priority_rules / build_candidates 等）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PasswordRules.LoadPasswordFile(System.String)">
+            <summary>读取密码 txt（一行一个；空行与 # 开头的行忽略），自动兼容 UTF-8/GBK/UTF-16。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PasswordRules.DecodeText(System.Byte[])">
+            <summary>自动识别编码解码（utf-8-sig / gb18030 / utf-16）。</summary>
+            [v3.0.0+] 修复：旧实现两个错误——
+              ① new UTF8Encoding(true) 的 throwOnInvalidBytes 为 false，GBK 字节不会抛异常，
+                 导致永远走第一个分支返回乱码，后面 GB18030/UTF-16 回退是死代码；
+              ② Encoding.GetEncoding("gb18030") 在未注册 CodePagesEncodingProvider 的环境
+                 （.NET 8 默认即如此）构造数组时就抛 ArgumentException，直接打断整个解码。
+            新实现：用严格 UTF-8 探测（失败抛 DecoderFallbackException），逐个编码尝试，
+            每个编码都在 try 内惰性构造并吞掉"不支持该编码"的异常；注册提供程序放在 App 启动处。
+        </member>
+        <member name="M:AutoUnzip.Kernel.PasswordRules.LoadPriorityRules(System.String)">
+            <summary>读取优先规则 txt，返回 [(条件表达式, 密码)] 列表。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PasswordRules.CandidateExtensions(System.String)">
+            <summary>[v3.3.0+] 返回可用于「后缀」规则匹配的后缀集合（不含点，小写，保序去重）：
+            末后缀优先，若为图片伪装则再补剥掉一层后的真实后缀。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PasswordRules.ExtractNamePasswords(System.String)">
+            <summary>
+            默认规则：从文件名及父文件夹名里提取括号密码。
+            [v3.6.0+] 覆盖共 6 种情形（括号紧邻名字开头/结尾）：
+              ① 结尾 ()  ② 结尾 （）  ③ 结尾 (）  ④ 结尾 （)  （中英文四种组合，开头/结尾均识别）
+              ⑤ 结尾只有前半括号，如 xxx(密码         ⑥ 开头只有后半括号，如 密码)xxx
+            另外保留原有通用提取（名字中间成对括号 / 未闭合前半括号），结果按原逻辑从后往前排列。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PasswordRules.BuildCandidates(System.Collections.Generic.IEnumerable{System.String},System.Collections.Generic.IEnumerable{System.String},System.Collections.Generic.IEnumerable{System.String},System.Boolean,System.Collections.Generic.IReadOnlyDictionary{System.String,System.Int32})">
+            <summary>
+            候选密码顺序：
+            [v3.6.0+] 开启使用次数优化（usageCounts != null）时：
+              优先规则命中 → 无密码 → 上次密码 → 其余密码按成功使用次数从多到少（次数相同按密码本原顺序）。
+              规则命中密码、上次密码、空密码不参与后面的次数排序（去重）。
+            未开启优化时保持旧逻辑：
+              优先规则命中 → 无密码 →（勾选上次优先时以上次成功密码为起点循环）→ 密码组 1~20。
+            </summary>
+            <param name="passwords">密码组（passwords.txt，按文件顺序）。</param>
+            <param name="known">已记住的成功密码（最近在前）；第一项即「上一次成功的密码」。</param>
+            <param name="priority">规则命中密码（优先规则 + 默认括号规则，已按顺序），排在最前。</param>
+            <param name="lastSuccessFirst">未开启次数优化时：勾选「优先尝试上一次解压的密码」。</param>
+            <param name="usageCounts">[v3.6.0+] 开启次数优化时传入 密码→成功使用次数；为 null 表示未开启。</param>
+        </member>
+        <member name="T:AutoUnzip.Kernel.PrefixStripResult">
+            <summary>[v4.2.0] 只读前缀定位结果：真正压缩包起始偏移 L、压缩包类型与校验说明。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.PrefixStripLocator">
+            <summary>
+            [v4.2.0] 只读定位器：从字节流中找出真正压缩包（ZIP / 7z / RAR）的起始位置 L。
+              - 原文件全程只读、零改写；不把整个文件读进内存。
+              - L=0：普通压缩包（后缀错了/丢了）；L&gt;0：copy /b 类简单前缀伪装。
+              - 校验：ZIP EOCD + 中央目录 + 本地文件头；7z StartHeader CRC + NextHeader 范围/CRC；
+                RAR 主头类型 + 头部 CRC；L&gt;0 时额外要求前缀是完整媒体/图片/PDF 文件，避免误剥普通文件里内嵌的压缩包字节。
+              - [v4.2.4] 取消前缀 1MB 上限：真实视频（几百 MB）后拼接压缩包也能识别。
+                前缀校验改为只读头部/尾部样本；ZIP 仍由 EOCD 计算 L（O(1MB)），
+                7z/RAR 拼接在常见视频容器后时用「容器边界推算」直接得到 L（MP4/MOV 逐盒遍历、MKV/WebM EBML 长度、
+                AVI/WAV RIFF 长度、FLV 标签遍历、PNG 块遍历、BMP 头长度），不再全文扫描。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PrefixStripLocator.WriteBody(System.String,System.Int64,System.String,System.Func{System.Boolean},System.String@)">
+            <summary>把 source 的 [offset:] 流式复制到 dest（1MB 缓冲，大文件不整读入内存）；原文件只读。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PrefixStripLocator.TryContainerEndArchive(System.String,System.Int64)">
+            <summary>
+            逐盒/逐块推算常见媒体容器的自然结尾，若结尾之后紧跟着合法的 7z / RAR 容器则返回定位结果。
+            只做 O(盒数) 次小读取，不随文件体积线性扫描，避免对普通大视频造成读盘负担。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PrefixStripLocator.WalkMp4Boxes(System.IO.FileStream,System.Int64)">
+            <summary>MP4/MOV：从 0 顺序遍历顶层 box，最后一个合法 box 的结尾即视频文件末尾。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PrefixStripLocator.WalkMkv(System.IO.FileStream,System.Int64)">
+            <summary>MKV/WebM：读 EBML 头 + Segment 长度，Segment 结束处即边界（长度未知时返回 -1）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PrefixStripLocator.ValidatePrefix(System.IO.FileStream,System.Int64,System.String@)">
+            <summary>
+            [v4.2.4] 前缀完整性校验：不再整段读入内存，只读头部 64KB + 尾部 16KB 样本
+            （MP4 在 1MB 内的小前缀仍全文找 moov，大前缀以 ftyp 盒为准，避免对大视频全量读）。
+            </summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.Processor">
+            <summary>单个文件从"判断 → 试密码 → 解压 → 合并 → 删源"的完整流程（对应 Processor）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.Processor.LastUsedMemoryAccel">
+            <summary>最近一次处理是否走了「运行内存加速（Ring Buffer）」路径（诊断/验证用）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.CancelActive">
+            <summary>
+            [新想法1] 立即中断主引擎与所有在途并行试解引擎（暂停 / StopAll / Shutdown 共用）。
+            绝不等待当前密码跑完；CliEngine 的取消代次把结果标为 CancelledMarker。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.ResolveVerifyDegree">
+            <summary>
+            [v4.1.2] 校验模式（只验密码不落盘）的并发度：轻量 CPU 任务，按 CPU 核数自适应（保留 2 核给系统/主程序，
+            上限 8 路：12 核 → 8 路），并扣除在跑批量任务数；可用物理内存 &lt; 1GB 时强制 1 路。
+            不再受外部引擎整包试解用的 password_parallel（默认 2、上限 4）限制。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.LogParallelDecision(AutoUnzip.Kernel.AdaptiveParallelPlan,System.String,System.String)">
+            <summary>输出自适应并发度决策明细，便于用户核对限流原因。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.ProcessLocated(System.String,System.String,AutoUnzip.Kernel.PrefixStripResult,System.String,System.String,System.String,System.String)">
+            <summary>
+            [v4.2.0] 结构定位解压：把 source 的 [L:] 流式写到同目录临时副本（补真实后缀），
+            交给现有 ExtractAndFinish；原文件全程只读。成功则按设置删除伪装源文件（回收站/彻底删），
+            失败/取消/警告保留时只删临时副本，原文件原名原样保留。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.PeekHeadKind(System.String)">
+            <summary>[v4.2.4] 读取文件头 560 字节判断内容类型（ApateSniff.HeadKind 的轻量封装）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.LooksLikeApateOrRestoreab(System.String)">
+            <summary>[v4.2.3] 判断是否为 apate/restoreab 伪装文件（只读、无副作用），强转加后缀碰撞前排除它们。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.TrySuffixCollision(System.String,System.String,System.String,System.String,System.String,System.String,System.String)">
+            <summary>
+            [v4.2.3] 加后缀碰撞：把 source 完整复制成临时副本并追加候选后缀（.zip/.rar/.7z），
+            交给现有 ExtractAndFinish 逐一尝试。原文件全程只读；成功按设置清理原文件，失败只删副本。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.ProcessPrefixedVolumeGroup(System.Collections.Generic.List{System.String},System.String,AutoUnzip.Kernel.PrefixStripResult,System.String,System.String,System.String,System.String)">
+            <summary>
+            [v4.2.0] 前缀伪装分卷：原首卷临时改名备份，在原名位置写入 [L:] 剥离副本，
+            其余卷原样交给 ProcessVolumeGroup；结束恢复原首卷（成功且不保留时按设置清理）。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.FinishExtraction(System.String,System.String,System.String,System.String,System.String,System.String,System.String,System.String,System.Boolean,System.Collections.Generic.List{System.String},System.String,System.String@,System.String,System.Collections.Generic.IEnumerable{System.String})">
+            <summary>解压成功后的统一后置流程：过滤 → 到底标记 → PlaceExtracted → 删原包（v3.7.6 先落点后删包）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.ResolveLandingDir(System.String)">
+            <summary>[第四节 新想法 3] 校验并按需创建自定义输出目录；无效或失败一律回退原文件夹输出。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.CustomSubFolderName(System.String,System.String)">
+            <summary>[v4.0.2+] 自定义输出下，按原拖入文件夹名在输出目录内建子目录名（去掉密码括号段）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.NormalizeDirPath(System.String)">
+            <summary>规范化目录完整路径（统一 / 与 \、尾斜杠、大小写比较由调用方处理）；失败返回 null。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.SameDir(System.String,System.String)">
+            <summary>按规范化完整路径判断两个目录是否相同（Windows 大小写不敏感）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.ResolveCustomTargetDir(System.String,System.String,System.String,System.String,System.String,System.String)">
+            <summary>
+            [v4.0.2+] 计算自定义输出下「同一拖入批次」的唯一归档容器（输出目录\来源名）。
+            输出目录本身就是源拖入文件夹时直接返回输出目录，避免 a\a 自嵌套；
+            递归调用复用顶层算出的容器，避免内层压缩包按自身主干名散落到输出目录根。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.PlaceBottomRoot(System.String,System.String,System.String,System.String,System.String,System.Collections.Generic.List{System.String},System.String)">
+            <summary>
+            [v3.6.4+] 到底模式专用落点：把本次解压产出的内容摊入原拖入文件夹 a（不再让解压包里的文件夹 v 留在 a 里）。
+            规则（按原拖入文件夹名命名，名字来自临时目录里的上下文标记）：
+              · 顶层只有文件夹 v：把 v 的内容平铺进 a（a\v\666.mp4、v\667.mp4 → a\666.mp4、a\667.mp4），不再套 v；
+              · 平铺后 a 里只剩一个文件：改名为「原文件夹名 + 后缀」（如 a\666.mp4 → a.mp4）放到 a 上一层并删除 a；
+              · 平铺后还有多个文件：保留 a 文件夹，文件直接放在 a 下。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.PlaceIntoCustomFolder(System.String,System.String,System.String)">
+            <summary>
+            [v4.0.2+] 自定义输出目录专用落点：把本次解压内容统一摊入「输出目录\来源名」，
+            来源名 = 单包拖入文件夹的原文件夹名，或压缩包主干名（多包文件夹按各包名）。
+            即使只有一个文件也保留该容器文件夹，绝不散放到输出目录根、绝不外移删除容器。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.MoveIntoPlaced(System.String,System.String,System.String)">
+            <summary>
+            [v4.0.10] 落点移动时保护「当前正在处理的压缩包」不被解压产物覆盖：
+            例如 a\1.zip 内只含一个也叫 1.zip 的内层包，自定义输出目录 == a 时旧实现会把内层包写回 a\1.zip、
+            随后删原包把刚写出的新产物一并删掉（产物丢失）。同名冲突时改用唯一名（1(2).zip）。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.DeleteTargets(System.String)">
+            <summary>本次需要删除的原包与分卷兄弟（去重），供删包与单文件外移时的排除判断共用。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.Processor.PasswordVerifyEngine">
+            <summary>
+            [v4.1.0] 并行碰撞阶段的「只校验密码」引擎：用 SharpCompress 打开压缩包并读第一个加密条目的一小段，
+            不落盘、不真正解压（正确密码随后由 MemoryAccelExtractor.TryExtractWithPassword 走内存加速解压一次）。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.TryPasswordParallel(System.String,System.String,System.Collections.Generic.List{System.String},System.Boolean,System.Nullable{System.ValueTuple{System.Boolean,System.Boolean,System.String}},System.Double,System.Collections.Generic.List{System.String},System.Int32@,System.Func{AutoUnzip.Kernel.IExtractEngine},System.Func{System.Int32})">
+            <summary>
+            [v4.0.0] 有上限滑动窗口并行试解：每轮派发前实时重算并发度，在途线程数始终 ≤ degree；
+            任一槽位完成即刻补发下一个候选，消除分批屏障空等。每个候选独占 EngineFactory.BuildIndependent(_engine)
+            与 FileOps.MakeStageDir(parent)。候选顺序语义由「按 Index 升序收集结果」保证；
+            命中后取消所有 Index &gt; 命中者 的在途线程，等待 Index ≤ 命中者 的在途线程结束再收集。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.CreateTrialSlot(System.String,System.String,System.String,System.Int32,System.Boolean,System.Nullable{System.ValueTuple{System.Boolean,System.Boolean,System.String}},System.Func{AutoUnzip.Kernel.IExtractEngine})">
+            <summary>构造单个试解槽位：空密码预试结果直接复用（不占线程），否则独占 Engine 与 stage 启动线程。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.Processor.CollectSlot(AutoUnzip.Kernel.Processor.TrialSlot,System.Collections.Generic.List{System.String},System.Int32@,AutoUnzip.Kernel.Processor.ParallelTrialOutcome,System.Boolean)">
+            <summary>按候选顺序收集一个已结束槽位的结果；返回 true 表示该槽位命中。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.QueueDupAnalysis">
+            <summary>[v3.7.1+] 主界面队列「查重」列匹配结果。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.QueueDupAnalysis.SameNameSameHash">
+            <summary>同名同哈希：最终解压文件确实解压过（同名同内容）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.QueueDupAnalysis.SameHashOtherName">
+            <summary>异名同哈希：内容相同但文件名不同。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.QueueDupAnalysis.SameNameOtherHash">
+            <summary>同名异哈希：记录中有同名文件但内容不同（不算解压过该文件）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.QueueDupAnalysis.NewFiles">
+            <summary>未找到任何记录的纯新文件。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.QueueDupAnalysis.Hints">
+            <summary>哈希相同的记录对（file=本次产物，other=已有记录或本次前面的产物），供说明列与 重复.bat 使用。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.QueueDupMatcher">
+            <summary>
+            [v3.7.1+] 队列查重匹配：用「最终解压的文件」的名字 + 哈希值去匹配本软件解压记录
+            （同批已算出的产物也参与），判断每个文件是否解压过。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.QueueDupMatcher.HashSame(AutoUnzip.Kernel.HashRecord,AutoUnzip.Kernel.HashRecord)">
+            <summary>[v3.7.2+] 严格双表 AND：Blake3 与 SHA256 都必须非空且同时相等，才算确认重复。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.RestoreabSniff">
+            <summary>
+            [v4.1.5] RE（restoreab / merge_ab）合并文件识别：按格式特征只读判断，不依赖文件名后缀。
+            与 mod/restoreab/adapter.py 的 detect/reveal 结构判定保持一致：
+              · A 层文件头是 PDF（%PDF-）或常见图片（jpg/png/gif/bmp/tiff/webp/ico）；
+              · B 层是合法 ZIP 容器：文件尾部 1MB 内存在 PK\x05\x06 EOCD，
+                total/cd_size 合理且 EOCD 往前 cd_size 字节处是 PK\x01\x02 中央目录签名
+                （偏移可为绝对/相对/混合，由插件按切片或物理重建还原）；
+              · 或 A 层之后嵌有 RAR / 7z 容器签名（旧版 PDF/图片 + 尾部容器拼接）。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.RestoreabSniff.Inspect(System.String,System.Boolean)">
+            <summary>
+            检查文件是否为 RE 合并文件。deepForImages=false 时图片前缀只做尾部 ZIP 快速判定
+            （避免对普通照片做全盘扫描）；PDF 前缀始终允许深扫 RAR/7z 尾部容器。
+            </summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.RingBufferStats">
+            <summary>一次环形缓冲解压的运行时统计（日志/诊断用）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.RingBufferStats.#ctor(System.Int32,System.Int32,System.Int64,System.Int32,System.Int32,System.Int64)">
+            <summary>一次环形缓冲解压的运行时统计（日志/诊断用）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.RingBufferWriter">
+             <summary>
+             [新想法 2] 固定大小环形缓冲写入器：解压线程（单生产者）只把解码字节写入预分配内存块，
+             独立落盘线程（单消费者）按序把块写入 stage 目录，块用完即归还，缓冲区满时生产者背压等待。
+            
+             线程边界：
+              · 生产者：调用 WriteEntryAsync 的解压线程；不直接碰磁盘文件，只写内存块 + 计算 CRC32。
+              · 消费者：构造时启动的后台 Task；串行写文件，保证条目内顺序、条目间完整。
+              · 有界 Channel（容量 = 块数）+ 空闲块池（块数个 byte[]）+ SemaphoreSlim 背压。
+              · 任一侧异常或 _abort() 为真 → 取消 Channel、两侧立即退出，异常向上传播。
+             </summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.RingBufferWriter.SuccessCount">
+            <summary>成功启用次数（诊断/验证用）。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.RingBufferWriter.FallbackCount">
+            <summary>回退次数（诊断/验证用）。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.RingBufferWriter.LastStats">
+            <summary>最近一次成功统计。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.RingBufferWriter.ConsumerError">
+            <summary>消费者线程捕获的异常（区分「磁盘写入失败」与「用户中断」）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.RingBufferWriter.RegisterEntry(System.String)">
+            <summary>注册一个条目及其相对路径（实际文件名由消费者在落盘时解析）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.RingBufferWriter.ResolveSafeDestination(System.String,System.String)">
+            <summary>校验相对路径是否可安全落在 outDir 内（供预检调用）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.RingBufferWriter.WriteEntryAsync(System.Int32,System.IO.Stream,System.Threading.CancellationToken)">
+            <summary>
+            生产者：把单个条目的解码流分块写入环形缓冲；同时计算字节数与 CRC32。
+            返回 (解压字节数, CRC32)；末尾总发送一个 EndOfEntry 块，保证消费者关闭该文件。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.RingBufferWriter.CompleteAsync(System.Threading.CancellationToken)">
+            <summary>结束写入并等待落盘线程全部完成；消费者异常在此处重新抛出。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.Crc32Table">
+            <summary>标准 IEEE CRC32 查表（用于内存加速路径逐条目校验解码结果）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.SharpMemoryAccel">
+            <summary>
+            [v4.1.0] 内存加速扩展路径：用 SharpCompress 解码 7Z / RAR / 加密 ZIP / 分卷（ZIP·TAR·7Z·RAR），
+            解码字节同样经 RingBufferWriter（6×1MB 环形缓冲 + 独立落盘线程）写入 stage。
+            未加密包在密码试解前直接走这里；加密包先由 Processor 并行碰撞密码（只做校验），命中后再走这里正式解压。
+            无法解码（冷门算法/损坏/不支持）时返回 NotApplicable/Failed，由调用方回退原外部引擎流程。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.SharpMemoryAccel.TryExtractNoPassword(System.String,System.String,AutoUnzip.Kernel.SettingsStore,System.Func{System.Boolean},System.Action{System.String})">
+            <summary>无密码尝试：未加密直接内存加速解压；加密返回 NeedsPassword；不支持/损坏返回 NotApplicable 回退。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.SharpMemoryAccel.TryExtractWithPassword(System.String,System.String,System.String,AutoUnzip.Kernel.SettingsStore,System.Func{System.Boolean},System.Action{System.String})">
+            <summary>密码命中后的内存加速正式解压。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.SharpMemoryAccel.VerifyPassword(System.String,System.String,System.Func{System.Boolean})">
+            <summary>
+            并行碰撞阶段的密码校验：只打开压缩包并读第一个加密文件的一小段触发解密校验，不落盘。
+            返回 false 表示密码不对或该包无法用内置解码器处理（调用方最终可回退外部引擎）。
+            </summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.SpacePrecheck">
+            <summary>
+            [v3.7.7+] 大包磁盘空间预检（第四节任务 5）。
+            真正创建 <c>.auto_unzip_*</c> 临时目录并启动解压子进程之前，先估算解压后所需空间，
+            与 stage 所在盘、最终落点所在盘的可用空间比较；明显不足时直接判失败并保留原包。
+            估算手段按引擎能力与优先级：7z l -slt / Bandizip bz l（均有短超时）或 ZIP 中央目录（零外部进程）。
+            解析失败 / 超时 / 未知格式 / 无法查询盘余量一律放行，宁可漏拦、绝不误拦原本能解压的包。
+            </summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.SpacePrecheck.FailStatusLabel">
+            <summary>队列行「状态」列覆盖文案。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.SpacePrecheck.DefaultTimeoutMs">
+            <summary>外部列表探测的默认超时（毫秒）。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.SpacePrecheck.SafetyFactor">
+            <summary>安全系数：在解压后大小上留 10% 余量，避免临界值误判。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.SpacePrecheck.MaxEstimateBytes">
+            <summary>单包估算上限（8 TiB），超出视为异常解析并放行。</summary>
+        </member>
+        <member name="F:AutoUnzip.Kernel.SpacePrecheck.ProbeCount">
+            <summary>未命中缓存、真正执行估算的次数（诊断/验证用）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.SpacePrecheck.DriveFreeSpaceOverride">
+            <summary>测试注入：按盘根路径返回可用字节数；null 表示未知（放行）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.SpacePrecheck.UncompressedEstimatorOverride">
+            <summary>测试注入：替代全部外部/内置估算；返回 ok=false 用于验证超时或解析失败时的放行。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.SpacePrecheck.ClearCache">
+            <summary>清空同包估算缓存（测试与设置变更后使用）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.SpacePrecheck.Check(System.String,System.String,System.String,AutoUnzip.Kernel.IExtractEngine,System.Action{System.String},System.Int32)">
+            <summary>
+            预检主入口。stageParent 为 <c>FileOps.MakeStageDir</c> 的父目录；finalDir 为最终落点目录
+            （到底模式可能是原拖入文件夹，与 stage 可能不同盘）。同盘只查一次。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.SpacePrecheck.TryEstimateZipCentralDirectory(System.String,System.Int64@,System.String@)">
+            <summary>读 ZIP Central Directory 的 UncompressedSize 汇总（零外部进程）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.SpacePrecheck.ParseSevenZipSlt(System.String)">
+            <summary>解析 7z l -slt（-ba）输出：逐条目 Size / Uncompressed 汇总，兼容独立 Uncompressed 汇总行。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.SpacePrecheck.ParseBandizipList(System.String)">
+            <summary>解析 Bandizip bz l 输出的 Size 列汇总。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.TextDedup">
+            <summary>
+            [v3.0.7+] 密码组 / 优先规则文本自动去重（启动时与设置页保存时调用）。
+            旧实现：没有通用去重；restoreab 规则靠 AppController.EnsureRestoreabRule 的
+            Split(':', 2) + parts.Length == 3 判断（恒为 false），每次启动都重复追加规则块。
+            去重规则（保序，保留首次出现）：
+              1. 行归一化：去首尾空白与 BOM、全角冒号「：」→ 半角 ':'；
+              2. 连续空行合并为 1 个，文件末尾不留多余空行；
+              3. 注释行（# 开头）归一化后完全相同 → 只保留首次；
+              4. 数据行（密码行 / 规则行）归一化后完全相同 → 只保留首次，保留原文写法；
+              5. 重复块里的「专属注释 + 规则」会因 3、4 一起被清理；
+              6. 仅当确有变化才原子写回（UTF-8 无 BOM），保留原换行符风格。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.TextDedup.NormalizeLine(System.String)">
+            <summary>归一化一行，用作重复判定键（不做大小写折叠：密码大小写敏感）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.TextDedup.CleanText(System.String)">
+            <summary>对文本去重，返回清理后的文本；总是以换行结尾（空文本返回 ""）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.TextDedup.CleanFile(System.String)">
+            <summary>对磁盘文件原子去重；返回 true 表示文件内容被修改。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.VolumeDetect">
+            <summary>分卷识别（对应 split_volume_info / find_volume_group / resolve_archive_path 等）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.VolumeDetect.IsCompleteDirectoryGroup(System.Collections.Generic.IEnumerable{System.String})">
+            <summary>判断同一目录内的一组分卷文件是否自成完整组（供分组/预检复用）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.VolumeDetect.NormalizeDirKey(System.String)">
+            <summary>规范化目录写法，用于同目录判断与调用方目录缓存键。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.VolumeDetect.IsSelfContainedGroup(System.Collections.Generic.Dictionary{System.String,System.String})">
+            <summary>
+            判断同一目录内的一组编号是否自成完整分卷组：编号连续、从最小号起、最大号等于成员数，
+            且首卷的文件头是有效压缩包。这样 正常\(001,002) 与 分开\1\(001)+分开\2\(002) 不会被串成一组。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.VolumeDetect.FindVolumeGroup(System.String,System.Collections.Generic.IEnumerable{System.String},System.Collections.Generic.IReadOnlyDictionary{System.String,System.String[]},System.Boolean)">
+            <summary>找出 path 所在的分卷组（至少 2 个不同编号），按编号排序返回。</summary>
+            [v3.0.5+] 支持跨子文件夹：同 stem + 同位宽的分卷（不论目录）都算同组；
+            [v3.6.6+] 目录优先：同一目录内已构成完整连续分卷组时不再与其它目录同名分卷串组，
+              避免「正常\(001,002)」与「分开\1\(001)+分开\2\(002)」互相污染；
+              只有目录内分卷不完整时，才在其它「不完整目录组」里按编号补全（仍支持真正跨目录分卷）。
+              伪装名（如 2.7z.003.jpg）由 SplitVolumeInfo 解析出 stem=2.7z/num=003 即可命中。
+        </member>
+        <member name="M:AutoUnzip.Kernel.VolumeDetect.ResolveArchivePath(System.String)">
+            <summary>把分卷的任意一卷，解析成"应当交给解压工具的那一卷"。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.VolumePrecheck">
+            <summary>
+            [v3.4.0+] 分卷完整性后台预检（第四节任务 4）。
+            复用 <see cref="T:AutoUnzip.Kernel.VolumeDetect"/> 的识别/分组逻辑，并补齐：
+            1) 同批拖入文件 / 同目录（含有限深度子目录）补找同组其他分卷；
+            2) 判断编号是否从 1 连续无缺口，必要时用 7z l 探测真实总卷数，发现缺尾卷；
+            3) 输出缺失卷号，供队列行直接显示「分卷不完整」而不进入解压。
+            纯计算 + 只读取文件，不修改任何用户文件，可在线程池安全调用。
+            </summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.VolumePrecheck.PartInfo">
+            <summary>单个分卷的解析结果。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.VolumePrecheck.PartInfo.#ctor(System.String,System.String,System.Int32,System.Int32,System.String,System.Boolean,System.Boolean)">
+            <summary>单个分卷的解析结果。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.VolumePrecheck.GroupCheck">
+            <summary>一组分卷的完整性校验结果。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.VolumePrecheck.GroupCheck.#ctor(System.String,System.String,System.Collections.Generic.List{System.String},System.Collections.Generic.List{System.Int32},System.Int32,System.Boolean,System.String,System.Boolean,System.String)">
+            <summary>一组分卷的完整性校验结果。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.VolumePrecheck.Parse(System.String)">
+            <summary>解析文件名是否为已知分卷命名（含 .partN.rar、.zNN、xxx.NNN.ext、图片伪装）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.VolumePrecheck.GroupScopeKey(System.String,System.Collections.Generic.IEnumerable{System.String})">
+            <summary>
+            [v4.1.6] 入队去重用的「分卷组作用域键」：
+              · 代表卷所在目录自身已是完整连续分卷组 → dir|目录|stem|位宽（不同目录的同名完整分卷组互不冲突，
+                如 正常\(001,002) 与 分开\1\(001)+分开\2\(002) 可同时入队）；
+              · 目录内不完整、需要跨子目录拼合 → xdir|stem|位宽（沿用跨目录同组语义）。
+            与 CheckGroup 的「目录优先」分组口径保持一致。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.VolumePrecheck.ScopeKeyFromMembers(System.String,System.Collections.Generic.IEnumerable{System.String})">
+            <summary>判断 path 所在的分卷组是否按单一目录自成一组（供非预检分支生成作用域键）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.VolumePrecheck.NeedsPrecheck(System.String,System.Collections.Generic.IEnumerable{System.String})">
+            <summary>这段拖入是否需要进入分卷预检（普通单压缩包直接放行，零额外延迟）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.VolumePrecheck.BuildSearchPool(System.Collections.Generic.IEnumerable{System.String},System.Collections.Generic.IEnumerable{System.String},System.Int32,System.Int32)">
+            <summary>
+            构建补找池：同组代表卷所在目录（含有限深度子目录）+ 同批拖入的所有文件。
+            只从 directPaths 推导扫描目录（代表卷所在目录），batchPaths 仅作为同批候选加入，
+            避免同批里其它目录的文件把扫描范围扩散到无关目录。
+            全程在后台线程调用，带文件数上限，避免大目录卡住。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.VolumePrecheck.CheckGroup(System.String,System.Collections.Generic.IEnumerable{System.String},System.String)">
+            <summary>
+            检查 representative 所在分卷组的完整性；pool 为同批 + 同目录补找候选。
+            sevenZipExe 非空时额外用 7z l 探测真实总卷数（可发现「连尾卷都未在磁盘出现」的情况）。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.VolumePrecheck.BuildDetail(AutoUnzip.Kernel.VolumePrecheck.PartInfo,System.Collections.Generic.Dictionary{System.Int32,System.String},System.Collections.Generic.List{System.Int32},System.Boolean,System.Nullable{System.Int32})">
+            <summary>把缺失卷号格式化成中文说明（队列行「说明」列直接显示）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.VolumePrecheck.ProbeExpectedVolumes(System.String,System.String)">
+            <summary>用 7z l 探测分卷总数；返回 (总卷数, 是否 Unexpected end of archive)。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.BuiltinEngine">
+            <summary>内置 .NET 引擎（zip / tar / gz / bz2 / xz，对应 PythonEngine）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.IExtractEngine">
+            <summary>解压引擎公共接口（对应 CliEngine / PythonEngine 的统一抽象）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.IExtractEngine.Clone">
+            <summary>[新想法1] 构造同配置的独立引擎实例（并行试解必须每线程独占，CliEngine._proc 不可共享）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.IExtractEngine.Cancel">
+            <summary>中断当前解压。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.IExtractEngine.Extract(System.String,System.String,System.String)">
+            <summary>解压。返回 (成功, 是否带警告, 消息)。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.IUncompressedSizeProbe">
+            <summary>[v3.7.7+] 可选能力：短超时读取压缩包目录，估算解压后总大小（供磁盘空间预检）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.CliEngine">
+            <summary>命令行解压引擎公共部分（进程管理 / 取消 / 隐藏窗口）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.CliEngine.Clone">
+            <summary>[新想法1] 由子类按同一 Exe / 配置构造新实例，绝不复用 _proc 与取消代次。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.CliEngine.RunList(System.Collections.Generic.IEnumerable{System.String},System.Int32)">
+            <summary>[v3.7.7+] 目录列表探测专用：短超时强杀，避免大包列表卡住队列（不复用 60 分钟解压超时）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.BandizipEngine">
+            <summary>Bandizip 引擎（bz.exe）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.SevenZipEngine">
+            <summary>7-Zip 引擎（7z.exe）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.EngineFactory">
+            <summary>引擎选择（Bandizip 优先，其次 7-Zip，最后内置）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.EngineFactory.BuildIndependent(AutoUnzip.Kernel.IExtractEngine)">
+            <summary>[新想法1] 按同配置构造独立引擎实例，供并行密码试解线程独占（避免共享 CliEngine._proc）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.MemoryStatus">
+            <summary>
+            [新想法 2 / 内存加速] Windows 物理内存查询：GlobalMemoryStatusEx 的 ullAvailPhys。
+            放在 Kernel 内供 Processor 使用（不依赖 WPF 主程序）。查询失败返回 null，绝不猜测。
+            </summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.MemoryStatus.AvailablePhysicalMemoryOverride">
+            <summary>测试注入：覆盖空余物理内存字节数；null 表示走真实 Win32 API。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.MemoryStatus.AvailablePhysicalMemoryBytes">
+            <summary>返回当前空余物理内存（字节）；不可查询返回 null。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.ShellInterop">
+            <summary>Shell 互操作：回收站删除、文件属性、刷新资源管理器、打开文件。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ShellInterop.RecyclePaths(System.Collections.Generic.IEnumerable{System.String})">
+            <summary>删除到回收站。成功返回 null，失败返回错误描述。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ShellInterop.DeleteFile(System.String,System.Boolean)">
+            <summary>删除单个文件，返回错误描述（成功为空字符串）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ShellInterop.ShowProperties(System.String)">
+            <summary>显示文件属性对话框。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ShellInterop.SelectInFolder(System.String)">
+            <summary>[v3.7.2+] 在资源管理器中定位并选中文件（explorer /select,）；失败退回打开所在文件夹。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ShellInterop.OpenPath(System.String)">
+            <summary>用系统默认方式打开文件或文件夹。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.ShellInterop.RefreshExplorer(System.String)">
+            <summary>通知 Windows Shell 刷新资源管理器窗口。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.LaunchCommand">
+            <summary>[v4.2.0] 启动/单实例转发命令：主队列（Q）或插件队列（W）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.LaunchCommand.ParseArgs(System.Collections.Generic.IEnumerable{System.String})">
+            <summary>解析命令行：支持 --queue、--plugin-queue &lt;插件&gt; 与直接传入的文件/文件夹路径。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.LaunchCommandQueue">
+            <summary>
+            [v4.2.0] 单实例命令队列（临时目录 spool 文件）：右键菜单多选会为每个选中项各启动一次进程，
+            后续实例把命令写成原子 .req 文件，由已运行主窗口轮询合并后一次性入队，避免丢路径/互相取消展开。
+            </summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.PluginInstallResult">
+            <summary>[v3.4.4+] 拖入 *.exe 自动安装插件的安装结果。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.PluginInstallResult.FromExeManifest">
+            <summary>清单是否来自 exe 内置的 --serve manifest 应答。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.PluginInstallResult.ReusedExistingManifest">
+            <summary>目标目录已有 plugin.json，本次保留并补全其字段。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.PluginInstaller">
+            <summary>
+            [v3.4.4+] 插件安装器：把带插件接口的 *.exe 复制到 mod/&lt;exe名&gt;/，并在同目录生成 / 补全 plugin.json。
+            生成 plugin.json 时优先读取 exe 自带清单（--serve + {"action":"manifest"}），
+            读不到则按 exe 文件名生成默认清单（entrypoint = exe 文件名，插件 id = 目录名）。
+            已存在的插件目录不覆盖原 plugin.json 的既有字段（避免更新 exe 时丢失手工配置），只补缺失字段并修正入口。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PluginInstaller.SanitizeFolderName(System.String)">
+            <summary>把 exe 文件名清理成合法的插件文件夹名（去除非法字符、保留中文，兜底 plugin）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PluginInstaller.ProbeManifest(System.String,System.Int32)">
+            <summary>
+            以从机模式（--serve）向 exe 发送 manifest 请求。
+            返回：exe 是否按插件协议回了合法 JSON（responded）；以及其中的 manifest 对象（若有）。
+            </summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.PluginInfo">
+            <summary>插件清单（plugin.json）与扫描信息。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.PluginProtocol">
+            <summary>插件协议（stdin/stdout 单行 JSON），跨语言通用：C# 与 Python 插件都遵守。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PluginProtocol.BuildRequest(System.String,System.String,System.String,System.String,System.Collections.Generic.Dictionary{System.String,System.Object})">
+            <summary>
+            请求结构。主程序发给插件的 stdin（单行 UTF-8 JSON）：
+            {action, path, output, password, options}
+            插件 stdout 回复单行 JSON：{ok, files[], output, changed, reason, log[], error}
+            </summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.PluginScanner">
+            <summary>插件扫描器（对应 _scan_plugin_infos）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PluginScanner.Scan(AutoUnzip.Kernel.SettingsStore)">
+            <summary>扫 mod/ 下目录(zip 或 文件夹 或 单个 .exe)，读 plugin.json，按 id 去重（目录优先）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.PluginResult">
+            <summary>插件执行结果。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.PluginRunner">
+            <summary>插件调用器（对应 _run_plugin_on_copy 等）。兼容 .py 与 .exe 双模插件。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PluginRunner.FindAdapter(AutoUnzip.Kernel.PluginInfo)">
+            <summary>按插件显示名找入口文件。目录/zip 返回入口，裸 exe 返回自身。
+            [v3.1.0+] 优先 manifest 的 entrypoint（双模 exe，整机免 Python，交接文档第 3 节
+            「entrypoint 是权威入口」），adapter.py 仅作无 exe 的老插件回退；旧实现优先
+            adapter.py，导致自带 exe 的插件仍依赖本机 Python。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PluginRunner.RunOnCopy(System.String,System.String,System.String,System.Collections.Generic.Dictionary{System.String,System.Object},System.Action{System.String})">
+            <summary>插件只处理临时副本，绝不改动原文件。返回执行结果。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PluginRunner.RunServeProcess(System.String,System.Collections.Generic.IEnumerable{System.String},System.String,System.Int32)">
+            <summary>用 --serve 协议跑一次插件入口：stdin 写请求，读 stdout/stderr；超时终止进程树。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.PluginRunner.ParallelIo``1(System.Collections.Generic.IEnumerable{``0},System.Func{``0,``0},System.Nullable{System.Int32})">
+            <summary>批量文件搬运分散到多个线程（最多 4）。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.RunLogger">
+            <summary>磁盘日志，按档位决定写什么（0 不保存 / 1 简易 / 2 完整）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.RunLogger.Write(System.String)">
+            <summary>完整日志（仅 2 档）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.RunLogger.WriteSuccess(System.String)">
+            <summary>简易日志（仅 1 档）：一行 = 时间 + 成功解压的文件。</summary>
+        </member>
+        <member name="T:AutoUnzip.Kernel.SettingsStore">
+            <summary>settings.json 读写（原子写入）。对应 Python 的 SettingsStore。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.SettingsStore.TryParseFilterEntry(System.Object,System.String@,System.String@)">
+            <summary>解析单条过滤记录（Dictionary / JsonElement 对象 / 纯哈希字符串），非法返回 false。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.SettingsStore.ReadFilterFile(System.String)">
+            <summary>读取外部过滤哈希文件；跳过注释/空行/非法哈希，按首次出现去重并保序。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.SettingsStore.WriteFilterFileLocked(System.Collections.Generic.List{System.Object})">
+            <summary>把当前过滤记录原子写入外部文件（调用方需持有 _filterLock，或处于启动单线程阶段）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.SettingsStore.FilterFile">
+            <summary>过滤哈希外部记录文件路径（默认程序目录下 filter_hashes.txt，可在 settings.json 用 filter_file 改）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.SettingsStore.PasswordParallel">
+            <summary>[新想法1] 并行密码试解的线程上限（1~4，按 CPU 核数夹取；由在跑任务数进一步缩减）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.SettingsStore.MemAccelEnable">
+            <summary>[新想法 2] 运行内存加速解压（环形缓冲）总开关，默认开；满足保守条件才自动启用。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.SettingsStore.ContextMenuEnabled">
+            <summary>[v4.2.0] 资源管理器右键菜单集成开关（设置 → 常规控制），默认开。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.SettingsStore.ValidateOutputDirText(System.String,System.String@)">
+            <summary>
+            [第四节 新想法 3] 只做语法/存在性校验（不创建目录），供界面即时提示使用。
+            返回规范化完整路径；path 为 null 表示应回退原文件夹输出，note 为面向用户的清晰原因。
+            </summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.SettingsStore.ResolveOutputDir(System.String@)">
+            <summary>
+            [第四节 新想法 3] 解析本次拖入生效的自定义输出目录：
+            勾选「原文件夹输出」时返回 null；未勾选且路径有效时自动创建目录并返回完整路径；
+            空/非法/创建失败均回退 null，并通过 note 给出清晰提示（不抛异常）。
+            </summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.SettingsStore.HashRecordEnabled">
+            <summary>解压成功后是否记录哈希并查重提醒（默认关，需在设置里手动开启）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.SettingsStore.HashRecordDualFormat">
+            <summary>是否同时保存 .json + Krokiet 同构 .bin 双格式（默认开）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.SettingsStore.RecordDirectory">
+            <summary>解压记录存放目录：设置留空 = 程序数据目录。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.SettingsStore.DupJumpBatEnabled">
+            <summary>[v3.7.2+] 查明确重复时在解压文件夹生成 重复.bat（可选，默认关；改用插件页点击跳转）。</summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.SettingsStore.QueueDupCheckEnabled">
+            <summary>
+            [v3.7.1+] 主界面「查重」开关：解压成功后在后台线程用最终解压文件的名字 + 哈希值
+            匹配解压记录（是否解压过），结果显示在队列「查重」列。
+            未显式保存过时默认关闭（与「保存」页的记录开关默认关保持一致）；用户点过按钮后写入
+            queue_dup_check_enable 持久化，与其余常规设置一起存在 settings.json，更新软件不会丢失。
+            [v3.7.3] 哈希记录总开关关闭时一律按关闭处理（主界面按钮与队列查重列随总开关隐藏）。
+            </summary>
+        </member>
+        <member name="P:AutoUnzip.Kernel.SettingsStore.CaesiumEnable">
+            <summary>解压后是否自动压缩图片（默认关；开启且找到 caesiumclt.exe 时生效）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.SettingsStore.GetFilterEntries">
+            <summary>[v3.4.1+] 过滤页列表数据（校验后的完整哈希 + 原文件名，按记录顺序）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.SettingsStore.RemoveFilterHashes(System.Collections.Generic.IEnumerable{System.String})">
+            <summary>[v3.4.1+] 按完整 SHA-256 删除过滤记录，返回删除条数；同步写回外部文件与 settings 镜像。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.SettingsStore.ClearFilterHashes">
+            <summary>[v3.4.1+] 清空全部过滤记录（外部文件保留说明头，写入空记录）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.SettingsStore.GetPasswordUsage">
+            <summary>[v3.6.0+] 当前记录的密码使用次数快照（密码 → 成功解压次数）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.SettingsStore.GetPasswordUsageCount(System.String)">
+            <summary>[v3.6.0+] 某密码已记录的成功使用次数（未记录返回 0）。</summary>
+        </member>
+        <member name="M:AutoUnzip.Kernel.SettingsStore.RecordPasswordSuccess(System.String)">
+            <summary>[v3.6.0+] 密码成功解压后：记住上次密码，并在开启次数统计时把该密码使用次数 +1（一次保存）。</summary>
+        </member>
+    </members>
+</doc>

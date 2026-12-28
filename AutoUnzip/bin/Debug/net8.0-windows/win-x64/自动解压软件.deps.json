@@ -1,0 +1,40 @@
+{
+  "runtimeTarget": {
+    "name": ".NETCoreApp,Version=v8.0/win-x64",
+    "signature": ""
+  },
+  "compilationOptions": {},
+  "targets": {
+    ".NETCoreApp,Version=v8.0": {},
+    ".NETCoreApp,Version=v8.0/win-x64": {
+      "自动解压软件/4.0.5": {
+        "dependencies": {
+          "AutoUnzip.Kernel": "4.0.5"
+        },
+        "runtime": {
+          "自动解压软件.dll": {}
+        }
+      },
+      "AutoUnzip.Kernel/4.0.5": {
+        "runtime": {
+          "AutoUnzip.Kernel.dll": {
+            "assemblyVersion": "4.0.5.0",
+            "fileVersion": "4.0.5.0"
+          }
+        }
+      }
+    }
+  },
+  "libraries": {
+    "自动解压软件/4.0.5": {
+      "type": "project",
+      "serviceable": false,
+      "sha512": ""
+    },
+    "AutoUnzip.Kernel/4.0.5": {
+      "type": "project",
+      "serviceable": false,
+      "sha512": ""
+    }
+  }
+}
