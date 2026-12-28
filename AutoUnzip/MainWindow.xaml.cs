@@ -67,6 +67,11 @@ public partial class MainWindow : Window
     private readonly Dictionary<string, QueueRow> _rowMap = new(StringComparer.Ordinal);
     private readonly DispatcherTimer _uiPump;
     private readonly DispatcherTimer _pluginRefresh;
+    // [v4.2.0] 右键菜单/单实例命令：spool 轮询 + 短去抖合并（多选会启动多个进程，需合并成一批）
+    private DispatcherTimer? _launchQueueTimer;
+    private DispatcherTimer? _externalLaunchDebounce;
+    private readonly List<string> _pendingExternalMain = new();
+    private readonly Dictionary<string, List<string>> _pendingExternalPlugins = new(StringComparer.OrdinalIgnoreCase);
     // [v3.2.2+] 标题栏变色闪动计时器（新批次开始前先停掉旧计时器，避免颜色串扰）
     private DispatcherTimer? _flashTimer;
 
@@ -227,6 +232,21 @@ public partial class MainWindow : Window
         ApplyLogVisibility(_logVisible);
 
         Controller.Start();
+
+        // [v4.2.0] 同步资源管理器右键菜单（Q 主队列 / W 插件队列，受设置 → 常规开关控制）
+        try
+        {
+            var ctxErr = ContextMenuManager.Sync(Controller.Settings);
+            if (ctxErr.Length > 0) Log("右键菜单同步失败：" + ctxErr);
+        }
+        catch (Exception ex) { Log("右键菜单同步失败：" + ex.Message); }
+
+        // [v4.2.0] 单实例命令 spool 轮询 + 去抖合并
+        _launchQueueTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+        _launchQueueTimer.Tick += (_, _) => ConsumeLaunchQueue();
+        _launchQueueTimer.Start();
+        _externalLaunchDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+        _externalLaunchDebounce.Tick += (_, _) => FlushExternalCommands();
     }
 
     // ---------------- 几何 / DPI ----------------
@@ -1224,6 +1244,8 @@ public partial class MainWindow : Window
         // （修复外部新加插件后主页面下拉不显示、必须开关一次「启用插件」才刷新的问题）
         BuildSettingsPanel();
         RefreshQueuePluginChoices();
+        // [v4.2.0] 插件增删后刷新右键菜单 W 子菜单
+        try { ContextMenuManager.Sync(Controller.Settings); } catch (Exception) { }
     }
 
     private void BuildSettingsPanel()
@@ -1287,6 +1309,33 @@ public partial class MainWindow : Window
         AddCheck("从文件名/文件夹名的 () （）里提取密码优先尝试（含开头/结尾 6 种括号情形）", "name_password");
         AddCheck("成功后自动加入密码组", "name_password_add");
         AddCheck("允许同时打开多个窗口", "allow_multi_instance");
+
+        // [v4.2.0] 加速 / 并行 / 右键菜单开关（具体并发与内存门槛仍由自适应算法识别）
+        AddCheck("开启运行内存加速（内置解码 + 环形缓冲，自动按可用内存判定）", "mem_accel_enable");
+        AddCheck("开启多线程并行碰撞密码（自动按 CPU / 内存限流）", "password_parallel_enable");
+        AddCheck("开启不同盘并发解压（同盘严格串行，下次启动生效）", "extract_parallel_enable");
+
+        var ctxCb = new CheckBox
+        {
+            Content = "在资源管理器右键菜单添加「自动解压队列(Q) / 插件队列(W)」",
+            Margin = new Thickness(0, 4, 0, 0),
+            IsChecked = Controller.Settings.ContextMenuEnabled,
+        };
+        void ApplyContextMenuSetting(bool on)
+        {
+            Controller.Settings.Data["context_menu_enable"] = on;
+            Controller.Settings.Save();
+            try
+            {
+                var err = ContextMenuManager.Sync(Controller.Settings);
+                if (err.Length > 0) Log("右键菜单同步失败：" + err);
+                else Log(on ? "右键菜单：已添加 Q/W 快捷项" : "右键菜单：已移除 Q/W 快捷项");
+            }
+            catch (Exception ex) { Log("右键菜单同步失败：" + ex.Message); }
+        }
+        ctxCb.Checked += (_, _) => ApplyContextMenuSetting(true);
+        ctxCb.Unchecked += (_, _) => ApplyContextMenuSetting(false);
+        panel.Children.Add(ctxCb);
 
         // [v3.6.0+] 直接解压到底模式（与顶部按钮状态联动）
         var bottomCb = new CheckBox
@@ -3833,6 +3882,86 @@ public partial class MainWindow : Window
             PluginLog(name, $"restoreab 密码已保存（当前值：{PasswordRules.DisplayPassword(pwd)}）");
         else
             PluginLog(name, $"restoreab 密码保存失败：{err}");
+    }
+
+    // ==================== [v4.2.0] 右键菜单 / 单实例命令入口 ====================
+    /// <summary>应用启动参数或 spool 收到的命令（主队列 Q / 插件队列 W）。</summary>
+    public void ApplyLaunchCommand(LaunchCommand cmd)
+    {
+        if (cmd == null || cmd.Paths.Count == 0) return;
+        QueueExternalCommand(cmd);
+    }
+
+    private void ConsumeLaunchQueue()
+    {
+        try
+        {
+            var cmds = LaunchCommandQueue.Drain();
+            foreach (var cmd in cmds) QueueExternalCommand(cmd);
+        }
+        catch (Exception) { }
+    }
+
+    private void QueueExternalCommand(LaunchCommand cmd)
+    {
+        if (cmd.Paths.Count == 0) return;
+        if (cmd.IsPlugin)
+        {
+            var key = cmd.Plugin ?? "";
+            if (!_pendingExternalPlugins.TryGetValue(key, out var list))
+                _pendingExternalPlugins[key] = list = new List<string>();
+            foreach (var p in cmd.Paths)
+                if (!list.Contains(p, StringComparer.OrdinalIgnoreCase)) list.Add(p);
+        }
+        else
+        {
+            foreach (var p in cmd.Paths)
+                if (!_pendingExternalMain.Contains(p, StringComparer.OrdinalIgnoreCase)) _pendingExternalMain.Add(p);
+        }
+        _externalLaunchDebounce?.Stop();
+        _externalLaunchDebounce?.Start();
+    }
+
+    private void FlushExternalCommands()
+    {
+        _externalLaunchDebounce?.Stop();
+        if (_pendingExternalMain.Count > 0)
+        {
+            var paths = new List<string>(_pendingExternalMain);
+            _pendingExternalMain.Clear();
+            Controller.AddPathsAsync(paths);
+        }
+        if (_pendingExternalPlugins.Count > 0)
+        {
+            var groups = _pendingExternalPlugins.ToList();
+            _pendingExternalPlugins.Clear();
+            foreach (var kv in groups) EnqueuePluginPaths(kv.Key, kv.Value);
+        }
+    }
+
+    private void EnqueuePluginPaths(string pluginKey, List<string> paths)
+    {
+        if (paths.Count == 0) return;
+        var infos = PluginScanner.Scan(Controller.Settings);
+        var info = infos.FirstOrDefault(i =>
+            string.Equals(i.Id, pluginKey, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(i.Name, pluginKey, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(System.IO.Path.GetFileName(i.Path), pluginKey, StringComparison.OrdinalIgnoreCase));
+        if (info == null)
+        {
+            Log($"插件队列：未找到插件 {pluginKey}");
+            return;
+        }
+        var display = info.Name;
+        OpenPluginWindow(display);
+        if (CmbQueuePlugin.Items.Contains(display))
+        {
+            _refreshingQueuePlugin = true;
+            try { CmbQueuePlugin.SelectedItem = display; }
+            finally { _refreshingQueuePlugin = false; }
+        }
+        AddPluginQueue(paths);
+        Log($"插件队列：已从右键菜单添加到「{display}」：{paths.Count} 项");
     }
 
     private void AddPluginQueue(List<string> paths)

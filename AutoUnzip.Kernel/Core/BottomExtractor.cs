@@ -303,8 +303,15 @@ public sealed class BottomExtractor
             }
             if (_restoreab != null && IsRestoreabCandidate(path))
             {
-                var forced = TryRevealWithRestoreab(path);
-                if (forced != null) return forced;
+                // [v4.2.0] 简单「完整前缀 + 未加密 ZIP」与 copy /b 同形：统一交给结构定位；
+                // RE 插件专注偏移异常（绝对/混合偏移）与加密包
+                var simpleLoc = PrefixStripLocator.Inspect(path);
+                bool locatorHandles = simpleLoc.Matched && simpleLoc.Offset > 0 && !simpleLoc.IsEncrypted;
+                if (!locatorHandles)
+                {
+                    var forced = TryRevealWithRestoreab(path);
+                    if (forced != null) return forced;
+                }
             }
             if (_apate != null && ApateSniff.IsApateSuspectedName(path))
             {
@@ -313,8 +320,18 @@ public sealed class BottomExtractor
             }
         }
 
-        // 2) 普通压缩包 / 强转候选 / 跳过
+        // 2) 普通压缩包 / 结构定位候选 / 强转候选 / 跳过
         var archiveLike = ArchiveSniff.IsProbablyArchive(path) || ArchiveSniff.HeaderIsArchive(path);
+        if (!archiveLike)
+        {
+            // [v4.2.0] 默认正常模式也支持 copy /b 前缀伪装与后缀错/丢：先按字节定位
+            var located = PrefixStripLocator.Inspect(path);
+            if (located.Matched)
+            {
+                _log($"  · 结构定位：{located.Reason}");
+                archiveLike = true;
+            }
+        }
         if (!archiveLike)
         {
             if (!_settings.StrongMode)
@@ -399,7 +416,7 @@ public sealed class BottomExtractor
         {
             if (_abort()) { _cancelled = true; return EntryResult.Fail("已取消"); }
             if (!File.Exists(seed)) continue;
-            if (ArchiveSniff.HeaderIsArchive(seed) || ArchiveSniff.IsProbablyArchive(seed))
+            if (ArchiveSniff.HeaderIsArchive(seed) || ArchiveSniff.IsProbablyArchive(seed) || PrefixStripLocator.Inspect(seed).Matched)
             {
                 var r = ProcessFile(seed, "archive", null, seeds, topLevel: false);
                 if (_cancelled) return EntryResult.Fail("已取消");
@@ -477,6 +494,10 @@ public sealed class BottomExtractor
             if (_abort()) { _cancelled = true; return; }
             if (!File.Exists(file)) continue;
             bool archiveLike = ArchiveSniff.HeaderIsArchive(file) || ArchiveSniff.IsProbablyArchive(file);
+            if (!archiveLike)
+            {
+                try { archiveLike = PrefixStripLocator.Inspect(file).Matched; } catch (Exception) { }
+            }
             bool disguiseLike = !archiveLike && LooksLikeDisguiseCandidate(file);
             if (archiveLike || disguiseLike)
             {

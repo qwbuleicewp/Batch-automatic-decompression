@@ -112,7 +112,18 @@ internal static class SharpMemoryAccel
             {
                 return MemoryAccelExtractor.Skip("读取目录失败（" + ex.Message + "）");
             }
-            if (arc.IsEncrypted || entries.Any(e => e.IsEncrypted))
+            // [v4.2.0 修订] IsEncrypted / IsDirectory 对损坏包可能惰性枚举再抛异常（如伪造 RAR 头触发
+            // SharpCompress 内部 LINQ First 空序列异常），此处必须与读目录一样兜底回退，不能让异常穿透。
+            bool encrypted;
+            try
+            {
+                encrypted = arc.IsEncrypted || entries.Any(e => e.IsEncrypted);
+            }
+            catch (Exception ex)
+            {
+                return MemoryAccelExtractor.Skip("读取目录失败（" + ex.Message + "）");
+            }
+            if (encrypted)
                 return NeedsPassword(archive);
             return ExtractCore(arc, entries, archive, stage, abort, log, "NoPassword");
         }

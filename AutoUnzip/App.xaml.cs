@@ -38,20 +38,20 @@ public partial class App : Application
             _allowMulti = false;
         }
 
+        var launch = LaunchCommand.ParseArgs(e.Args);
         if (!_allowMulti)
         {
             if (!Win32.AcquireSingleInstance())
             {
-                // 已有实例：请求它置前并转交文件，自己退出
-                var args = e.Args;
-                Win32.NotifyExistingInstance(AppController.ParseCommandLinePaths(args));
+                // [v4.2.0] 已有实例：右键菜单多选会为每个选中项各启动一次进程，命令写 spool 队列，
+                // 由已运行主窗口轮询合并入队（避免丢路径/互相取消展开），自己退出
+                LaunchCommandQueue.Enqueue(launch);
                 Shutdown();
                 return;
             }
         }
 
-        var paths = AppController.ParseCommandLinePaths(e.Args);
-        var window = new MainWindow(paths);
+        var window = new MainWindow();
         MainWindow = window;
         window.Show();
 
@@ -60,9 +60,9 @@ public partial class App : Application
         {
             window.Dispatcher.BeginInvoke(new Action(() => window.ToggleBallMode()), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
         }
-        if (paths.Count > 0)
+        if (launch.Paths.Count > 0)
         {
-            window.Dispatcher.BeginInvoke(new Action(() => window.Controller.AddPaths(paths)), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            window.Dispatcher.BeginInvoke(new Action(() => window.ApplyLaunchCommand(launch)), System.Windows.Threading.DispatcherPriority.ApplicationIdle);
         }
     }
 }

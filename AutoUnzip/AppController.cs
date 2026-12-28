@@ -860,7 +860,7 @@ public class AppController
                 if (group != null)
                 {
                     var peers = VolumeDetect.FindVolumeGroup(path, batch, batchDirCache, batchPathsVerified: true);
-                    if (peers.Count < 2 || !ArchiveSniff.HeaderIsArchive(peers[0]))
+                    if (peers.Count < 2 || !ArchiveSniff.HeaderIsArchiveOrPrefixed(peers[0]))
                         group = null;
                     else
                         group = VolumePrecheck.ScopeKeyFromMembers(path, peers);

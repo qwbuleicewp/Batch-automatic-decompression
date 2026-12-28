@@ -94,6 +94,7 @@ public class Processor
     /// </summary>
     private int ResolveVerifyDegree()
     {
+        if (!_settings.PasswordParallelEnabled) return 1;
         int activeTasks = Math.Max(1, _activeTasksProvider?.Invoke() ?? 1);
         int cpuCap = Math.Clamp(Environment.ProcessorCount - 2, 1, AdaptiveParallel.VerifyMaxDegree);
         int degree = Math.Max(1, cpuCap - (activeTasks - 1));
@@ -159,7 +160,22 @@ public class Processor
                 _log($"  · 识别为分卷组：{group.Count} 卷，首卷 {System.IO.Path.GetFileName(first)}");
                 if (!ArchiveSniff.HeaderIsArchive(first))
                 {
-                    _log("  · 首卷文件头不是压缩格式，不是有效分卷");
+                    // [v4.2.0] 首卷头不是压缩格式：先按字节定位器找前缀伪装（copy /b a.mp4+b.7z.001）
+                    var locFirst = PrefixStripLocator.Inspect(first);
+                    if (locFirst.Matched && locFirst.Offset > 0)
+                    {
+                        _log($"  · 首卷前缀伪装：{locFirst.Reason}");
+                        var prefixedReport = ProcessPrefixedVolumeGroup(group, path, locFirst, placeMode,
+                            extractRoot, outputDir, customTargetDir);
+                        if (Aborted) return CancelledReport(path);
+                        if (prefixedReport.Status == "success") return prefixedReport;
+                        if (prefixedReport.StatusLabel == SpacePrecheck.FailStatusLabel) return prefixedReport;
+                        _log("  · 按前缀分卷解压未成功，改按单个文件尝试");
+                    }
+                    else
+                    {
+                        _log("  · 首卷文件头不是压缩格式，不是有效分卷");
+                    }
                 }
                 else
                 {
@@ -182,13 +198,31 @@ public class Processor
                 var report = ProcessArchive(target, path, placeMode, extractRoot, outputDir, customTargetDir);
                 if (Aborted) return CancelledReport(path);
                 if (report.Status == "success") return report;
-                if (!_settings.StrongMode) return report;
+                if (report.StatusLabel == SpacePrecheck.FailStatusLabel) return report;
+                // [v4.2.0] 后缀像压缩包但直接解失败：若字节定位发现前缀伪装（L>0），用去前缀副本再试一次
+                var locA = PrefixStripLocator.Inspect(target);
+                if (locA.Matched && locA.Offset > 0)
+                {
+                    var located = ProcessLocated(target, path, locA, placeMode, extractRoot, outputDir, customTargetDir);
+                    if (Aborted) return CancelledReport(path);
+                    if (located.Status == "success") return located;
+                    if (located.StatusLabel == SpacePrecheck.FailStatusLabel) return located;
+                    return located;
+                }
+                return report;
             }
             if (Aborted) return CancelledReport(path);
 
-            // 3) 强转 / 跳过
+            // 3) 非标准后缀 / 无后缀 / 前缀伪装：默认正常模式也按字节定位（L=0 后缀错/丢；L>0 copy /b 前缀）
             if (!_settings.StrongMode)
             {
+                var locN = PrefixStripLocator.Inspect(target);
+                if (locN.Matched)
+                {
+                    var located = ProcessLocated(target, path, locN, placeMode, extractRoot, outputDir, customTargetDir);
+                    if (Aborted) return CancelledReport(path);
+                    return located;
+                }
                 _log("  · 跳过：不是可解压文件（强转模式未开启）");
                 return new FileReport(path, "skipped", "非压缩文件，强转模式未开启");
             }
@@ -298,97 +332,148 @@ public class Processor
     private FileReport ProcessStrong(string path, string placeMode, string? extractRoot = null, string? outputDir = null,
         string? customTargetDir = null)
     {
-        var kind = ArchiveSniff.SniffKindDeep(path);
-        if (kind.Length == 0)
+        if (Aborted) return CancelledReport(path);
+        // [v4.2.0] 强转不再三轮改名盲试：一次结构定位 → 生成 [L:] 副本并补真实后缀 → 走现有 ExtractAndFinish
+        var loc = PrefixStripLocator.Inspect(path);
+        if (!loc.Matched)
         {
-            _log("  · 文件头和尾部都没有压缩格式特征，强转模式跳过（不试后缀和密码）");
-            return new FileReport(path, "skipped", "不是压缩包（文件头不匹配）");
+            _log("  · 强转模式：文件头和尾部都没有通过校验的压缩格式特征，跳过");
+            return new FileReport(path, "skipped", "不是压缩包（结构定位未命中）");
         }
-        _log($"  · 识别为 {kind}（按文件头 / 尾部特征）");
+        _log($"  · 强转模式结构定位：{loc.Reason}");
+        return ProcessLocated(path, path, loc, placeMode, extractRoot, outputDir, customTargetDir);
+    }
 
-        var order = new List<string>();
-        if (FileTypes.KindSuffix.TryGetValue(kind, out var ks)) order.Add(ks);
-        foreach (var s in FileTypes.StrongSuffixes)
-            if (!order.Contains(s)) order.Add(s);
-
-        foreach (var suffix in order)
+    /// <summary>
+    /// [v4.2.0] 结构定位解压：把 source 的 [L:] 流式写到同目录临时副本（补真实后缀），
+    /// 交给现有 ExtractAndFinish；原文件全程只读。成功则按设置删除伪装源文件（回收站/彻底删），
+    /// 失败/取消/警告保留时只删临时副本，原文件原名原样保留。
+    /// </summary>
+    private FileReport ProcessLocated(string source, string display, PrefixStripResult loc, string placeMode,
+        string? extractRoot = null, string? outputDir = null, string? customTargetDir = null)
+    {
+        if (Aborted) return CancelledReport(display);
+        var parent = System.IO.Path.GetDirectoryName(source) ?? "";
+        var realExt = FileTypes.KindExt.TryGetValue(loc.Kind, out var ext) ? ext : "." + loc.Kind;
+        var copy = System.IO.Path.Combine(parent, $".__auto_unzip_locate_{Guid.NewGuid():N}{realExt}");
+        try
         {
-            if (Aborted) return CancelledReport(path);
-            bool spaceFailed = false;
-            var candidate = path + suffix;
-            if (File.Exists(candidate))
+            _log($"  · 结构定位：{loc.Reason}");
+            if (!PrefixStripLocator.WriteBody(source, loc.Offset, copy, () => Aborted, out var writeErr))
             {
-                _log($"  · 尝试 {suffix}：同名文件已存在，跳过该后缀");
-                continue;
+                if (Aborted) return CancelledReport(display);
+                _log($"  ! 生成定位副本失败：{writeErr}");
+                return new FileReport(display, "failed", "生成定位副本失败：" + writeErr);
             }
-            try { File.Move(path, candidate); }
-            catch (Exception ex)
+            var displayName = System.IO.Path.GetFileName(display);
+            var stem = FileOps.RestoredArchiveStem(display);
+            if (stem.Length == 0) stem = FileOps.StripPasswordBrackets(System.IO.Path.GetFileNameWithoutExtension(display));
+            var (ok, warning, detail) = ExtractAndFinish(copy, placeMode, displayName, displayName, stem,
+                extractRoot, outputDir, out var statusLabel, customTargetDir, new[] { source });
+            if (Aborted)
             {
-                _log($"  · 尝试 {suffix}：改名失败（{ex.Message}）");
-                continue;
+                TryDeleteFile(copy);
+                return CancelledReport(display);
             }
-
-            _log($"  · 按 {suffix} 解析（{System.IO.Path.GetFileName(candidate)}）");
-
-            bool ok;
-            string detail;
-            try
+            if (!ok)
             {
-                // [v3.2.7+] 强转重命名不再带伪装后缀：用「去掉伪装后缀的原主干」作命名基准。
-                // 旧实现把 f.mp4 改成 f.mp4.zip 后，PlaceExtracted 用 ArchiveStem 只剥 .zip，
-                // 残留伪装后缀 .mp4 → 产物 f.mp4.txt / 文件夹 f.mp4；这里显式传 f 覆盖。
-                // [v3.6.0+] 原主干里的括号密码段同样去掉（成功后删除文件名中的括号）。
-                var strongStem = FileOps.StripPasswordBrackets(System.IO.Path.GetFileNameWithoutExtension(path));
-                if (strongStem.Length == 0) strongStem = System.IO.Path.GetFileNameWithoutExtension(path);
-                (ok, _, detail) = ExtractAndFinish(candidate, placeMode,
-                    strongStem, System.IO.Path.GetFileName(path), strongStem,
-                    extractRoot, outputDir, out var spaceLabel, customTargetDir);
-                if (spaceLabel != null) spaceFailed = true;
+                TryDeleteFile(copy);
+                _log($"  · 结构定位解压未成功：{detail}");
+                return new FileReport(display, "failed", detail) { StatusLabel = statusLabel };
             }
-            catch (Exception ex)
+            bool keepArchive = warning && _settings.KeepOnWarning;
+            if (keepArchive)
             {
-                ok = false;
-                detail = $"{ex.GetType().Name}: {ex.Message}";
+                TryDeleteFile(copy);
+                _log("  · 解压工具报告警告，伪装源文件已保留");
+                return new FileReport(display, "success", detail, LastOutput, _lastMatched);
             }
-
-            var moveFailed = detail.StartsWith("移动失败：");
-
-            if (File.Exists(candidate))
+            TryDeleteFile(copy);
+            var err = ShellInterop.DeleteFile(source, _settings.RecycleBin);
+            if (err.Length > 0)
             {
-                try { File.Move(candidate, path); }
-                catch (Exception ex)
+                _log($"  ! 删除伪装源文件失败：{err}");
+                return new FileReport(display, "success", $"解压完成，但删除伪装源文件失败：{err}", LastOutput, _lastMatched);
+            }
+            _log("  · 已删除伪装源文件");
+            var tag = loc.Offset > 0 ? $"前缀伪装 {loc.Kind}（L={loc.Offset}）" : $"后缀修正 {loc.Kind}";
+            return new FileReport(display, "success", $"解压完成（结构定位：{tag}，已删除伪装源文件）", LastOutput, _lastMatched);
+        }
+        catch (Exception ex)
+        {
+            TryDeleteFile(copy);
+            _log($"  ! 结构定位解压异常：\n{ex}");
+            return new FileReport(display, "failed", $"{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// [v4.2.0] 前缀伪装分卷：原首卷临时改名备份，在原名位置写入 [L:] 剥离副本，
+    /// 其余卷原样交给 ProcessVolumeGroup；结束恢复原首卷（成功且不保留时按设置清理）。
+    /// </summary>
+    private FileReport ProcessPrefixedVolumeGroup(List<string> group, string display, PrefixStripResult loc,
+        string placeMode, string? extractRoot, string? outputDir, string? customTargetDir)
+    {
+        var first = group[0];
+        var parent = System.IO.Path.GetDirectoryName(first) ?? "";
+        var backup = System.IO.Path.Combine(parent, $".__auto_unzip_prefix_bak_{Guid.NewGuid():N}__{System.IO.Path.GetFileName(first)}");
+        bool movedOriginal = false;
+        try
+        {
+            File.Move(first, backup);
+            movedOriginal = true;
+            if (!PrefixStripLocator.WriteBody(backup, loc.Offset, first, () => Aborted, out var writeErr))
+            {
+                if (Aborted) return CancelledReport(display);
+                return new FileReport(display, "failed", "生成前缀分卷副本失败：" + writeErr);
+            }
+            var report = ProcessVolumeGroup(group, display, placeMode, extractRoot, outputDir, customTargetDir);
+            if (Aborted) return CancelledReport(display);
+            bool keepArchive = report.Status == "success" && report.Detail.Contains("压缩包保留");
+            if (report.Status == "success" && !keepArchive)
+            {
+                var err = ShellInterop.DeleteFile(backup, _settings.RecycleBin);
+                if (err.Length > 0)
                 {
-                    _log($"  ! 无法还原文件名：{ex.Message}");
-                    return new FileReport(path, "failed", $"无法还原文件名：{ex.Message}");
+                    _log($"  ! 删除伪装源分卷失败：{err}");
+                    if (!File.Exists(first))
+                    {
+                        try { File.Move(backup, first); } catch (Exception) { }
+                    }
+                    return new FileReport(display, "success", $"解压完成，但删除伪装源文件失败：{err}", report.OutputPath, report.MatchedPassword);
                 }
+                _log("  · 已删除伪装源分卷");
+                return new FileReport(display, "success",
+                    $"解压完成（结构定位：前缀伪装 {loc.Kind}，L={loc.Offset}，已删除伪装源分卷）",
+                    report.OutputPath, report.MatchedPassword);
             }
-            // 还原原文件名后立刻退出降级/后缀循环，避免中断后继续尝试
-            if (Aborted) return CancelledReport(path);
-
-            // [v3.7.7+] 空间预检判失败：原文件已还原，立即停止尝试其余后缀
-            if (spaceFailed) return new FileReport(path, "failed", detail) { StatusLabel = SpacePrecheck.FailStatusLabel };
-            if (ok) return new FileReport(path, "success", detail, LastOutput, _lastMatched);
-            if (detail.Contains("密码"))
+            return report;
+        }
+        catch (Exception ex)
+        {
+            return new FileReport(display, "failed", $"前缀分卷处理异常：{ex.Message}");
+        }
+        finally
+        {
+            if (movedOriginal && File.Exists(backup))
             {
-                _log("  · 密码不对，换后缀同样打不开，停止尝试其它后缀");
-                return new FileReport(path, "failed", detail);
-            }
-            if (moveFailed)
-            {
-                _log("  · 解压成功但移动失败，停止尝试其它后缀");
-                return new FileReport(path, "failed", detail);
+                if (File.Exists(first)) TryDeleteFile(first);
+                try { File.Move(backup, first); } catch (Exception) { }
             }
         }
+    }
 
-        _log("  · 各后缀均尝试失败，已跳过（文件名已还原）");
-        return new FileReport(path, "skipped", "各后缀尝试均失败");
+    private static void TryDeleteFile(string path)
+    {
+        try { if (File.Exists(path)) FileOps.DeleteTreeForce(path); } catch (Exception) { }
     }
 
     // [v3.2.7+] stemOverride：强转时传入「去掉伪装后缀的原主干」，覆盖 ArchiveStem 的推导结果
     // [v3.6.4+] extractRoot：拖入文件夹本身（到底模式 bottom_root 用它作整理落点，并写进临时目录的上下文标记）
     private (bool ok, bool warning, string detail) ExtractAndFinish(string archive,
         string placeMode, string avoidName, string originalName, string? stemOverride,
-        string? extractRoot, string? outputDir, out string? statusLabel, string? customTargetDir = null)
+        string? extractRoot, string? outputDir, out string? statusLabel, string? customTargetDir = null,
+        IEnumerable<string>? extraSourcePaths = null)
     {
         statusLabel = null;
         if (Aborted) return (false, false, CliEngine.CancelledMarker);
@@ -466,7 +551,7 @@ public class Processor
             _log("  · 解压成功（无密码，内存加速）");
             _lastMatched = "";
             return FinishExtraction(stage, archive, placeMode, avoidName, originalName,
-                stemOverride, extractRoot, "", false, new List<string>(), customDir, out statusLabel, customTargetDir);
+                stemOverride, extractRoot, "", false, new List<string>(), customDir, out statusLabel, customTargetDir, extraSourcePaths);
         }
 
         var matchPath = originalName.Length > 0
@@ -773,14 +858,14 @@ public class Processor
         }
 
         return FinishExtraction(stage, archive, placeMode, avoidName, originalName,
-            stemOverride, extractRoot, successPassword, warning, priority, customDir, out statusLabel, customTargetDir);
+            stemOverride, extractRoot, successPassword, warning, priority, customDir, out statusLabel, customTargetDir, extraSourcePaths);
     }
 
     /// <summary>解压成功后的统一后置流程：过滤 → 到底标记 → PlaceExtracted → 删原包（v3.7.6 先落点后删包）。</summary>
     private (bool ok, bool warning, string detail) FinishExtraction(string stage, string archive,
         string placeMode, string avoidName, string originalName, string? stemOverride, string? extractRoot,
         string successPassword, bool warning, List<string> priority, string? customDir, out string? statusLabel,
-        string? customTargetDir = null)
+        string? customTargetDir = null, IEnumerable<string>? extraSourcePaths = null)
     {
         statusLabel = null;
         var parent = System.IO.Path.GetDirectoryName(archive) ?? "";
@@ -874,6 +959,15 @@ public class Processor
         // [v4.0.2 回归修复] 删包在 PlaceExtracted 之后，整理落点判断「是否只剩一个产物」时
         // 必须排除本次原包与分卷；keepArchive 时不传，避免误把已保留的原包一起删掉。
         var sourceArchives = keepArchive ? null : DeleteTargets(archive);
+        if (sourceArchives != null && extraSourcePaths != null)
+        {
+            foreach (var extra in extraSourcePaths)
+            {
+                if (string.IsNullOrEmpty(extra)) continue;
+                if (!sourceArchives.Any(x => string.Equals(x, extra, StringComparison.OrdinalIgnoreCase)))
+                    sourceArchives.Add(extra);
+            }
+        }
         var (placed, detail) = PlaceExtracted(stage, archive, placeMode, avoidName, stemOverride,
             extractRoot, customDir, sourceArchives, customTargetDir);
         if (!placed)

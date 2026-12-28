@@ -76,7 +76,11 @@ public static class VolumeDetect
         if (nums[^1] - min + 1 != nums.Count) return false;
         for (int i = 1; i < nums.Count; i++)
             if (nums[i] != nums[i - 1] + 1) return false;
-        try { return ArchiveSniff.HeaderIsArchive(local.Values.First()); }
+        try
+        {
+            var first = local.OrderBy(kv => int.Parse(kv.Key)).Select(kv => kv.Value).First();
+            return ArchiveSniff.HeaderIsArchive(first) || PrefixStripLocator.Inspect(first).Matched;
+        }
         catch (Exception) { return false; }
     }
 

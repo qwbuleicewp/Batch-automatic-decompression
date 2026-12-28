@@ -149,7 +149,7 @@ public static class VolumePrecheck
         if (ext.Length >= 3 && ext[1..].All(c => c is >= '0' and <= '9'))
         {
             if (part.Width <= 3) return true;
-            return (pool != null && HasPeer(part, pool)) || ArchiveSniff.HeaderIsArchive(path);
+            return (pool != null && HasPeer(part, pool)) || ArchiveSniff.HeaderIsArchiveOrPrefixed(path);
         }
         // xxxx.7z.001.jpg：简单图片伪装 + 三位分卷号（与 PasswordRules 口径一致）
         if (DisguiseImageExts.Contains(ext) && part.Width == 3) return true;
@@ -157,7 +157,7 @@ public static class VolumePrecheck
         // 其它尾巴（如 xxxx.001.7z）只有同批存在同组其他卷、或文件头是压缩格式才视为分卷，
         // 避免误伤 photo.2024.jpg / report.2024 等普通文件
         if (pool != null && HasPeer(part, pool)) return true;
-        return ArchiveSniff.HeaderIsArchive(path);
+        return ArchiveSniff.HeaderIsArchiveOrPrefixed(path);
     }
 
     private static bool HasPeer(PartInfo part, IEnumerable<string> pool)

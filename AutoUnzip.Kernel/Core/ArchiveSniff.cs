@@ -190,6 +190,17 @@ public static class ArchiveSniff
 
     public static bool HeaderIsArchive(string path) => SniffKind(path).Length > 0;
 
+    /// <summary>[v4.2.0] 文件头是压缩格式，或字节定位器发现带前缀的压缩包（copy /b 伪装）。</summary>
+    public static bool HeaderIsArchiveOrPrefixed(string path)
+    {
+        if (HeaderIsArchive(path)) return true;
+        try { return PrefixStripLocator.Inspect(path).Matched; }
+        catch (Exception) { return false; }
+    }
+
+    private static bool IsFirstVolumeNumber(string number) =>
+        int.TryParse(number, out var n) && n == 1;
+
     /// <summary>按后缀判断是否压缩包（含带编号的分卷名）。</summary>
     public static bool IsProbablyArchive(string path)
     {
@@ -309,7 +320,8 @@ public static class ArchiveSniff
                 else
                 {
                     var info = VolumeDetect.SplitVolumeInfo(name);
-                    if (info != null && stemCounts.GetValueOrDefault(info.Value.stem) >= 2 && HeaderIsArchive(name))
+                    if (info != null && stemCounts.GetValueOrDefault(info.Value.stem) >= 2
+                        && (HeaderIsArchive(name) || (IsFirstVolumeNumber(info.Value.number) && PrefixStripLocator.Inspect(name).Matched)))
                         found.Add(name);
                 }
                 if (found.Count >= limit) return found;
@@ -367,7 +379,7 @@ public static class ArchiveSniff
             var info = VolumeDetect.SplitVolumeInfo(name);
             if (info == null) continue;
             var key = info.Value.stem.ToLowerInvariant() + "|" + info.Value.number.Length;
-            if (HeaderIsArchive(name))
+            if (HeaderIsArchive(name) || (IsFirstVolumeNumber(info.Value.number) && PrefixStripLocator.Inspect(name).Matched))
                 groupHasArchiveHeader[key] = true;
             else if (!groupHasArchiveHeader.ContainsKey(key))
                 groupHasArchiveHeader[key] = false;
@@ -434,7 +446,7 @@ public static class ArchiveSniff
 
             foreach (var pool in pools)
             {
-                if (pool.Count < 2 || !pool.Any(HeaderIsArchive)) continue;
+                if (pool.Count < 2 || !pool.Any(HeaderIsArchiveOrPrefixed)) continue;
                 pool.Sort((a, b) =>
                 {
                     var ia = VolumeDetect.SplitVolumeInfo(a);

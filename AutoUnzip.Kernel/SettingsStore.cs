@@ -395,18 +395,26 @@ public class SettingsStore
     public int LogMode => ClampLogMode(Data["log_mode"]);
 
     // [不同盘并行] 工作线程上限（1/2/4，默认 4；同盘仍严格串行）。
-    public int ExtractParallel => ClampExtractParallel(Data.TryGetValue("extract_parallel", out var v) ? v : null);
+    // [v4.2.0] 不同盘并发解压开关（默认开；关闭时强制单线程，重启后生效）
+    public bool ExtractParallelEnabled => GetBool("extract_parallel_enable", true);
+    public int ExtractParallel => ExtractParallelEnabled
+        ? ClampExtractParallel(Data.TryGetValue("extract_parallel", out var v) ? v : null)
+        : 1;
     public void SetExtractParallel(int value)
     {
         Data["extract_parallel"] = ClampExtractParallel(value);
         Save();
     }
 
+    // [v4.2.0] 多线程并行碰撞密码开关（默认开；关闭时强制单线程，具体并发仍由自适应算法识别）
+    public bool PasswordParallelEnabled => GetBool("password_parallel_enable", true);
+
     /// <summary>[新想法1] 并行密码试解的线程上限（1~4，按 CPU 核数夹取；由在跑任务数进一步缩减）。</summary>
     public int PasswordParallel
     {
         get
         {
+            if (!PasswordParallelEnabled) return 1;
             int configured = Data.TryGetValue("password_parallel", out var v) && v is int i && i > 0 ? i : 2;
             int cpuCap = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
             return Math.Clamp(configured, 1, cpuCap);
@@ -415,6 +423,9 @@ public class SettingsStore
 
     /// <summary>[新想法 2] 运行内存加速解压（环形缓冲）总开关，默认开；满足保守条件才自动启用。</summary>
     public bool MemAccelEnable => GetBool("mem_accel_enable", true);
+
+    /// <summary>[v4.2.0] 资源管理器右键菜单集成开关（设置 → 常规控制），默认开。</summary>
+    public bool ContextMenuEnabled => GetBool("context_menu_enable", true);
 
     /// <summary>
     /// [第四节 新想法 3] 只做语法/存在性校验（不创建目录），供界面即时提示使用。
