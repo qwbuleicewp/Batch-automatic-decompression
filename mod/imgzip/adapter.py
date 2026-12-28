@@ -8,6 +8,8 @@
   1. 输入 zip / rar / 7z 压缩包（主程序给的永远是临时副本）；
   2. 解压到临时目录；
   3. 按包内条目顺序取第一张图片做封面；
+  3.5 主程序设置开启「压缩图片」且找到 caesiumclt.exe 时，先预压缩封面以减小伪装文件头
+     （未开启 / 找不到 / 失败 / 没变小一律沿用原封面，绝不影响伪装）；
   4. 产出「封面图片字节 + 原压缩包字节」的简单伪装文件（等价 copy /b a.jpg+b.zip）。
 
 协议：stdin 一行 UTF-8 JSON -> stdout 一行 ASCII JSON。
@@ -37,6 +39,14 @@ MAGIC_ZIP = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 MAGIC_RAR = (b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01")
 MAGIC_7Z = (b"7z\xbc\xaf'\x1c")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+# [封面预压缩] CaesiumCLT v1.5.0 支持压缩的封面格式（tif/tiff/bmp 不支持，直接用原图）
+CAESIUM_COVER_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
+CAESIUM_CHROMA_VALUES = ("auto", "4:4:4", "4:2:2", "4:2:0", "4:1:1")
+CAESIUM_RESIZE_FLAGS = {
+    "width": "--width", "height": "--height",
+    "long": "--long-edge", "short": "--short-edge",
+}
+CAESIUM_EXE_NAME = "caesiumclt.exe"
 
 
 # ---------------------------------------------------------------- 协议基础
@@ -272,6 +282,218 @@ def _stream_concat(cover: Path, archive: Path, dest: Path) -> int:
     return total
 
 
+# ---------------------------------------------------------------- 封面预压缩（CaesiumCLT）
+def _truthy(value) -> bool:
+    """把 JSON / options 里可能出现的 true、"true"、1 等统一当作布尔开关。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def _as_int(value, default: int, lo: int, hi: int) -> int:
+    """宽松转整数并截断到 [lo, hi]；非法值用默认值。"""
+    try:
+        num = int(float(value))
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, num))
+
+
+def _cover_options(opts: dict) -> dict:
+    """兼容传入 options 本身或整个请求：优先取 opts["options"]，否则用 opts。"""
+    if not isinstance(opts, dict):
+        return {}
+    nested = opts.get("options")
+    return nested if isinstance(nested, dict) else opts
+
+
+def _load_main_settings(opts: dict) -> tuple[dict, Path | None]:
+    """读主程序根目录 settings.json，返回 (设置字典, 实际路径)；读不到返回 ({}, None)。
+
+    候选顺序：opts["settings_path"]（显式，指定后不再回退）→ 冻结 exe 相对
+    ../../settings.json → 源码 __file__ 相对 ../../settings.json / ../settings.json
+    → opts["app_dir"]/settings.json。JSON 损坏按读不到处理。
+    """
+    options = _cover_options(opts)
+    explicit = options.get("settings_path")
+    if explicit:
+        candidates = [Path(str(explicit))]
+    else:
+        candidates = []
+        if getattr(sys, "frozen", False):
+            candidates.append(Path(sys.executable).resolve().parent / "../../settings.json")
+        try:
+            here = Path(__file__).resolve().parent
+        except OSError:
+            here = Path.cwd()
+        candidates.append(here / "../../settings.json")
+        candidates.append(here / "../settings.json")
+        app_dir = options.get("app_dir")
+        if app_dir:
+            candidates.append(Path(str(app_dir)) / "settings.json")
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data, path
+    return {}, None
+
+
+def _cover_config(opts: dict) -> tuple[dict, Path | None]:
+    """主程序设置与本次 options 合并（options 优先），返回 (配置, settings 路径)。"""
+    settings, settings_path = _load_main_settings(opts)
+    cfg = dict(settings)
+    cfg.update(_cover_options(opts))
+    return cfg, settings_path
+
+
+def _find_caesiumclt(opts: dict, settings_path: Path | None) -> Path | None:
+    """按 显式参数 → 环境变量 → settings → 主程序 mod/caesiumclt → 插件相邻目录 找 caesiumclt.exe。"""
+    options = _cover_options(opts)
+    settings, _path = _load_main_settings(opts)
+    candidates: list[Path] = []
+    if options.get("caesium_exe"):
+        candidates.append(Path(str(options["caesium_exe"])))
+    env_exe = os.environ.get("AUTOUNZIP_CAESIUM_EXE", "").strip().strip('"')
+    if env_exe:
+        candidates.append(Path(env_exe))
+    if settings.get("caesium_exe"):
+        candidates.append(Path(str(settings["caesium_exe"])))
+    if settings_path is not None:
+        candidates.append(settings_path.parent / "mod" / "caesiumclt" / CAESIUM_EXE_NAME)
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / ".." / "caesiumclt" / CAESIUM_EXE_NAME)
+        candidates.append(exe_dir / CAESIUM_EXE_NAME)
+    try:
+        here = Path(__file__).resolve().parent
+    except OSError:
+        here = Path.cwd()
+    candidates.append(here / ".." / "caesiumclt" / CAESIUM_EXE_NAME)
+    candidates.append(here / CAESIUM_EXE_NAME)
+    # 主程序若把自身根目录（app_dir）透传进来，也作为兜底位置
+    if options.get("app_dir"):
+        app_dir = Path(str(options["app_dir"]))
+        candidates.append(app_dir / "mod" / "caesiumclt" / CAESIUM_EXE_NAME)
+        candidates.append(app_dir / CAESIUM_EXE_NAME)
+    for path in candidates:
+        try:
+            if path.is_file():
+                return path.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def _run_caesium(cmd: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
+    """调用 caesiumclt.exe 的薄封装（单测可 monkeypatch 本函数模拟 CLI）。"""
+    return _run_cli(cmd, timeout)
+
+
+def _cover_compress_enabled(opts: dict, cover: Path, cfg: dict | None = None) -> bool:
+    """是否该对这张封面尝试预压缩：显式关闭、未开启总开关或格式不支持都返回 False。"""
+    options = _cover_options(opts)
+    if options.get("compress_cover") is False:
+        return False
+    if cfg is None:
+        cfg, _path = _cover_config(opts)
+    if cfg.get("compress_cover") is False or not _truthy(cfg.get("caesium_enable")):
+        return False
+    return cover.suffix.lower() in CAESIUM_COVER_EXTS
+
+
+def _compress_cover(cover: Path, opts: dict) -> Path | None:
+    """[封面预压缩] 用 CaesiumCLT 把封面压到更小，返回压缩后的临时文件；否则返回 None。
+
+    返回文件留在新建的 out_dir（caesium_cover_*）里，调用方拼接完伪装文件后负责清理整个目录。
+    任何异常、找不到 exe、输出不存在或没变小都返回 None，绝不抛异常。
+    """
+    try:
+        options = _cover_options(opts)
+        if options.get("compress_cover") is False:
+            return None
+        cfg, settings_path = _cover_config(opts)
+        if not _cover_compress_enabled(opts, cover, cfg):
+            return None
+        exe = _find_caesiumclt(opts, settings_path)
+        if exe is None or not cover.is_file():
+            return None
+        original_size = cover.stat().st_size
+        if original_size <= 0:
+            return None
+
+        # 质量按格式取：gif 只支持有损固定 80；其余各格式用 settings 里对应的键（默认 50）。
+        ext = cover.suffix.lower()
+        if ext == ".gif":
+            quality = 80
+        elif ext in (".jpg", ".jpeg"):
+            quality = _as_int(cfg.get("caesium_jpeg_quality"), 50, 0, 100)
+        elif ext == ".png":
+            quality = _as_int(cfg.get("caesium_png_quality"), 50, 0, 100)
+        else:
+            quality = _as_int(cfg.get("caesium_webp_quality"), 50, 0, 100)
+        cmd: list[str] = [str(exe), "--json", "-q", str(quality)]
+
+        # 无损：gif 不支持，跳过
+        if _truthy(cfg.get("caesium_lossless")) and ext != ".gif":
+            cmd.append("--lossless")
+        # JPEG：色度二次采样（主程序键名 caesium_jpeg_chroma，兼容旧键 caesium_jpeg_chroma_subsampling；
+        # 仅合法值，默认 auto）；关闭渐进式时传 --jpeg-baseline
+        if ext in (".jpg", ".jpeg"):
+            chroma = cfg.get("caesium_jpeg_chroma")
+            if chroma in (None, ""):
+                chroma = cfg.get("caesium_jpeg_chroma_subsampling")
+            chroma = str(chroma or "auto").strip().lower()
+            if chroma not in CAESIUM_CHROMA_VALUES:
+                chroma = "auto"
+            cmd += ["--jpeg-chroma-subsampling", chroma]
+            if not _truthy(cfg.get("caesium_jpeg_progressive", True)):
+                cmd.append("--jpeg-baseline")
+        # PNG：优化级别 0..6，默认 6
+        if ext == ".png":
+            cmd += ["--png-opt-level", str(_as_int(cfg.get("caesium_png_opt_level"), 6, 0, 6))]
+        # 保留元数据与方向
+        if _truthy(cfg.get("caesium_keep_metadata")):
+            cmd += ["-e", "--keep-orientation"]
+        # 缩放：mode ∈ width/height/long/short 且 value > 0 才生效，统一禁放大
+        resize_mode = str(cfg.get("caesium_resize_mode") or "").strip().lower()
+        resize_value = _as_int(cfg.get("caesium_resize_value"), 0, 0, 100000)
+        if resize_mode in CAESIUM_RESIZE_FLAGS and resize_value > 0:
+            cmd += [CAESIUM_RESIZE_FLAGS[resize_mode], str(resize_value), "--no-upscale"]
+        # 防劣化：输出没小 10% 以上直接跳过（默认开）
+        if _truthy(cfg.get("caesium_skip_bigger", True)):
+            cmd += ["--min-savings", "10%"]
+        # 线程数：0 表示自动取 min(4, max(1, 核数 // 2))
+        threads = _as_int(cfg.get("caesium_threads"), 0, 0, 64)
+        if threads <= 0:
+            threads = min(4, max(1, (os.cpu_count() or 2) // 2))
+        cmd += ["--threads", str(threads)]
+
+        out_dir = Path(tempfile.mkdtemp(prefix="caesium_cover_", dir=str(cover.parent)))
+        try:
+            cmd += ["-o", str(out_dir), str(cover)]
+            _run_caesium(cmd)
+            produced = out_dir / cover.name
+            # 只有输出真实存在且比原封面更小才采用（min-savings 跳过 / 失败时不会写出文件）
+            new_size = produced.stat().st_size if produced.is_file() else 0
+            if 0 < new_size < original_size:
+                return produced
+        except Exception:  # noqa: BLE001 - 压缩失败/超时一律回退原封面
+            pass
+        shutil.rmtree(out_dir, ignore_errors=True)
+        return None
+    except Exception:  # noqa: BLE001 - 预压缩绝不能影响伪装主流程
+        return None
+
+
 # ---------------------------------------------------------------- 动作
 def detect(path_str: str) -> dict:
     kind, suffix = sniff_archive(path_str)
@@ -330,30 +552,56 @@ def reveal(req: dict) -> dict:
         cover_ext = Path(cover_member).suffix.lower()
         if cover_ext == ".jpeg":
             cover_ext = ".jpg"
-        logs.append(f"封面：{cover_member}（{cover.stat().st_size} 字节）")
+        cover_size = cover.stat().st_size
+        logs.append(f"封面：{cover_member}（{cover_size} 字节）")
 
-        out.mkdir(parents=True, exist_ok=True)
-        dest = unique_dest(out, f"{src.stem}{cover_ext}")
-        written = _stream_concat(cover, src, dest)
+        # [封面预压缩] 设置开启「压缩图片」时先压封面再接压缩包，减小伪装文件头；
+        # 未开启 / 找不到 caesiumclt / 失败 / 没变小都保持原封面，绝不让伪装失败。
+        cover_used = cover
+        caesium_dir: Path | None = None
+        try:
+            cfg, settings_path = _cover_config(opts)
+            if _cover_compress_enabled(opts, cover, cfg):
+                if _find_caesiumclt(opts, settings_path) is None:
+                    logs.append("已开启图片压缩但未找到 caesiumclt.exe，使用原封面")
+                else:
+                    compressed = _compress_cover(cover, opts)
+                    if compressed is not None:
+                        caesium_dir = compressed.parent
+                        cover_used = compressed
+                        logs.append(f"封面已预压缩：{cover_size} -> {compressed.stat().st_size} 字节")
+        except Exception:  # noqa: BLE001 - 预压缩异常时回退原封面
+            cover_used = cover
+            caesium_dir = None
+        cover_size = cover_used.stat().st_size
 
-        # 二次校验：体积必须等于封面+原包，且偏移处能看到原压缩包签名。
-        expected = cover.stat().st_size + src.stat().st_size
-        if written != expected or dest.stat().st_size != expected:
-            dest.unlink(missing_ok=True)
-            return {"ok": False, "error": "伪装文件写入不完整", "log": logs}
-        offset_head = b""
-        with dest.open("rb") as fh:
-            fh.seek(cover.stat().st_size)
-            offset_head = fh.read(8)
-        if kind == "zip" and not offset_head.startswith(MAGIC_ZIP):
-            dest.unlink(missing_ok=True)
-            return {"ok": False, "error": "二次校验失败：偏移处没有 ZIP 签名", "log": logs}
-        if kind == "rar" and not offset_head.startswith(MAGIC_RAR):
-            dest.unlink(missing_ok=True)
-            return {"ok": False, "error": "二次校验失败：偏移处没有 RAR 签名", "log": logs}
-        if kind == "7z" and not offset_head.startswith(MAGIC_7Z):
-            dest.unlink(missing_ok=True)
-            return {"ok": False, "error": "二次校验失败：偏移处没有 7z 签名", "log": logs}
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+            dest = unique_dest(out, f"{src.stem}{cover_ext}")
+            written = _stream_concat(cover_used, src, dest)
+
+            # 二次校验：体积必须等于封面+原包，且偏移处能看到原压缩包签名。
+            expected = cover_size + src.stat().st_size
+            if written != expected or dest.stat().st_size != expected:
+                dest.unlink(missing_ok=True)
+                return {"ok": False, "error": "伪装文件写入不完整", "log": logs}
+            offset_head = b""
+            with dest.open("rb") as fh:
+                fh.seek(cover_size)
+                offset_head = fh.read(8)
+            if kind == "zip" and not offset_head.startswith(MAGIC_ZIP):
+                dest.unlink(missing_ok=True)
+                return {"ok": False, "error": "二次校验失败：偏移处没有 ZIP 签名", "log": logs}
+            if kind == "rar" and not offset_head.startswith(MAGIC_RAR):
+                dest.unlink(missing_ok=True)
+                return {"ok": False, "error": "二次校验失败：偏移处没有 RAR 签名", "log": logs}
+            if kind == "7z" and not offset_head.startswith(MAGIC_7Z):
+                dest.unlink(missing_ok=True)
+                return {"ok": False, "error": "二次校验失败：偏移处没有 7z 签名", "log": logs}
+        finally:
+            # 压缩封面在临时目录里，拼接与校验结束后才能删除
+            if caesium_dir is not None:
+                shutil.rmtree(caesium_dir, ignore_errors=True)
 
         logs.append(f"伪装完成：{dest.name} = 封面 + {archive_suffix}")
         if kind != "zip":

@@ -272,19 +272,44 @@ internal static class SharpMemoryAccel
                 var safe = FileOps.SafePathUnder(stage, d);
                 if (safe != null) Directory.CreateDirectory(safe);
             }
-            using var writer = new RingBufferWriter(stage, blocks, blockSize, abort, null);
+            // [v4.2.5] 顺序流式读取（ExtractAllEntries）：实体包（如加密 7Z）会被 SharpCompress 视为一个整体压缩块，
+            // 旧实现逐条目 OpenEntryStream 每条目都从块头重新解码到本条目开头（O(n²)），文件一多就慢到「卡死」。
+            // 改用前向 Reader 顺序解一次，边解边写环形缓冲；条目仍按预检计划核对路径/长度/CRC。
+            var plan = new Dictionary<string, Queue<(long Size, uint Crc)>>(StringComparer.Ordinal);
             foreach (var (entry, name) in files)
             {
+                if (!plan.TryGetValue(name, out var q))
+                {
+                    q = new Queue<(long, uint)>();
+                    plan[name] = q;
+                }
+                q.Enqueue((entry.Size, unchecked((uint)entry.Crc)));
+            }
+            using var writer = new RingBufferWriter(stage, blocks, blockSize, abort, null);
+            using var reader = arc.ExtractAllEntries();
+            int processed = 0;
+            while (reader.MoveToNextEntry())
+            {
                 if (abort()) throw new OperationCanceledException();
-                var id = writer.RegisterEntry(name);
-                using var src = entry.OpenEntryStream();
+                var re = reader.Entry;
+                var raw = EntryName(re.Key);
+                if (raw.Length == 0) continue;
+                if (re.IsDirectory || raw.EndsWith('/') || raw.EndsWith('\\')) continue;
+                if (!plan.TryGetValue(raw, out var queue) || queue.Count == 0)
+                    throw new InvalidDataException($"解压条目与目录预检不一致：{raw}");
+                var expected = queue.Dequeue();
+                var id = writer.RegisterEntry(raw);
+                using var src = reader.OpenEntryStream();
                 var (bytes, crc32) = writer.WriteEntryAsync(id, src, CancellationToken.None)
                     .GetAwaiter().GetResult();
-                if (entry.Size >= 0 && bytes != entry.Size)
-                    throw new InvalidDataException($"条目长度校验失败：{name}");
-                if (entry.Crc != 0 && unchecked((uint)entry.Crc) != crc32)
-                    throw new InvalidDataException($"条目 CRC 校验失败：{name}");
+                if (expected.Size >= 0 && bytes != expected.Size)
+                    throw new InvalidDataException($"条目长度校验失败：{raw}");
+                if (expected.Crc != 0 && expected.Crc != crc32)
+                    throw new InvalidDataException($"条目 CRC 校验失败：{raw}");
+                processed++;
             }
+            if (processed != files.Count)
+                throw new InvalidDataException($"解压条目数量与预检不一致（{processed}/{files.Count}）");
             var stats = writer.CompleteAsync(CancellationToken.None).GetAwaiter().GetResult();
             log($"  · 内存加速落盘完成：{stats.FileCount} 个文件，{MemoryAccelExtractor.Mb(stats.TotalBytes)} MB，" +
                 $"{stats.BlockWrites} 个块，耗时 {stats.ElapsedMs} ms");

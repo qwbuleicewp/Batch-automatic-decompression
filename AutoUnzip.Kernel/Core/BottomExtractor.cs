@@ -364,6 +364,11 @@ public sealed class BottomExtractor
             _matchedPassword = report.MatchedPassword;
         if (_topOutput == null && !string.IsNullOrEmpty(report.OutputPath))
             _topOutput = report.OutputPath;
+        // [v4.2.4] 顶层产物若是伪装文件（如 PDF/视频前缀拼接），解除伪装后源文件被删除、目录被替换，
+        // 旧 _topOutput 指向已不存在的路径，导致收尾复核（TryMarkBottomFromFinals）与结果输出路径失效。
+        else if (!string.IsNullOrEmpty(_topOutput) && !File.Exists(_topOutput) && !Directory.Exists(_topOutput)
+                 && !string.IsNullOrEmpty(report.OutputPath))
+            _topOutput = report.OutputPath;
 
         var produced = DiffScopes(scopes, before, report.OutputPath);
         if (produced.Count > 0)
@@ -464,11 +469,9 @@ public sealed class BottomExtractor
 
         if (_settings.StrongMode)
         {
-            // 先排除可被插件解除伪装的“假媒体”文件（如 apate 伪装成 .mp4 / restoreab 合并的 .jpg），
-            // 它们解出来后仍需走解除伪装，不应计入到底媒体数
-            var judgeFiles = (_apate != null || _restoreab != null)
-                ? produced.Where(f => !LooksLikeDisguiseCandidate(f)).ToList()
-                : produced;
+            // 先排除可被插件/结构定位解除伪装的“假媒体”文件（apate 伪装成 .mp4、restoreab 合并的 .jpg、
+            // [v4.2.4] 简单拼接的视频/图片 + ZIP/RAR/7z），它们解出来后仍需继续走解除伪装/解压，不应计入到底媒体数
+            var judgeFiles = produced.Where(f => !LooksLikeDisguiseCandidate(f)).ToList();
             if (IsBottomReached(judgeFiles, out var media, out var kinds))
             {
                 _bottomReached = true;
@@ -574,6 +577,10 @@ public sealed class BottomExtractor
             if (_apate != null && (ApateSniff.IsApateFile(file) || ApateSniff.IsApateSuspectedName(file))) return true;
             // [v4.1.5] re 按格式特征识别（PDF/图片前缀 + 内嵌容器），不再只认 .pdf 后缀。
             if (_restoreab != null && !ArchiveSniff.HeaderIsArchive(file) && IsRestoreabCandidate(file)) return true;
+            // [v4.2.4] 简单拼接（copy /b 视频/图片 + ZIP/RAR/7z）：扩展名是媒体、内容其实是压缩包，
+            // 不应计入「到底」媒体数，交给结构定位解压后继续递归。
+            if (!ArchiveSniff.HeaderIsArchive(file) && !ArchiveSniff.IsProbablyArchive(file)
+                && PrefixStripLocator.Inspect(file).Matched) return true;
         }
         catch (Exception) { }
         return false;
@@ -726,9 +733,14 @@ public sealed class BottomExtractor
         var sourceDir = System.IO.Path.GetDirectoryName(source) ?? "";
         var candidates = BuildRestoreabCandidates(source);
         var options = BuildRestoreabOptions();
+        // [v4.2.3] 空密码是快速路径的最后一个候选；从它之后都是兜底候选（优先规则/括号/已知密码/密码组），
+        // 只有插件确认是密码问题时才值得继续尝试，结构类错误直接结束避免大文件空转几十次。
+        var fallbackStart = candidates.IndexOf("") + 1;
+        if (fallbackStart <= 0) fallbackStart = Math.Min(candidates.Count, 2);
         PluginResult? last = null;
-        foreach (var pwd in candidates)
+        for (int ci = 0; ci < candidates.Count; ci++)
         {
+            var pwd = candidates[ci];
             if (_abort()) { _cancelled = true; return RevealResult.Fail("已取消"); }
             _log($"    [re] 尝试密码：{PasswordRules.DisplayPassword(pwd)}");
             // [v4.0.6] 传 app_dir / bz_path：adapter 处理 WinZip AES 等 zipfile 不支持的加密包时
@@ -739,6 +751,9 @@ public sealed class BottomExtractor
                 if (!result.Ok)
                 {
                     last = result;
+                    // 快速路径（规则密码/coop/空密码）总是走完；之后是否继续兜底候选取决于本次失败是否为密码问题
+                    // （结构损坏/缺引擎/超时等换密码也没用，直接结束避免大文件空转几十次）
+                    if (ci + 1 >= fallbackStart && !IsRestoreabPasswordProblem(result)) break;
                     continue;
                 }
                 var produced = result.Files.Where(File.Exists).ToList();
@@ -761,6 +776,21 @@ public sealed class BottomExtractor
             }
         }
         return RevealResult.Fail(last?.Error is { Length: > 0 } err ? err : "所有密码均失败");
+    }
+
+    /// <summary>
+    /// [v4.2.3] 插件失败是否属于「密码不对/需要密码」：新版插件用 password_error=true 明确回报；
+    /// 旧版插件（无该字段）按错误文案兜底识别。只有这类失败才值得继续换下一个候选密码。
+    /// </summary>
+    private static bool IsRestoreabPasswordProblem(PluginResult result)
+    {
+        if (result.PasswordError) return true;
+        var err = result.Error ?? "";
+        return err.Contains("密码错误", StringComparison.Ordinal)
+            || err.Contains("Bad password", StringComparison.OrdinalIgnoreCase)
+            || err.Contains("Invalid Password", StringComparison.OrdinalIgnoreCase)
+            || err.Contains("password required", StringComparison.OrdinalIgnoreCase)
+            || err.Contains("requires a password", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>re 插件请求选项：app_dir（主程序目录）+ 本机 Bandizip bz.exe 路径（处理 AES 等加密 ZIP 用）。</summary>
@@ -836,17 +866,70 @@ public sealed class BottomExtractor
     }
 
     /// <summary>
-    /// [v4.1.3] re 插件密码候选：目前只有 coop（95%+ 的情况）与空密码两种；
-    /// 优先规则里显式配置了「文件:restoreab:…」时把规则密码排最前。
-    /// 不再尝试上次密码/密码组/使用次数，避免每个 RE 文件反复起无用进程。
+    /// [v4.2.3] re 插件密码候选：先走快速路径「规则密码（插件页 / 文件:restoreab:…）→ coop → 空密码」，
+    /// 与 v4.1.3 起的顺序一致（95%+ 的 RE 包前两次就命中）。
+    /// 都失败时再按普通解压同款来源兜底，兼容少数非 coop 密码的 RE 包：
+    /// 优先规则命中 → 文件名/父文件夹括号密码 → 记住的密码（known_passwords，上次密码在最前）→ 密码组（使用次数优化）。
     /// </summary>
     private List<string> BuildRestoreabCandidates(string source)
     {
         var list = new List<string>();
+        void Add(string? pwd)
+        {
+            var item = pwd ?? "";
+            if (item.Length == 0 || list.Contains(item, StringComparer.Ordinal)) return;
+            list.Add(item);
+        }
+
         var rulePwd = ReadRestoreabRulePassword();
-        if (rulePwd.Length > 0) list.Add(rulePwd);
-        if (!list.Contains(RestoreabDefaultPassword)) list.Add(RestoreabDefaultPassword);
+        if (rulePwd.Length > 0) Add(rulePwd);
+        Add(RestoreabDefaultPassword);
+        // 空密码固定第 3 位（规则密码已是 coop 时只在第 1 位出现一次）；快速路径最后一项
         if (!list.Contains("")) list.Add("");
+
+        // ---- 兜底候选：coop / 空密码均失败（插件回报密码问题）后才轮到 ----
+        try
+        {
+            if (_settings.Data.TryGetValue("priority_rules", out var pr) && pr is true)
+            {
+                foreach (var p in PasswordRules.MatchPriorityPasswords(
+                             PasswordRules.LoadPriorityRules(_settings.PriorityRulesFile), source))
+                    Add(p);
+            }
+        }
+        catch (Exception) { }
+        try
+        {
+            if (_settings.Data.TryGetValue("name_password", out var np) && np is true)
+            {
+                foreach (var p in PasswordRules.ExtractNamePasswords(source)) Add(p);
+            }
+        }
+        catch (Exception) { }
+        try
+        {
+            // known_passwords[0] 即上次成功密码，其余为历史记住的密码（按新→旧）
+            foreach (var p in _settings.KnownPasswords) Add(p);
+        }
+        catch (Exception) { }
+        try
+        {
+            var group = PasswordRules.LoadPasswordFile(_settings.PasswordFile);
+            if (_settings.PasswordUsageEnabled)
+            {
+                var usage = _settings.GetPasswordUsage();
+                foreach (var p in group
+                             .Select((pwd, index) => (pwd, index, count: usage.TryGetValue(pwd, out var c) ? c : 0))
+                             .OrderByDescending(x => x.count).ThenBy(x => x.index)
+                             .Select(x => x.pwd))
+                    Add(p);
+            }
+            else
+            {
+                foreach (var p in group) Add(p);
+            }
+        }
+        catch (Exception) { }
         return list;
     }
 

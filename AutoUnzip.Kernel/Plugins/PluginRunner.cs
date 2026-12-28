@@ -19,6 +19,9 @@ public class PluginResult
     public bool Archive { get; set; }
     public string Reason { get; set; } = "";
     public List<string> Log { get; set; } = new();
+    // [v4.2.3] 插件明确回报「失败原因是密码错误/需要密码」（restoreab 插件：password_error=true）；
+    // 只有这类失败才值得继续换下一个候选密码（结构/环境错误换密码也没用）。
+    public bool PasswordError { get; set; }
     public string Workdir { get; set; } = "";
     public string SourceCopy { get; set; } = "";
 }
@@ -200,6 +203,7 @@ public class PluginRunner
             if (resp.TryGetValue("error", out var errEl)) result.Error = errEl.GetString() ?? "";
             if (resp.TryGetValue("output", out var outEl)) result.Output = outEl.GetString() ?? "";
             if (resp.TryGetValue("changed", out var chEl)) result.Changed = chEl.ValueKind == JsonValueKind.True;
+            if (resp.TryGetValue("password_error", out var peEl)) result.PasswordError = peEl.ValueKind == JsonValueKind.True;
             if (resp.TryGetValue("intermediate", out var imEl)) result.Intermediate = imEl.ValueKind == JsonValueKind.True;
             if (resp.TryGetValue("archive", out var arEl)) result.Archive = arEl.ValueKind == JsonValueKind.True;
             if (resp.TryGetValue("reason", out var rEl)) result.Reason = rEl.GetString() ?? "";

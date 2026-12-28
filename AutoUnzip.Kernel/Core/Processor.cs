@@ -347,6 +347,14 @@ public class Processor
             _log("  · 强转模式：识别为 apate/restoreab 伪装（非压缩包），加后缀碰撞不适用，跳过");
             return new FileReport(path, "skipped", "apate/restoreab 伪装（需到底模式/插件解除）");
         }
+        // [v4.2.4] 内容本身是明确的非压缩格式（视频/图片/PDF/文本/程序等）：不是「后缀丢了的压缩包」，
+        // 不再复制整个大文件做 3 次后缀碰撞（几百 MB 的视频会白复制 3 份且必然失败）。
+        var headKind = PeekHeadKind(path);
+        if (headKind.Length > 0 && !IsArchiveHeadKind(headKind))
+        {
+            _log($"  · 强转模式：内容为 {headKind}（非压缩格式），加后缀碰撞不适用，跳过");
+            return new FileReport(path, "skipped", $"不是压缩包（内容为 {headKind}）");
+        }
         foreach (var ext in FileTypes.StrongSuffixes)
         {
             if (Aborted) return CancelledReport(path);
@@ -419,6 +427,24 @@ public class Processor
             return new FileReport(display, "failed", $"{ex.GetType().Name}: {ex.Message}");
         }
     }
+
+    /// <summary>[v4.2.4] 读取文件头 560 字节判断内容类型（ApateSniff.HeadKind 的轻量封装）。</summary>
+    private static string PeekHeadKind(string path)
+    {
+        try
+        {
+            using var fs = File.OpenRead(path);
+            var head = new byte[560];
+            int n = fs.Read(head, 0, head.Length);
+            if (n <= 0) return "";
+            if (n < head.Length) Array.Resize(ref head, n);
+            return ApateSniff.HeadKind(head);
+        }
+        catch (Exception) { return ""; }
+    }
+
+    private static bool IsArchiveHeadKind(string kind) =>
+        kind is "zip" or "rar" or "7z" or "gz" or "bz2" or "xz" or "zstd" or "cab" or "tar";
 
     /// <summary>[v4.2.3] 判断是否为 apate/restoreab 伪装文件（只读、无副作用），强转加后缀碰撞前排除它们。</summary>
     private static bool LooksLikeApateOrRestoreab(string path)

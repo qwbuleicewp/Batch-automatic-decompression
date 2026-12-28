@@ -1,0 +1,13 @@
+C:\Users\ICE\Documents\软件\自动解压软件\over\AutoUnzip.Kernel\bin\Debug\net8.0-windows\AutoUnzip.Kernel.deps.json
+C:\Users\ICE\Documents\软件\自动解压软件\over\AutoUnzip.Kernel\bin\Debug\net8.0-windows\AutoUnzip.Kernel.dll
+C:\Users\ICE\Documents\软件\自动解压软件\over\AutoUnzip.Kernel\bin\Debug\net8.0-windows\AutoUnzip.Kernel.pdb
+C:\Users\ICE\Documents\软件\自动解压软件\over\AutoUnzip.Kernel\bin\Debug\net8.0-windows\AutoUnzip.Kernel.xml
+C:\Users\ICE\Documents\软件\自动解压软件\over\AutoUnzip.Kernel\obj\Debug\net8.0-windows\AutoUnzip.Kernel.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\ICE\Documents\软件\自动解压软件\over\AutoUnzip.Kernel\obj\Debug\net8.0-windows\AutoUnzip.Kernel.AssemblyInfoInputs.cache
+C:\Users\ICE\Documents\软件\自动解压软件\over\AutoUnzip.Kernel\obj\Debug\net8.0-windows\AutoUnzip.Kernel.AssemblyInfo.cs
+C:\Users\ICE\Documents\软件\自动解压软件\over\AutoUnzip.Kernel\obj\Debug\net8.0-windows\AutoUnzip.Kernel.csproj.CoreCompileInputs.cache
+C:\Users\ICE\Documents\软件\自动解压软件\over\AutoUnzip.Kernel\obj\Debug\net8.0-windows\AutoUnzip.Kernel.dll
+C:\Users\ICE\Documents\软件\自动解压软件\over\AutoUnzip.Kernel\obj\Debug\net8.0-windows\refint\AutoUnzip.Kernel.dll
+C:\Users\ICE\Documents\软件\自动解压软件\over\AutoUnzip.Kernel\obj\Debug\net8.0-windows\AutoUnzip.Kernel.xml
+C:\Users\ICE\Documents\软件\自动解压软件\over\AutoUnzip.Kernel\obj\Debug\net8.0-windows\AutoUnzip.Kernel.pdb
+C:\Users\ICE\Documents\软件\自动解压软件\over\AutoUnzip.Kernel\obj\Debug\net8.0-windows\ref\AutoUnzip.Kernel.dll

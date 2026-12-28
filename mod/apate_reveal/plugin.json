@@ -1,17 +1,17 @@
 {
   "id": "apate-reveal",
-  "name": "apate 解除伪装（私有）",
-  "version": "0.1.0",
-  "author": "private-study",
+  "name": "apate 解除伪装",
+  "version": "1.2.0",
+  "author": "apate-reveal contributors (upstream: rippod/apate)",
   "upstream": "https://github.com/rippod/apate",
-  "license": "upstream: GPL-3.0; adapter: private-study (not for distribution)",
+  "license": "GPL-3.0-only",
   "min_app_version": "2.1.0",
-  "visibility": "private",
+  "visibility": "public",
   "enabled_default": false,
   "capabilities": [
     "unmask"
   ],
-  "entrypoint": "apate.exe",
+  "entrypoint": "apate_reveal.exe",
   "timeout_ms": 15000,
   "max_size_mb": 2048
 }
