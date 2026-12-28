@@ -333,15 +333,28 @@ public class Processor
         string? customTargetDir = null)
     {
         if (Aborted) return CancelledReport(path);
-        // [v4.2.0] 强转不再三轮改名盲试：一次结构定位 → 生成 [L:] 副本并补真实后缀 → 走现有 ExtractAndFinish
+        // [v4.2.0] 强转一次结构定位 → 生成 [L:] 副本并补真实后缀 → 走现有 ExtractAndFinish
         var loc = PrefixStripLocator.Inspect(path);
-        if (!loc.Matched)
+        if (loc.Matched)
         {
-            _log("  · 强转模式：文件头和尾部都没有通过校验的压缩格式特征，跳过");
-            return new FileReport(path, "skipped", "不是压缩包（结构定位未命中）");
+            _log($"  · 强转模式结构定位：{loc.Reason}");
+            return ProcessLocated(path, path, loc, placeMode, extractRoot, outputDir, customTargetDir);
         }
-        _log($"  · 强转模式结构定位：{loc.Reason}");
-        return ProcessLocated(path, path, loc, placeMode, extractRoot, outputDir, customTargetDir);
+        // [v4.2.3] 结构定位未命中：排除 apate/restoreab 伪装后，追加 .zip/.rar/.7z 后缀逐一碰撞解压（兜底）。
+        // 简易拼接（copy /b）与后缀错/丢的压缩包已由上面的结构定位命中，走不到这里。
+        if (LooksLikeApateOrRestoreab(path))
+        {
+            _log("  · 强转模式：识别为 apate/restoreab 伪装（非压缩包），加后缀碰撞不适用，跳过");
+            return new FileReport(path, "skipped", "apate/restoreab 伪装（需到底模式/插件解除）");
+        }
+        foreach (var ext in FileTypes.StrongSuffixes)
+        {
+            if (Aborted) return CancelledReport(path);
+            var report = TrySuffixCollision(path, path, ext, placeMode, extractRoot, outputDir, customTargetDir);
+            if (report.Status == "success") return report;
+        }
+        _log("  · 强转模式：结构定位与加后缀碰撞（.zip/.rar/.7z）均未命中，跳过");
+        return new FileReport(path, "skipped", "不是压缩包（结构定位与加后缀碰撞均未命中）");
     }
 
     /// <summary>
@@ -403,6 +416,70 @@ public class Processor
         {
             TryDeleteFile(copy);
             _log($"  ! 结构定位解压异常：\n{ex}");
+            return new FileReport(display, "failed", $"{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>[v4.2.3] 判断是否为 apate/restoreab 伪装文件（只读、无副作用），强转加后缀碰撞前排除它们。</summary>
+    private static bool LooksLikeApateOrRestoreab(string path)
+    {
+        try
+        {
+            if (ApateSniff.IsApateFile(path)) return true;
+            if (RestoreabSniff.IsMergedArchive(path, deepForImages: false)) return true;
+            return false;
+        }
+        catch (Exception) { return false; }
+    }
+
+    /// <summary>
+    /// [v4.2.3] 加后缀碰撞：把 source 完整复制成临时副本并追加候选后缀（.zip/.rar/.7z），
+    /// 交给现有 ExtractAndFinish 逐一尝试。原文件全程只读；成功按设置清理原文件，失败只删副本。
+    /// </summary>
+    private FileReport TrySuffixCollision(string source, string display, string ext, string placeMode,
+        string? extractRoot, string? outputDir, string? customTargetDir)
+    {
+        var parent = System.IO.Path.GetDirectoryName(source) ?? "";
+        var copy = System.IO.Path.Combine(parent, $".__auto_unzip_suffix_{Guid.NewGuid():N}{ext}");
+        try
+        {
+            var displayName = System.IO.Path.GetFileName(display);
+            var stem = FileOps.RestoredArchiveStem(display);
+            if (stem.Length == 0) stem = FileOps.StripPasswordBrackets(System.IO.Path.GetFileNameWithoutExtension(display));
+            File.Copy(source, copy, overwrite: false);
+            var (ok, warning, detail) = ExtractAndFinish(copy, placeMode, displayName, displayName, stem,
+                extractRoot, outputDir, out var statusLabel, customTargetDir, new[] { source });
+            if (Aborted)
+            {
+                TryDeleteFile(copy);
+                return CancelledReport(display);
+            }
+            if (!ok)
+            {
+                TryDeleteFile(copy);
+                _log($"  · 加后缀 {ext} 解压未成功：{detail}");
+                return new FileReport(display, "failed", detail) { StatusLabel = statusLabel };
+            }
+            bool keepArchive = warning && _settings.KeepOnWarning;
+            if (keepArchive)
+            {
+                TryDeleteFile(copy);
+                _log("  · 解压工具报告警告，源文件已保留");
+                return new FileReport(display, "success", detail, LastOutput, _lastMatched);
+            }
+            TryDeleteFile(copy);
+            var err = ShellInterop.DeleteFile(source, _settings.RecycleBin);
+            if (err.Length > 0)
+            {
+                _log($"  ! 删除源文件失败：{err}");
+                return new FileReport(display, "success", $"解压完成，但删除源文件失败：{err}", LastOutput, _lastMatched);
+            }
+            _log("  · 已删除源文件");
+            return new FileReport(display, "success", $"解压完成（加后缀 {ext} 碰撞命中，已删除源文件）", LastOutput, _lastMatched);
+        }
+        catch (Exception ex)
+        {
+            TryDeleteFile(copy);
             return new FileReport(display, "failed", $"{ex.GetType().Name}: {ex.Message}");
         }
     }

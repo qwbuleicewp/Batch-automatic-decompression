@@ -1337,29 +1337,6 @@ public partial class MainWindow : Window
         ctxCb.Unchecked += (_, _) => ApplyContextMenuSetting(false);
         panel.Children.Add(ctxCb);
 
-        // [v3.6.0+] 直接解压到底模式（与顶部按钮状态联动）
-        var bottomCb = new CheckBox
-        {
-            Content = "直接解压到底模式（静默用 apate(AT)/restoreab(RE) 插件解除伪装后逐层解压到底）",
-            Margin = new Thickness(0, 4, 0, 0),
-            IsChecked = Controller.Settings.BottomMode,
-        };
-        bottomCb.Checked += (_, _) =>
-        {
-            Controller.Settings.Data["bottom_mode"] = true;
-            Controller.Settings.Save();
-            RefreshBottomButton();
-            RefreshBallFace(); // [v3.6.7+] 设置页切换也立即刷新悬浮球待机表情
-        };
-        bottomCb.Unchecked += (_, _) =>
-        {
-            Controller.Settings.Data["bottom_mode"] = false;
-            Controller.Settings.Save();
-            RefreshBottomButton();
-            RefreshBallFace(); // [v3.6.7+]
-        };
-        panel.Children.Add(bottomCb);
-
         return new TabItem { Header = "常规", Content = panel };
     }
 
@@ -1369,6 +1346,16 @@ public partial class MainWindow : Window
     private TabItem BuildRecordsTab()
     {
         var panel = new StackPanel { Margin = new Thickness(8) };
+
+        // [v4.2.2] 实验功能标识
+        panel.Children.Add(new TextBlock
+        {
+            Text = "实验功能（未完善）：本页功能可能不稳定或有数据风险，请谨慎使用",
+            Foreground = Brushes.OrangeRed,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 0, 0, 8),
+            TextWrapping = TextWrapping.Wrap,
+        });
 
         // 1) 运行日志保存（从「常规」页独立出来）
         var logLine = new DockPanel();
@@ -1600,6 +1587,16 @@ public partial class MainWindow : Window
         }
 
         var root = new StackPanel { Margin = new Thickness(8) };
+
+        // [v4.2.2] 实验功能标识
+        root.Children.Add(new TextBlock
+        {
+            Text = "实验功能（未完善）：本页功能可能不稳定或有数据风险，请谨慎使用",
+            Foreground = Brushes.OrangeRed,
+            FontWeight = FontWeights.SemiBold,
+            Margin = new Thickness(0, 0, 0, 8),
+            TextWrapping = TextWrapping.Wrap,
+        });
 
         // ---- 总开关 + 引擎状态 ----
         var chkMaster = new CheckBox
