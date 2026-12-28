@@ -86,6 +86,57 @@ public static class VolumePrecheck
             path);
     }
 
+    /// <summary>
+    /// [v4.1.6] 入队去重用的「分卷组作用域键」：
+    ///   · 代表卷所在目录自身已是完整连续分卷组 → dir|目录|stem|位宽（不同目录的同名完整分卷组互不冲突，
+    ///     如 正常\(001,002) 与 分开\1\(001)+分开\2\(002) 可同时入队）；
+    ///   · 目录内不完整、需要跨子目录拼合 → xdir|stem|位宽（沿用跨目录同组语义）。
+    /// 与 CheckGroup 的「目录优先」分组口径保持一致。
+    /// </summary>
+    public static string GroupScopeKey(string path, IEnumerable<string>? pool = null)
+    {
+        var part = Parse(path);
+        if (part == null) return "";
+        var dir = Path.GetDirectoryName(path) ?? "";
+        var dirKey = VolumeDetect.NormalizeDirKey(dir);
+        var sameDir = new List<string>();
+        try
+        {
+            if (Directory.Exists(dir))
+                foreach (var f in Directory.GetFiles(dir))
+                {
+                    var p = Parse(f);
+                    if (p != null && p.GroupKey == part.GroupKey) sameDir.Add(f);
+                }
+        }
+        catch (Exception) { }
+        if (pool != null)
+            foreach (var item in pool)
+            {
+                var p = Parse(item);
+                if (p == null || p.GroupKey != part.GroupKey) continue;
+                var itemDir = VolumeDetect.NormalizeDirKey(Path.GetDirectoryName(item));
+                if (string.Equals(itemDir, dirKey, StringComparison.OrdinalIgnoreCase) &&
+                    !sameDir.Contains(item, StringComparer.OrdinalIgnoreCase))
+                    sameDir.Add(item);
+            }
+        if (!sameDir.Contains(path, StringComparer.OrdinalIgnoreCase)) sameDir.Add(path);
+        bool complete = VolumeDetect.IsCompleteDirectoryGroup(sameDir);
+        return complete ? $"dir|{dirKey}|{part.GroupKey}" : $"xdir|{part.GroupKey}";
+    }
+
+    /// <summary>判断 path 所在的分卷组是否按单一目录自成一组（供非预检分支生成作用域键）。</summary>
+    public static string ScopeKeyFromMembers(string path, IEnumerable<string> members)
+    {
+        var baseKey = Parse(path)?.GroupKey ?? VolumeDetect.VolumeGroupKey(path) ?? "";
+        if (baseKey.Length == 0) return "";
+        var dirKey = VolumeDetect.NormalizeDirKey(Path.GetDirectoryName(path));
+        var list = members.ToList();
+        bool sameDirAll = list.Count >= 2 && list.All(m =>
+            string.Equals(VolumeDetect.NormalizeDirKey(Path.GetDirectoryName(m)), dirKey, StringComparison.OrdinalIgnoreCase));
+        return sameDirAll ? $"dir|{dirKey}|{baseKey}" : $"xdir|{baseKey}";
+    }
+
     /// <summary>这段拖入是否需要进入分卷预检（普通单压缩包直接放行，零额外延迟）。</summary>
     public static bool NeedsPrecheck(string path, IEnumerable<string>? pool = null)
     {

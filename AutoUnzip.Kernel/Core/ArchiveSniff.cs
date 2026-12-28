@@ -85,6 +85,44 @@ public static class ArchiveSniff
     /// 供到底模式在调用 restoreab 插件前做廉价预筛，避免对普通图片/文本反复起插件进程。
     /// 扫描文件开头 64KB 与末尾 1MB（restoreab 查找 ZIP EOCD 的范围也是末尾 1MB）。
     /// </summary>
+    /// <summary>
+    /// [v4.0.9] 全文分块扫描是否含 ZIP/RAR/7z 签名。用于「后缀优先交给 re」时绕过
+    /// MayContainArchive 只扫头 64KB + 尾 1MB 的局限：内层是 RAR/7z 且体积较大时，
+    /// 其起始签名位于文件中部，尾 1MB 里没有 PK EOCD，会被廉价预筛漏掉。
+    /// </summary>
+    public static bool ContainsEmbeddedArchiveDeep(string path)
+    {
+        try
+        {
+            using var fs = File.OpenRead(path);
+            const int chunk = 1024 * 1024;
+            const int overlap = 8;
+            var buf = new byte[chunk + overlap];
+            int carry = 0;
+            while (true)
+            {
+                int read = fs.Read(buf, carry, chunk);
+                if (read <= 0) break;
+                int total = carry + read;
+                if (Contains(buf.AsSpan(0, total).ToArray(), EmbedArchiveSignatures)) return true;
+                carry = Math.Min(overlap, total);
+                Buffer.BlockCopy(buf, total - carry, buf, 0, carry);
+            }
+            return false;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    private static bool Contains(byte[] data, string[] sigs)
+    {
+        foreach (var sig in sigs)
+            if (Contains(data, sig)) return true;
+        return false;
+    }
+
     public static bool MayContainArchive(string path, int tailBytes = 1024 * 1024, int headBytes = 64 * 1024)
     {
         try

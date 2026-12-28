@@ -1,0 +1,17 @@
+{
+  "id": "apate-reveal",
+  "name": "apate 解除伪装（私有）",
+  "version": "0.1.0",
+  "author": "private-study",
+  "upstream": "https://github.com/rippod/apate",
+  "license": "upstream: GPL-3.0; adapter: private-study (not for distribution)",
+  "min_app_version": "2.1.0",
+  "visibility": "private",
+  "enabled_default": false,
+  "capabilities": [
+    "unmask"
+  ],
+  "entrypoint": "apate.exe",
+  "timeout_ms": 15000,
+  "max_size_mb": 2048
+}

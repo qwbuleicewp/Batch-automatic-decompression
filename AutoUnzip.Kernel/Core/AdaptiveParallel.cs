@@ -23,6 +23,8 @@ public sealed record AdaptiveParallelPlan(
 public static class AdaptiveParallel
 {
     public const int MaxDegree = 4;
+    /// <summary>[v4.1.2] 内置解码「只校验密码不落盘」阶段的并发上限（轻量 CPU 任务，不再受外部试解上限 4 约束）。</summary>
+    public const int VerifyMaxDegree = 8;
     public const double AvailableMemoryRatio = 0.80;
     public const double ReservedMemoryMB = 512.0;
     public const double PerTrialMB = 120.0;

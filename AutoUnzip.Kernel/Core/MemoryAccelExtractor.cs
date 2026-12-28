@@ -15,6 +15,8 @@ public enum MemoryAccelOutcome
     Failed,
     /// <summary>用户暂停/终止，两线程立即退出。</summary>
     Cancelled,
+    /// <summary>检测到加密压缩包：先由 Processor 并行碰撞密码，命中后再走内存加速解压。</summary>
+    NeedsPassword,
     /// <summary>检测到路径穿越等非法条目，拦截并保原包（不回退可能写出目录外的外部引擎）。</summary>
     UnsafePath,
 }
@@ -97,118 +99,91 @@ public static class MemoryAccelExtractor
         if (abort()) return new MemoryAccelResult(MemoryAccelOutcome.Cancelled, "已中断（暂停）");
 
         var ext = Path.GetExtension(archive).ToLowerInvariant();
-        if (ext is not (".zip" or ".tar"))
-            return Skip("仅支持 ZIP/TAR");
-
         var kind = ArchiveSniff.SniffKind(archive);
-        if (kind != ext.TrimStart('.'))
+        if (ext is ".zip" or ".tar" && kind != ext.TrimStart('.'))
             return Skip("文件头与扩展名不匹配（可能是伪装/强转包）");
 
+        bool volume;
         try
         {
-            if (VolumeDetect.FindVolumeGroup(archive).Count > 0 ||
-                !string.Equals(VolumeDetect.ResolveArchivePath(archive), archive, StringComparison.OrdinalIgnoreCase))
-                return Skip("分卷组不适用");
+            var group = VolumeDetect.FindVolumeGroup(archive);
+            volume = group.Count > 1 ||
+                !string.Equals(VolumeDetect.ResolveArchivePath(archive), archive, StringComparison.OrdinalIgnoreCase);
         }
         catch (Exception) { return Skip("分卷组检测异常"); }
 
-        long estimated;
-        List<ZipEntryInfo>? zipEntries = null;
-        List<(string Name, long Size)>? tarEntries = null;
-        if (ext == ".zip")
+        // 未加密、非分卷的 ZIP / TAR：沿用原生 .NET 解码 + 环形缓冲（路径最成熟、测试覆盖最全）
+        if (!volume && ext == ".zip" && kind == "zip")
         {
-            if (!TryInspectZip(archive, stage, out zipEntries, out estimated, out var inspectNote))
-                return Skip("ZIP 中央目录不可靠：" + inspectNote);
+            if (!TryInspectZip(archive, stage, out var zipEntries, out var estimated, out var note))
+            {
+                // [v4.1.0] 加密 ZIP 交给 SharpCompress 路径（无密码时返回 NeedsPassword）
+                if (note.Contains("加密", StringComparison.Ordinal))
+                    return SharpMemoryAccel.TryExtractNoPassword(archive, stage, settings, abort, log);
+                return Skip("ZIP 中央目录不可靠：" + note);
+            }
             if (zipEntries.Any(e => e.IsUnsafe))
                 return new MemoryAccelResult(MemoryAccelOutcome.UnsafePath,
                     "压缩包含非法路径，已拦截并保留原包");
-        }
-        else
-        {
-            if (!TryInspectTar(archive, stage, out tarEntries, out estimated, out var inspectNote))
-                return Skip("TAR 目录不可靠：" + inspectNote);
+            return ExtractNativeZip(archive, stage, zipEntries, estimated, abort, log);
         }
 
+        if (!volume && ext == ".tar" && kind == "tar")
+        {
+            if (!TryInspectTar(archive, stage, out var tarEntries, out var estimated, out var note))
+                return Skip("TAR 目录不可靠：" + note);
+            return ExtractNativeTar(archive, stage, tarEntries, estimated, abort, log);
+        }
+
+        // [v4.1.0] 7Z / RAR / 加密 ZIP / ZIP·TAR 分卷：SharpCompress 解码 + 环形缓冲
+        if (SharpMemoryAccel.IsSupportedKind(kind))
+            return SharpMemoryAccel.TryExtractNoPassword(archive, stage, settings, abort, log);
+
+        return Skip(volume ? "仅支持 ZIP/TAR/7Z/RAR 分卷" : "仅支持 ZIP/TAR/7Z/RAR");
+    }
+
+    private static MemoryAccelResult ExtractNativeZip(string archive, string stage, List<ZipEntryInfo> zipEntries,
+        long estimated, Func<bool> abort, Action<string> log)
+    {
         var admission = EvaluateAdmission(estimated);
         if (!admission.Allowed)
-            return SkipMemoryGate(admission.Reason, estimated,
-                admission.AvailableBytes, admission.ThresholdBytes);
-
+            return SkipMemoryGate(admission.Reason, estimated, admission.AvailableBytes, admission.ThresholdBytes);
         var avail = admission.AvailableBytes;
         var threshold = admission.ThresholdBytes;
-
         var blocks = RingBufferWriter.DefaultBlockCount;
         var blockSize = RingBufferWriter.DefaultBlockSize;
         log($"  · 内存加速：解压后约 {Mb(estimated)} MB ≤ 可用内存 80%" +
             $"（可用 {Mb(avail)} MB），环形缓冲 {blocks} × {Mb(blockSize)} MB");
-
         try
         {
             using var writer = new RingBufferWriter(stage, blocks, blockSize, abort, InjectWriteError);
-            if (ext == ".zip" && zipEntries != null)
+            using var zip = ZipFile.OpenRead(archive);
+            for (int i = 0; i < zipEntries.Count; i++)
             {
-                using var zip = ZipFile.OpenRead(archive);
-                for (int i = 0; i < zipEntries.Count; i++)
+                var info = zipEntries[i];
+                CheckCancelled(abort);
+                var decodeErr = InjectDecodeError?.Invoke(info.Name);
+                if (decodeErr != null) throw decodeErr;
+                var entry = zip.Entries[i];
+                if (info.IsDirectory || entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\'))
                 {
-                    var info = zipEntries[i];
-                    CheckCancelled(abort);
-                    var decodeErr = InjectDecodeError?.Invoke(info.Name);
-                    if (decodeErr != null) throw decodeErr;
-                    var entry = zip.Entries[i];
-                    if (info.IsDirectory || entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\'))
-                    {
-                        var dirPath = FileOps.SafePathUnder(stage, info.Name.TrimEnd('/', '\\'));
-                        if (dirPath == null)
-                            return new MemoryAccelResult(MemoryAccelOutcome.UnsafePath,
-                                "压缩包含非法路径，已拦截并保留原包");
-                        Directory.CreateDirectory(dirPath);
-                        continue;
-                    }
-                    if (!string.Equals(entry.FullName, info.Name, StringComparison.Ordinal))
-                        throw new InvalidDataException("ZIP 中央目录与条目顺序不一致");
-
-                    var id = writer.RegisterEntry(info.Name);
-                    using var src = entry.Open();
-                    var (bytes, crc32) = writer.WriteEntryAsync(id, src, CancellationToken.None)
-                        .GetAwaiter().GetResult();
-                    if (bytes != info.Size || crc32 != info.Crc32)
-                        throw new InvalidDataException($"条目 CRC/长度校验失败：{info.Name}");
+                    var dirPath = FileOps.SafePathUnder(stage, info.Name.TrimEnd('/', '\\'));
+                    if (dirPath == null)
+                        return new MemoryAccelResult(MemoryAccelOutcome.UnsafePath,
+                            "压缩包含非法路径，已拦截并保留原包");
+                    Directory.CreateDirectory(dirPath);
+                    continue;
                 }
-            }
-            else if (tarEntries != null)
-            {
-                using var fs = File.OpenRead(archive);
-                using var reader = new TarReader(fs);
-                int index = 0;
-                TarEntry? entry;
-                while ((entry = reader.GetNextEntry()) != null)
-                {
-                    CheckCancelled(abort);
-                    var info = tarEntries[index++];
-                    var decodeErr = InjectDecodeError?.Invoke(entry.Name);
-                    if (decodeErr != null) throw decodeErr;
-                    if (entry.EntryType == TarEntryType.Directory)
-                    {
-                        var dirPath = FileOps.SafePathUnder(stage, entry.Name.TrimEnd('/', '\\'));
-                        if (dirPath == null)
-                            return new MemoryAccelResult(MemoryAccelOutcome.UnsafePath,
-                                "压缩包含非法路径，已拦截并保留原包");
-                        Directory.CreateDirectory(dirPath);
-                        continue;
-                    }
-                    if (entry.EntryType != TarEntryType.RegularFile &&
-                        entry.EntryType != TarEntryType.ContiguousFile) continue;
-                    var id = writer.RegisterEntry(entry.Name);
-                    using var src = entry.DataStream!;
-                    var (bytes, _) = writer.WriteEntryAsync(id, src, CancellationToken.None)
-                        .GetAwaiter().GetResult();
-                    if (bytes != info.Size)
-                        throw new InvalidDataException($"TAR 条目长度校验失败：{entry.Name}");
-                }
-                if (index != tarEntries.Count)
-                    throw new InvalidDataException("TAR 条目数量与预检不一致");
-            }
+                if (!string.Equals(entry.FullName, info.Name, StringComparison.Ordinal))
+                    throw new InvalidDataException("ZIP 中央目录与条目顺序不一致");
 
+                var id = writer.RegisterEntry(info.Name);
+                using var src = entry.Open();
+                var (bytes, crc32) = writer.WriteEntryAsync(id, src, CancellationToken.None)
+                    .GetAwaiter().GetResult();
+                if (bytes != info.Size || crc32 != info.Crc32)
+                    throw new InvalidDataException($"条目 CRC/长度校验失败：{info.Name}");
+            }
             var stats = writer.CompleteAsync(CancellationToken.None).GetAwaiter().GetResult();
             log($"  · 内存加速落盘完成：{stats.FileCount} 个文件，{Mb(stats.TotalBytes)} MB，" +
                 $"{stats.BlockWrites} 个块，耗时 {stats.ElapsedMs} ms");
@@ -228,30 +203,101 @@ public static class MemoryAccelExtractor
         }
     }
 
+    private static MemoryAccelResult ExtractNativeTar(string archive, string stage, List<(string Name, long Size)> tarEntries,
+        long estimated, Func<bool> abort, Action<string> log)
+    {
+        var admission = EvaluateAdmission(estimated);
+        if (!admission.Allowed)
+            return SkipMemoryGate(admission.Reason, estimated, admission.AvailableBytes, admission.ThresholdBytes);
+        var avail = admission.AvailableBytes;
+        var threshold = admission.ThresholdBytes;
+        var blocks = RingBufferWriter.DefaultBlockCount;
+        var blockSize = RingBufferWriter.DefaultBlockSize;
+        log($"  · 内存加速：解压后约 {Mb(estimated)} MB ≤ 可用内存 80%" +
+            $"（可用 {Mb(avail)} MB），环形缓冲 {blocks} × {Mb(blockSize)} MB");
+        try
+        {
+            using var writer = new RingBufferWriter(stage, blocks, blockSize, abort, InjectWriteError);
+            using var fs = File.OpenRead(archive);
+            using var reader = new TarReader(fs);
+            int index = 0;
+            TarEntry? entry;
+            while ((entry = reader.GetNextEntry()) != null)
+            {
+                CheckCancelled(abort);
+                var info = tarEntries[index++];
+                var decodeErr = InjectDecodeError?.Invoke(entry.Name);
+                if (decodeErr != null) throw decodeErr;
+                if (entry.EntryType == TarEntryType.Directory)
+                {
+                    var dirPath = FileOps.SafePathUnder(stage, entry.Name.TrimEnd('/', '\\'));
+                    if (dirPath == null)
+                        return new MemoryAccelResult(MemoryAccelOutcome.UnsafePath,
+                            "压缩包含非法路径，已拦截并保留原包");
+                    Directory.CreateDirectory(dirPath);
+                    continue;
+                }
+                if (entry.EntryType != TarEntryType.RegularFile &&
+                    entry.EntryType != TarEntryType.ContiguousFile) continue;
+                var id = writer.RegisterEntry(entry.Name);
+                using var src = entry.DataStream!;
+                var (bytes, _) = writer.WriteEntryAsync(id, src, CancellationToken.None)
+                    .GetAwaiter().GetResult();
+                if (bytes != info.Size)
+                    throw new InvalidDataException($"TAR 条目长度校验失败：{entry.Name}");
+            }
+            if (index != tarEntries.Count)
+                throw new InvalidDataException("TAR 条目数量与预检不一致");
+            var stats = writer.CompleteAsync(CancellationToken.None).GetAwaiter().GetResult();
+            log($"  · 内存加速落盘完成：{stats.FileCount} 个文件，{Mb(stats.TotalBytes)} MB，" +
+                $"{stats.BlockWrites} 个块，耗时 {stats.ElapsedMs} ms");
+            return new MemoryAccelResult(MemoryAccelOutcome.Success,
+                "内存加速解压成功", stats, estimated, avail, threshold);
+        }
+        catch (OperationCanceledException)
+        {
+            Interlocked.Increment(ref RingBufferWriter.FallbackCount);
+            return new MemoryAccelResult(MemoryAccelOutcome.Cancelled, "已中断（暂停）");
+        }
+        catch (Exception ex)
+        {
+            Interlocked.Increment(ref RingBufferWriter.FallbackCount);
+            log($"  ! 内存加速失败：{ex.GetType().Name}: {ex.Message}，回退常规解压流程");
+            return new MemoryAccelResult(MemoryAccelOutcome.Failed, ex.Message);
+        }
+    }
+
+    /// <summary>[v4.1.0] 密码校验（供并行碰撞）：只读第一个加密条目的一小段触发解密校验，不落盘。</summary>
+    public static bool VerifyPassword(string archive, string password, Func<bool> abort) =>
+        SharpMemoryAccel.VerifyPassword(archive, password, abort);
+
+    /// <summary>[v4.1.0] 密码命中后按「内存加速」正式解压（SharpCompress 解码 + 环形缓冲）。</summary>
+    public static MemoryAccelResult TryExtractWithPassword(string archive, string stage, string password,
+        SettingsStore settings, Func<bool> abort, Action<string> log) =>
+        SharpMemoryAccel.TryExtractWithPassword(archive, stage, password, settings, abort, log);
+
     private static void CheckCancelled(Func<bool> abort)
     {
         if (abort()) throw new OperationCanceledException();
     }
 
     /// <summary>格式/加密/分卷/ZIP64 等准入条件不满足，完整回退常规流程。</summary>
-    private static MemoryAccelResult Skip(string reason, long? estimated = null,
+    internal static MemoryAccelResult Skip(string reason, long? estimated = null,
         long? avail = null, long? threshold = null)
     {
         Interlocked.Increment(ref RingBufferWriter.FallbackCount);
-        return new MemoryAccelResult(MemoryAccelOutcome.NotApplicable,
-            "准入条件不满足：" + reason, null, estimated, avail, threshold);
+        return new MemoryAccelResult(MemoryAccelOutcome.NotApplicable, reason, null, estimated, avail, threshold);
     }
 
     /// <summary>80% 内存门槛不满足（总大小超阈值 / 无法查询可用内存），完整回退常规流程。</summary>
-    private static MemoryAccelResult SkipMemoryGate(string reason, long? estimated = null,
+    internal static MemoryAccelResult SkipMemoryGate(string reason, long? estimated = null,
         long? avail = null, long? threshold = null)
     {
         Interlocked.Increment(ref RingBufferWriter.FallbackCount);
-        return new MemoryAccelResult(MemoryAccelOutcome.NotApplicable,
-            "内存门槛不满足：" + reason, null, estimated, avail, threshold);
+        return new MemoryAccelResult(MemoryAccelOutcome.NotApplicable, reason, null, estimated, avail, threshold);
     }
 
-    private static string Mb(long bytes) => $"{(bytes / (1024.0 * 1024.0)):0.##}";
+    internal static string Mb(long bytes) => $"{(bytes / (1024.0 * 1024.0)):0.##}";
 
     // ---- ZIP 中央目录预检 ----
     private static bool TryInspectZip(string archive, string stage, out List<ZipEntryInfo> entries,

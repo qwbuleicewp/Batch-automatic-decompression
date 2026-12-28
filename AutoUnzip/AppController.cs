@@ -136,8 +136,13 @@ public class AppController
     private readonly object _stripLock = new();
     private readonly HashSet<string> _stripFolderCandidates = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _stripFolderSuccess = new(StringComparer.OrdinalIgnoreCase);
+    // [v4.0.2+] 自定义输出模式下成功后清理变空的原拖入文件夹：候选 + 成功标记
+    private readonly HashSet<string> _emptyFolderCandidates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _emptyFolderSuccess = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _activePaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _volumeGroups = new(StringComparer.OrdinalIgnoreCase);
+    // [v4.1.6] path(全路径小写) -> 入队时使用的分卷组键：释放时精确移除对应作用域键
+    private readonly Dictionary<string, string> _volumeGroupKeyByPath = new(StringComparer.OrdinalIgnoreCase);
     private int _pending;
     // [v3.4.0+] 分卷完整性后台预检：有上限线程池，待检组计数归零时收尾批次
     private int _pendingChecks;
@@ -264,9 +269,9 @@ public class AppController
         _hashWorker = new Thread(HashWorkerLoop) { Name = "hash-record-worker", IsBackground = true };
         _hashWorker.Start();
         ThreadLog(Settings.MemAccelEnable
-            ? "  · 运行内存加速：已启用（ZIP/TAR 解压后总大小 ≤ 空余物理内存 80% 时自动走环形缓冲）"
+            ? "  · 运行内存加速：已启用（未加密/加密 ZIP、RAR、7Z、分卷 及 TAR 均可走环形缓冲；加密包先并行碰撞密码，命中后内存加速解压；解压后总大小 ≤ 空余物理内存 80% 时启用，超限或内置解码不支持时回退常规引擎）"
             : "  · 运行内存加速：已关闭（mem_accel_enable=false）");
-        ThreadLog("  · 并行碰撞密码：自适应（上限由 password_parallel 设置；实时按 CPU、可用物理内存 80% 安全线 − 512MB 预留、解压后总大小、在跑任务数动态夹取；可用内存 <1GB 强制并发 1）");
+        ThreadLog("  · 并行碰撞密码：自适应（外部引擎整包试解上限由 password_parallel 设置；加密包内置校验阶段只验密码不落盘，按 CPU 核数自动并发，上限 8 路（12 核→8 路）、扣除在跑任务数，可用物理内存 <1GB 强制 1 路）");
     }
 
     public void Shutdown()
@@ -714,16 +719,33 @@ public class AppController
         var tasksByLand = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         foreach (var land in landFor.Values)
             tasksByLand[land] = tasksByLand.GetValueOrDefault(land) + 1;
+        // [v4.0.10] 只有真正的压缩包 / 分卷 / 可解除伪装的包才参与「同落点是否多个包」判定：
+        // 强转/到底模式会把文件夹里的普通图片、文本等其它文件也收进队列，旧实现把它们一起计数，
+        // 导致「1 个压缩包 + 1 个封面/说明文件」被误判成同落点多包 → 压缩包降级为 wrap，
+        // 到底模式的单文件规则失效（产物按压缩包名变成 1.mp4 之类的内层名）。
+        var packagesByLand = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var member in picked)
+            if (IsPackageMember(member))
+            {
+                var land = landFor[member];
+                packagesByLand[land] = packagesByLand.GetValueOrDefault(land) + 1;
+            }
 
         var modes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // [v4.0.10] 整个拖入文件夹只有 1 个包时，到底模式一律按「拖入文件夹名」整理（即使包在子目录里），
+        // 与单包拖入文件夹的既有命名规则一致（a\sub\pack.zip → a.mp4，而不是 sub.mp4）。
+        bool singlePackageInFolder = packagesByLand.Values.Sum() == 1;
         foreach (var member in picked)
         {
             var land = landFor[member];
-            bool singleTaskAtLand = tasksByLand[land] == 1 &&
+            bool isPackage = IsPackageMember(member);
+            bool singleTaskAtLand = (isPackage
+                    ? packagesByLand.GetValueOrDefault(land) == 1
+                    : tasksByLand[land] == 1) &&
                 IsPathUnderDir(land, path);
             if (singleTaskAtLand)
             {
-                rootFor[member] = land;
+                rootFor[member] = bottom && isPackage && singlePackageInFolder ? path : land;
                 modes[member] = bottom ? "bottom_root" : "into_root";
             }
             else
@@ -776,6 +798,9 @@ public class AppController
         }
     }
 
+    /// <summary>该文件是否属于「包」：压缩包 / 分卷 / apate 伪装 / 含压缩包签名的伪装候选。</summary>
+    private static bool IsPackageMember(string file) => ShouldQueueInBottomMode(file);
+
     /// <summary>[v3.6.0+] 到底模式（未开强转）收集文件夹时保留的文件：压缩包 / 分卷 / apate 伪装 / 可能含压缩包的合并文件。</summary>
     private static bool ShouldQueueInBottomMode(string file)
     {
@@ -785,6 +810,8 @@ public class AppController
             if (VolumeDetect.SplitVolumeInfo(file) != null) return true;
             if (ArchiveSniff.HeaderIsArchive(file)) return true;
             if (ApateSniff.IsApateFile(file)) return true;
+            // [v4.1.3/4.1.4] 后缀疑似 apate 伪装（.7z.mp4、.zip.mp4、.mp4.mp4.mp4 等）保留入队
+            if (ApateSniff.IsApateSuspectedName(file)) return true;
             if (ArchiveSniff.MayContainArchive(file)) return true;
         }
         catch (Exception) { }
@@ -824,7 +851,8 @@ public class AppController
             string? group = null;
             if (part != null && VolumePrecheck.NeedsPrecheck(path, batch))
             {
-                precheckKey = part.GroupKey;
+                // [v4.1.6] 作用域键：不同目录各自的完整同名分卷组（正常\001+002 与 分开\1\001+分开\2\002）不再互相去重
+                precheckKey = VolumePrecheck.GroupScopeKey(path, batch);
             }
             else
             {
@@ -834,6 +862,8 @@ public class AppController
                     var peers = VolumeDetect.FindVolumeGroup(path, batch, batchDirCache, batchPathsVerified: true);
                     if (peers.Count < 2 || !ArchiveSniff.HeaderIsArchive(peers[0]))
                         group = null;
+                    else
+                        group = VolumePrecheck.ScopeKeyFromMembers(path, peers);
                 }
             }
             items.Add(new DropPlanItem(drop, precheckKey, group));
@@ -979,6 +1009,10 @@ public class AppController
                 // [v3.6.0+] 记录名字含括号的拖入文件夹：批次内成功解压后把文件夹名里的括号段删掉
                 foreach (var item in list)
                     if (Directory.Exists(item)) RegisterStripFolderCandidate(item);
+                // [v4.0.2+] 自定义输出模式：登记拖入文件夹，批次结束若已完全变空则清理（不留空文件夹）
+                if (plan.Items.Any(i => i.Drop.OutputDir != null))
+                    foreach (var item in list)
+                        if (Directory.Exists(item)) RegisterEmptyFolderCandidate(item);
                 if (list.Count > 0 && Settings.Data.TryGetValue("plugin_enable", out var pe) && pe is true)
                     EnsureModDir();
                 foreach (var s in plan.Logs) UiQueue.Enqueue(new UiMessage.Log(s));
@@ -1013,6 +1047,7 @@ public class AppController
                             cleared = true;
                         _activePaths.Add(key);
                         _volumeGroups[keyGroup] = System.IO.Path.GetFileName(path);
+                        _volumeGroupKeyByPath[key] = keyGroup;
                         _counter++;
                         var pid = $"row{_counter}";
                         RowInfo[pid] = new RowData { Src = path, Status = "校验中" };
@@ -1042,7 +1077,11 @@ public class AppController
                     if (!string.IsNullOrEmpty(drop.RootDir)) RegisterStripFolderCandidate(drop.RootDir);
 
                     _activePaths.Add(key);
-                    if (group != null) _volumeGroups[group] = System.IO.Path.GetFileName(path);
+                    if (group != null)
+                    {
+                        _volumeGroups[group] = System.IO.Path.GetFileName(path);
+                        _volumeGroupKeyByPath[key] = group;
+                    }
 
                     _counter++;
                     var iid = $"row{_counter}";
@@ -1146,6 +1185,15 @@ public class AppController
                     {
                         RowInfo[job.Iid].Src = result.Representative;
                         changeTo = result.Representative;
+                        // [v4.1.6] 代表卷换成补找到的首卷后，作用域键映射随队列项路径一起迁移
+                        try
+                        {
+                            var oldKey = System.IO.Path.GetFullPath(job.Path).ToLowerInvariant();
+                            var newKey = System.IO.Path.GetFullPath(result.Representative).ToLowerInvariant();
+                            if (_volumeGroupKeyByPath.Remove(oldKey, out var mapped))
+                                _volumeGroupKeyByPath[newKey] = mapped;
+                        }
+                        catch (Exception) { }
                     }
                     _queue.Add(new WorkItem(job.Iid, result.Representative,
                         new List<string>(result.Members), job.Mode, job.RootDir, job.OutputDir));
@@ -1217,6 +1265,14 @@ public class AppController
         if (group != null) _volumeGroups.Remove(group);
         var pk = VolumePrecheck.Parse(path)?.GroupKey;
         if (pk != null) _volumeGroups.Remove(pk);
+        // [v4.1.6] 按入队时记录的映射精确移除作用域键（完整目录组 / 跨目录组），避免键残留挡住后续同名组
+        try
+        {
+            var fullKey = System.IO.Path.GetFullPath(path).ToLowerInvariant();
+            if (_volumeGroupKeyByPath.Remove(fullKey, out var scopedKey))
+                _volumeGroups.Remove(scopedKey);
+        }
+        catch (Exception) { }
     }
 
     private void ReleasePath(string path)
@@ -1580,6 +1636,8 @@ public class AppController
 
     private void FinishBatch()
     {
+        // [v4.0.2+] 自定义输出模式：先清理已完全变空的原拖入文件夹（避免留下空文件夹）
+        TryRemoveEmptyDroppedFolders();
         // [v3.6.0+] 批次结束：把成功过的含括号拖入文件夹改名去掉括号（需先于批次结束回调，保证队列路径已同步）
         TryStripBracketFolders();
         // [v3.2.5+] 旧实现 `var counts = _batchCounts;` 是引用别名（同一字典），
@@ -1662,15 +1720,86 @@ public class AppController
         lock (_stripLock) _stripFolderCandidates.Add(full);
     }
 
+    private void RegisterEmptyFolderCandidate(string dir)
+    {
+        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+        try
+        {
+            var full = NormalizeDir(dir);
+            if (System.IO.Path.GetFileName(full).Length == 0) return;
+            lock (_stripLock) _emptyFolderCandidates.Add(full);
+        }
+        catch (Exception) { }
+    }
+
     private void MarkStripFolderSuccess(string? sourcePath, string? outputPath)
     {
         lock (_stripLock)
         {
-            if (_stripFolderCandidates.Count == 0) return;
             foreach (var dir in _stripFolderCandidates)
             {
                 if (IsPathUnderDir(sourcePath, dir) || IsPathUnderDir(outputPath, dir))
                     _stripFolderSuccess.Add(dir);
+            }
+            foreach (var dir in _emptyFolderCandidates)
+            {
+                if (IsPathUnderDir(sourcePath, dir) || IsPathUnderDir(outputPath, dir))
+                    _emptyFolderSuccess.Add(dir);
+            }
+        }
+    }
+
+    /// <summary>[v4.0.2+] 批次结束：自定义输出模式下，删除已成功且完全变空的原拖入文件夹。</summary>
+    private void TryRemoveEmptyDroppedFolders()
+    {
+        List<string> candidates;
+        HashSet<string> success;
+        lock (_stripLock)
+        {
+            if (_emptyFolderCandidates.Count == 0) return;
+            candidates = _emptyFolderCandidates.ToList();
+            success = new HashSet<string>(_emptyFolderSuccess, StringComparer.OrdinalIgnoreCase);
+            _emptyFolderCandidates.Clear();
+            _emptyFolderSuccess.Clear();
+        }
+
+        foreach (var dirRaw in candidates)
+        {
+            if (!success.Contains(dirRaw)) continue;
+            var dir = NormalizeDir(dirRaw);
+            if (!Directory.Exists(dir)) continue;
+            // [v4.0.3+] 输出目录恰好等于拖入文件夹时绝不清理它（空包/全过滤场景下它本身就是用户指定的输出目录）
+            var outNote = "";
+            var outDir = Settings.ResolveOutputDir(out outNote);
+            if (!string.IsNullOrEmpty(outDir))
+            {
+                try
+                {
+                    var outFull = NormalizeDir(outDir!);
+                    if (string.Equals(dir, outFull, StringComparison.OrdinalIgnoreCase)) continue;
+                }
+                catch (Exception) { }
+            }
+            bool active;
+            lock (_queueLock) active = _activePaths.Any(k => IsPathUnderDir(k, dir));
+            if (active) continue;
+            try
+            {
+                // 只删确认完全为空的目录，避免误删用户原有的其它文件或子目录
+                if (Directory.EnumerateFileSystemEntries(dir).Any()) continue;
+                var recycle = Settings.Data.TryGetValue("recycle_bin", out var rb) && rb is true;
+                var err = ShellInterop.DeleteFile(dir, recycle);
+                if (err.Length > 0)
+                {
+                    UiQueue.Enqueue(new UiMessage.Log($"  · 删除空拖入文件夹失败：{System.IO.Path.GetFileName(dir)}（{err}）"));
+                    continue;
+                }
+                UiQueue.Enqueue(new UiMessage.Log($"  · 已清理变空的拖入文件夹：{System.IO.Path.GetFileName(dir)}"));
+                ShellInterop.RefreshExplorer(System.IO.Path.GetDirectoryName(dir) ?? "");
+            }
+            catch (Exception ex)
+            {
+                UiQueue.Enqueue(new UiMessage.Log($"  · 删除空拖入文件夹失败：{System.IO.Path.GetFileName(dir)}（{ex.Message}）"));
             }
         }
     }

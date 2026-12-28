@@ -145,44 +145,54 @@ public class PluginRunner
 
             var req = PluginProtocol.BuildRequest("reveal", srcCopy, System.IO.Path.Combine(work, "output"), password, resolved);
 
-            var psi = new ProcessStartInfo
+            string stdout, stderr;
+            bool timedOut;
+            var isPythonEntry = System.IO.Path.GetExtension(entry).Equals(".py", StringComparison.OrdinalIgnoreCase);
+            if (isPythonEntry)
             {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-            if (System.IO.Path.GetExtension(entry).Equals(".py", StringComparison.OrdinalIgnoreCase))
-            {
-                psi.FileName = FindPython();
-                psi.ArgumentList.Add("-X");
-                psi.ArgumentList.Add("utf8");
-                psi.ArgumentList.Add(entry);
-                psi.ArgumentList.Add("--serve");
+                (stdout, stderr, timedOut) = RunServeProcess(FindPython(), new[] { "-X", "utf8", entry, "--serve" }, req, timeout);
             }
             else
             {
-                psi.FileName = entry;
-                psi.ArgumentList.Add("--serve");
-            }
-
-            string stdout, stderr;
-            using (var proc = new Process { StartInfo = psi })
-            {
-                proc.Start();
-                proc.StandardInput.Write(req);
-                proc.StandardInput.Close();
-                var outTask = proc.StandardOutput.ReadToEndAsync();
-                var errTask = proc.StandardError.ReadToEndAsync();
-                if (!proc.WaitForExit(timeout))
+                string? launchError = null;
+                try
                 {
-                    try { proc.Kill(true); } catch (Exception) { }
-                    return new PluginResult { Ok = false, Error = "插件执行超时", Workdir = work, SourceCopy = srcCopy };
+                    (stdout, stderr, timedOut) = RunServeProcess(entry, new[] { "--serve" }, req, timeout);
                 }
-                stdout = outTask.Result;
-                stderr = errTask.Result;
+                catch (Exception ex)
+                {
+                    stdout = "";
+                    stderr = "";
+                    timedOut = false;
+                    launchError = ex.Message;
+                }
+                // [v4.0.8] 兜底：exe 插件启动失败（Win32 异常）或启动期就报错退出（stdout 为空，例如
+                // PyInstaller bootloader 打印 "[PYI-...:ERROR] Could not ..."）时，若插件目录自带
+                // adapter.py 且本机装有 Python，则改用 Python 运行 adapter.py --serve，避免整个插件不可用。
+                if (!timedOut && stdout.Trim().Length == 0)
+                {
+                    var pyAdapter = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(entry) ?? "", "adapter.py");
+                    if (File.Exists(pyAdapter))
+                    {
+                        try
+                        {
+                            var fb = RunServeProcess(FindPython(), new[] { "-X", "utf8", pyAdapter, "--serve" }, req, timeout);
+                            if (fb.TimedOut) timedOut = true;
+                            else if (fb.StdOut.Trim().Length > 0)
+                            {
+                                stdout = fb.StdOut;
+                                stderr = fb.StdErr;
+                                launchError = null;
+                            }
+                        }
+                        catch (Exception) { }
+                    }
+                }
+                if (!timedOut && stdout.Trim().Length == 0 && launchError != null)
+                    return new PluginResult { Ok = false, Error = launchError, Workdir = work, SourceCopy = srcCopy };
             }
+            if (timedOut)
+                return new PluginResult { Ok = false, Error = "插件执行超时", Workdir = work, SourceCopy = srcCopy };
 
             var resp = PluginProtocol.ParseResponse(stdout, stderr);
             var result = new PluginResult { Workdir = work, SourceCopy = srcCopy };
@@ -209,6 +219,34 @@ public class PluginRunner
         {
             return new PluginResult { Ok = false, Error = ex.Message, Workdir = work };
         }
+    }
+
+    /// <summary>用 --serve 协议跑一次插件入口：stdin 写请求，读 stdout/stderr；超时终止进程树。</summary>
+    private static (string StdOut, string StdErr, bool TimedOut) RunServeProcess(
+        string fileName, IEnumerable<string> args, string request, int timeoutMs)
+    {
+        var psi = new ProcessStartInfo
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        psi.FileName = fileName;
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        using var proc = new Process { StartInfo = psi };
+        proc.Start();
+        proc.StandardInput.Write(request);
+        proc.StandardInput.Close();
+        var outTask = proc.StandardOutput.ReadToEndAsync();
+        var errTask = proc.StandardError.ReadToEndAsync();
+        if (!proc.WaitForExit(timeoutMs))
+        {
+            try { proc.Kill(true); } catch (Exception) { }
+            return ("", "", true);
+        }
+        return (outTask.Result, errTask.Result, false);
     }
 
     private static string FindPython()

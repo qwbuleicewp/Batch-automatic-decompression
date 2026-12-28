@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <TargetFramework>net8.0-windows</TargetFramework>
@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>AutoUnzip.Kernel</RootNamespace>
     <AssemblyName>AutoUnzip.Kernel</AssemblyName>
-    <Version>4.0.1</Version>
+    <Version>4.1.6</Version>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
@@ -15,6 +15,9 @@
   <!-- [v3.7.2+] Everything 官方 SDK：嵌入资源，运行时释放到数据目录，无需外部 es.exe -->
   <ItemGroup>
     <EmbeddedResource Include="Everything64.dll" LogicalName="AutoUnzip.Kernel.Everything64.dll" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="SharpCompress" Version="0.50.12" />
   </ItemGroup>
 
 </Project>

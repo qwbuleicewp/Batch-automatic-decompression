@@ -131,6 +131,15 @@ public class SettingsStore
         }
 
         Data["log_mode"] = ClampLogMode(Data["log_mode"]);
+
+        // [v4.1.3] RE 合并文件目前只会是 .pdf：旧版默认「RE 优先后缀」列表（含 .mp4/.jpg 等一长串）自动收窄为 .pdf，
+        // 其余后缀的伪装文件交给 apate 或强转模式（改后缀）处理，避免把普通视频/图片误送 re 插件反复起进程。
+        if (Data.TryGetValue("restoreab_priority_suffixes", out var rpsVal) && rpsVal is string rpsStr)
+        {
+            var norm = rpsStr.Trim().ToLowerInvariant();
+            if (norm.Length > 0 && norm == BottomExtractor.RestoreabPrioritySuffixesLegacyDefault.Trim().ToLowerInvariant())
+                Data["restoreab_priority_suffixes"] = ".pdf";
+        }
     }
 
     // [v3.2.1+] JsonElement → 原生 CLR 值（递归：bool / int / long / double / string / List / Dictionary）
@@ -492,8 +501,8 @@ public class SettingsStore
     public string OutputCustomDir => GetStr("output_custom_dir", "").Trim();
 
     // ---- [v3.7.0+] 解压哈希记录 / Krokiet 查重设置 ----
-    /// <summary>解压成功后是否记录哈希并查重提醒（默认开）。</summary>
-    public bool HashRecordEnabled => GetBool("hash_record_enable", true);
+    /// <summary>解压成功后是否记录哈希并查重提醒（默认关，需在设置里手动开启）。</summary>
+    public bool HashRecordEnabled => GetBool("hash_record_enable", false);
     /// <summary>是否同时保存 .json + Krokiet 同构 .bin 双格式（默认开）。</summary>
     public bool HashRecordDualFormat => GetBool("hash_record_dual_format", true);
     /// <summary>解压记录存放目录：设置留空 = 程序数据目录。</summary>
@@ -515,9 +524,8 @@ public class SettingsStore
     /// <summary>
     /// [v3.7.1+] 主界面「查重」开关：解压成功后在后台线程用最终解压文件的名字 + 哈希值
     /// 匹配解压记录（是否解压过），结果显示在队列「查重」列。
-    /// 未显式保存过时默认跟随「保存」页的记录开关（hash_record_enable）：
-    /// 记录开 → 默认开；记录关 → 默认关。用户点过按钮后写入 queue_dup_check_enable 持久化，
-    /// 与其余常规设置一起存在 settings.json，更新软件不会丢失。
+    /// 未显式保存过时默认关闭（与「保存」页的记录开关默认关保持一致）；用户点过按钮后写入
+    /// queue_dup_check_enable 持久化，与其余常规设置一起存在 settings.json，更新软件不会丢失。
     /// [v3.7.3] 哈希记录总开关关闭时一律按关闭处理（主界面按钮与队列查重列随总开关隐藏）。
     /// </summary>
     public bool QueueDupCheckEnabled
@@ -526,9 +534,13 @@ public class SettingsStore
         {
             if (!HashRecordEnabled) return false;
             if (Data.TryGetValue("queue_dup_check_enable", out var v) && v is bool b) return b;
-            return true;
+            return false;
         }
     }
+
+    // ---- [v4.0.4+] 设置 → 压缩图片（CaesiumCLT）：解压出的图片先压缩再落盘（默认关） ----
+    /// <summary>解压后是否自动压缩图片（默认关；开启且找到 caesiumclt.exe 时生效）。</summary>
+    public bool CaesiumEnable => GetBool("caesium_enable", false);
 
     public void SetQueueDupCheckEnabled(bool enabled)
     {

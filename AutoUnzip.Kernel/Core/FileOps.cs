@@ -136,6 +136,42 @@ public static class FileOps
         catch (Exception) { }
     }
 
+    /// <summary>
+    /// [v4.1.6] 强制删除目录树：先递归清掉只读属性再删除。
+    /// 压缩包内常带只读文件（如 -r--r--r-- 的 txt），并行试解取消后直接 Directory.Delete 会失败并残留 .auto_unzip_* 临时目录。
+    /// </summary>
+    public static bool DeleteTreeForce(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                ClearReadOnly(path);
+                File.Delete(path);
+                return true;
+            }
+            if (!Directory.Exists(path)) return true;
+            foreach (var dir in Directory.EnumerateDirectories(path, "*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    var attrs = File.GetAttributes(dir);
+                    if ((attrs & FileAttributes.ReadOnly) != 0)
+                        File.SetAttributes(dir, attrs & ~FileAttributes.ReadOnly);
+                }
+                catch (Exception) { }
+            }
+            foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+                ClearReadOnly(file);
+            Directory.Delete(path, true);
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     /// <summary>清空目录内容（保留目录本身）。</summary>
     public static void ClearDir(string directory)
     {
@@ -145,7 +181,7 @@ public static class FileOps
             {
                 try
                 {
-                    if (Directory.Exists(child)) Directory.Delete(child, true);
+                    if (Directory.Exists(child)) DeleteTreeForce(child);
                     else { ClearReadOnly(child); File.Delete(child); }
                 }
                 catch (Exception) { }
@@ -441,8 +477,8 @@ public static class FileOps
         return layers;
     }
 
-    /// <summary>把 source 下所有文件摊到 target 根，目录只留空骨架。</summary>
-    public static (int moved, string? error) FlattenFilesInto(string source, string target)
+    /// <summary>把 source 下所有文件摊到 target 根，目录只留空骨架；同名冲突按 overwrite 决定覆盖或改名。</summary>
+    public static (int moved, string? error) FlattenFilesInto(string source, string target, bool overwrite = false)
     {
         int moved = 0;
         foreach (var item in ArchiveSniff.IterFiles(source))
@@ -450,7 +486,24 @@ public static class FileOps
             var name = System.IO.Path.GetFileName(item);
             var destination = System.IO.Path.Combine(target, name);
             if (File.Exists(destination) || Directory.Exists(destination))
-                destination = UniqueTarget(target, name);
+            {
+                if (!overwrite)
+                {
+                    destination = UniqueTarget(target, name);
+                }
+                else
+                {
+                    try
+                    {
+                        if (Directory.Exists(destination)) Directory.Delete(destination, true);
+                        else { ClearReadOnly(destination); File.Delete(destination); }
+                    }
+                    catch (Exception ex)
+                    {
+                        return (moved, ex.Message);
+                    }
+                }
+            }
             try
             {
                 Directory.CreateDirectory(System.IO.Path.GetDirectoryName(destination)!);
@@ -538,20 +591,31 @@ public static class FileOps
     {
         var raw = System.IO.Path.GetFileNameWithoutExtension(sourcePath) ?? "";
         var name = raw;
-        var exts = FileTypes.ArchiveExts.OrderByDescending(e => e.Length).ToList();
-        for (int i = 0; i < 3; i++)
+        var extList = FileTypes.ArchiveExts.OrderByDescending(e => e.Length).ToList();
+        // [v4.1.5] 交替剥离「压缩包后缀」与「重复媒体/图片伪装后缀」（如 a.7z.mp4、a.mp4.mp4.mp4），
+        // 直到都不再变化为止，避免多层 apate 常见命名在还原后残留 .mp4.mp4 到文件夹/文件名里。
+        for (int guard = 0; guard < 8; guard++)
         {
-            bool stripped = false;
-            foreach (var ext in exts)
+            bool changed = false;
+            foreach (var ext in extList)
             {
                 if (name.Length > ext.Length && name.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
                 {
                     name = name[..^ext.Length];
-                    stripped = true;
+                    changed = true;
                     break;
                 }
             }
-            if (!stripped) break;
+            if (!changed)
+            {
+                var stripped = ApateSniff.StripTrailingDisguiseSuffixes(name);
+                if (stripped.Length > 0 && stripped.Length < name.Length)
+                {
+                    name = stripped;
+                    changed = true;
+                }
+            }
+            if (!changed) break;
         }
         name = name.Trim();
         var noBracket = StripPasswordBrackets(name);

@@ -33,6 +33,19 @@ public sealed class BottomExtractor
     private bool _cancelled;
     // [第四节 新想法 3] 全局自定义输出目录：到底模式递归时保持同一落点
     private string? _outputDir;
+    // [v4.0.2+] 本批次固定归档容器（输出目录\来源名；自定义输出时由顶层固定，递归全程复用）
+    private string? _customTargetDir;
+    // [v4.0.10] 到底模式拖入的原始文件夹（顶层 bottom_root 的 extractRoot）及处理前已有文件：
+    // 递归解压内层压缩包时 placeMode 会退化为 archive、丢失 bottom_root 上下文，
+    // 导致最终只剩一个文件时仍保留内层名（如 1.mp4）；全部递归结束后按原文件夹名统一收尾。
+    private string? _bottomRoot;
+    private readonly HashSet<string> _bottomRootInitialFiles = new(StringComparer.OrdinalIgnoreCase);
+    // [v4.1.0] 直接拖入单个文件（含 apate/restoreab 伪装链）：记录源文件与所在目录处理前快照，
+    // 全部递归结束后若本次只产出 1 个文件，则摊平中间文件夹并改名为「原文件名主干 + 实际后缀」。
+    private string? _directSourcePath;
+    private string? _directSourceDir;
+    private Dictionary<string, (long Size, long Ticks)>? _directBefore;
+    private HashSet<string>? _directInitialDirs;
 
     private static readonly HashSet<string> JpgExts = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -92,6 +105,53 @@ public sealed class BottomExtractor
         string? extractRoot = null, string? outputDir = null)
     {
         _outputDir = outputDir;
+        // 顶层固定唯一归档容器：拖入文件夹→原文件夹名、直接拖包/多包→包主干名、输出目录==源目录→输出目录本身
+        _customTargetDir = Processor.ResolveCustomTargetDir(outputDir, path, placeMode, extractRoot);
+        _bottomRoot = null;
+        _bottomRootInitialFiles.Clear();
+        _directSourcePath = null;
+        _directSourceDir = null;
+        _directBefore = null;
+        _directInitialDirs = null;
+        if (placeMode == "bottom_root" && !string.IsNullOrEmpty(extractRoot) && Directory.Exists(extractRoot))
+        {
+            try
+            {
+                _bottomRoot = Path.GetFullPath(extractRoot)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                foreach (var f in Directory.EnumerateFiles(_bottomRoot, "*", SearchOption.AllDirectories))
+                {
+                    try { _bottomRootInitialFiles.Add(Path.GetFullPath(f)); }
+                    catch (Exception) { }
+                }
+            }
+            catch (Exception) { _bottomRoot = null; }
+        }
+        else if (placeMode == "archive" && string.IsNullOrEmpty(outputDir) && string.IsNullOrEmpty(_outputDir)
+                 && File.Exists(path))
+        {
+            try
+            {
+                var fullSource = Path.GetFullPath(path);
+                var dir = Path.GetDirectoryName(fullSource);
+                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                {
+                    _directSourcePath = fullSource;
+                    _directSourceDir = dir;
+                    _directBefore = SnapshotDir(dir, true);
+                    _directInitialDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var d in Directory.EnumerateDirectories(dir, "*", SearchOption.AllDirectories))
+                    {
+                        try { _directInitialDirs.Add(Path.GetFullPath(d)); }
+                        catch (Exception) { }
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                _directSourcePath = null; _directSourceDir = null; _directBefore = null; _directInitialDirs = null;
+            }
+        }
         _visited.Clear();
         _matchedPassword = "";
         _extractCount = 0;
@@ -153,6 +213,16 @@ public sealed class BottomExtractor
             return new FileReport(path, "skipped", res.Detail.Length > 0 ? res.Detail : "非压缩包，已跳过");
         if (!res.Ok)
             return new FileReport(path, "failed", res.Detail.Length > 0 ? res.Detail : "处理失败");
+
+        // [v4.0.10] 递归全部结束后统一收尾：原拖入文件夹只剩本次解压产出的单个文件时，
+        // 按「原文件夹名 + 后缀」改名放到上一层并删除该文件夹（与 PlaceBottomRoot 单文件规则一致）。
+        TryFinalizeBottomSingleFile(res);
+        // [v4.1.0] 直接拖入单个文件（含伪装还原链）：本次只产出 1 个文件时摊平中间文件夹并改名为原文件名
+        TryFinalizeDirectFileSingle(res);
+        // [v4.1.3] 收尾补充判定：部分路径（RE 直接还原出多个普通媒体文件、多层内层包逐层产出、
+        // 或单次 Expand 产物被伪装候选过滤后剩余不足）不会在 Expand 里触发到底，
+        // 但本次最终产物已经满足到底条件——这里按最终产物再判一次，确保每个队列项都如实显示「已到底」。
+        if (!_bottomReached) TryMarkBottomFromFinals(res);
 
         var layers = _extractCount > 0 ? $"共解压 {_extractCount} 次" : "已处理";
         var tail = _bottomReached ? "，已到底" : "";
@@ -219,34 +289,27 @@ public sealed class BottomExtractor
             return EntryResult.Skip("已处理过");
         }
 
-        // 1) 非压缩包头：先静默尝试 at(apate) → re(restoreab) 解除伪装
+        // 1) 非压缩包头：按格式特征判断并静默调用 at(apate) / re(restoreab) 解除伪装。
+        // [v4.1.5] 识别顺序改为「结构强特征优先，命名可疑兜底」：
+        //   ① apate 结构命中（apate 文件内部也含压缩包字节，必须先于 RE 判定）；
+        //   ② RE 结构命中（PDF/图片前缀 + 合法内嵌容器，不再依赖 .pdf 后缀）；
+        //   ③ apate 命名可疑（.7z.mp4 / .mp4.mp4.mp4）最后尝试，失败继续常规流程。
         if (!ArchiveSniff.HeaderIsArchive(path))
         {
             if (_apate != null && ApateSniff.IsApateFile(path))
             {
-                _log($"  · 识别为 apate 伪装，调用 at 插件解除伪装：{System.IO.Path.GetFileName(path)}");
-                var rev = RevealApate(path);
-                if (rev.Ok)
-                {
-                    var handled = HandleRevealedSeeds(path, rev.Files);
-                    if (handled.Ok && !_cancelled) DeleteDisguiseSource(path, "apate");
-                    return handled;
-                }
-                if (_cancelled) return EntryResult.Fail("已取消");
-                _log($"  · at 插件解除伪装失败：{rev.Error}（继续按普通流程处理）");
+                var handled = TryApatePath(path, structural: true);
+                if (handled != null) return handled;
             }
-            else if (_restoreab != null && !ArchiveSniff.IsProbablyArchive(path) && ArchiveSniff.MayContainArchive(path))
+            if (_restoreab != null && IsRestoreabCandidate(path))
             {
-                _log($"  · 尝试调用 re 插件解除伪装：{System.IO.Path.GetFileName(path)}");
-                var rev = RevealRestoreab(path);
-                if (rev.Ok)
-                {
-                    var handled = HandleRevealedSeeds(path, rev.Files);
-                    if (handled.Ok && !_cancelled) DeleteDisguiseSource(path, "restoreab");
-                    return handled;
-                }
-                if (_cancelled) return EntryResult.Fail("已取消");
-                _log($"  · re 插件未还原出内容：{rev.Error}");
+                var forced = TryRevealWithRestoreab(path);
+                if (forced != null) return forced;
+            }
+            if (_apate != null && ApateSniff.IsApateSuspectedName(path))
+            {
+                var handled = TryApatePath(path, structural: false);
+                if (handled != null) return handled;
             }
         }
 
@@ -271,7 +334,7 @@ public sealed class BottomExtractor
         var before = SnapshotScopes(scopes);
         if (_abort()) { _cancelled = true; return EntryResult.Fail("已取消"); }
 
-        var report = _processor.ProcessOne(path, pool, placeMode, extractRoot, outputDir);
+        var report = _processor.ProcessOne(path, pool, placeMode, extractRoot, outputDir, _customTargetDir);
         if (_abort()) { _cancelled = true; return EntryResult.Fail("已取消"); }
         if (report.Status != "success")
         {
@@ -293,6 +356,39 @@ public sealed class BottomExtractor
         return EntryResult.Success(report.OutputPath);
     }
 
+    /// <summary>[v4.1.5] 到底模式调用 at 插件解除 apate 伪装；失败返回 null 让调用方继续常规流程。</summary>
+    private EntryResult? TryApatePath(string path, bool structural)
+    {
+        var name = System.IO.Path.GetFileName(path);
+        _log(structural
+            ? $"  · 识别为 apate 伪装，调用 at 插件解除伪装：{name}"
+            : $"  · 后缀疑似 apate 伪装（如 .7z.mp4 / .mp4.mp4.mp4），优先调用 at 插件解除伪装：{name}");
+        var rev = RevealApate(path);
+        if (rev.Ok)
+        {
+            var handled = HandleRevealedSeeds(path, rev.Files);
+            if (handled.Ok && !_cancelled) DeleteDisguiseSource(path, "apate");
+            return handled;
+        }
+        if (_cancelled) return EntryResult.Fail("已取消");
+        _log($"  · at 插件解除伪装失败：{rev.Error}（继续按普通流程处理）");
+        return null;
+    }
+
+    /// <summary>
+    /// [v4.1.5] RE 伪装候选：优先按内容结构识别（PDF/图片前缀 + 合法 ZIP EOCD/中央目录或 RAR/7z 容器）；
+    /// 结构未命中时再兼容用户配置的「RE 优先」后缀 + 全文压缩包签名兜底。
+    /// </summary>
+    private bool IsRestoreabCandidate(string path)
+    {
+        try
+        {
+            if (RestoreabSniff.IsMergedArchive(path, deepForImages: false)) return true;
+            return IsRestoreabPrioritySuffix(path) && ArchiveSniff.ContainsEmbeddedArchiveDeep(path);
+        }
+        catch (Exception) { return false; }
+    }
+
     /// <summary>解除伪装后对插件产物依次处理：压缩包正常解压并递归；普通文件直接作为最终产物。</summary>
     private EntryResult HandleRevealedSeeds(string source, List<string> seeds)
     {
@@ -305,6 +401,20 @@ public sealed class BottomExtractor
             if (!File.Exists(seed)) continue;
             if (ArchiveSniff.HeaderIsArchive(seed) || ArchiveSniff.IsProbablyArchive(seed))
             {
+                var r = ProcessFile(seed, "archive", null, seeds, topLevel: false);
+                if (_cancelled) return EntryResult.Fail("已取消");
+                if (!r.Ok)
+                {
+                    details.Add(r.Detail);
+                    continue;
+                }
+                firstOutput ??= r.Output;
+            }
+            else if (LooksLikeDisguiseCandidate(seed))
+            {
+                // [v4.0.6] 还原出的文件本身还是可解除伪装的伪装文件（如 B 层里再套一层 RE/AT 伪装）：
+                // 继续走静默解除 + 解压，而不是当普通文件停在这里。
+                _log($"  · 还原产物仍是伪装文件，继续解除：{System.IO.Path.GetFileName(seed)}");
                 var r = ProcessFile(seed, "archive", null, seeds, topLevel: false);
                 if (_cancelled) return EntryResult.Fail("已取消");
                 if (!r.Ok)
@@ -381,15 +491,130 @@ public sealed class BottomExtractor
         }
     }
 
+    /// <summary>
+    /// [v4.1.3] 按本次最终产物复核是否已到底（只看本次新产出的文件；排除拖入前已有文件与直接拖入的源文件）。
+    /// 只要最终产物满足 IsBottomReached 条件即标记 _bottomReached 并记录日志。
+    /// </summary>
+    private void TryMarkBottomFromFinals(EntryResult res)
+    {
+        List<string> files;
+        try
+        {
+            var target = _topOutput ?? res.Output;
+            if (!string.IsNullOrEmpty(target) && Directory.Exists(target))
+            {
+                files = ArchiveSniff.IterFiles(target, 5000).ToList();
+            }
+            else if (!string.IsNullOrEmpty(target) && File.Exists(target))
+            {
+                // 产物是单个文件（如 RE 直接还原出的普通文件）：只有存在快照可排除已有文件时才统计所在目录，否则只看该文件
+                if (_bottomRoot != null && Directory.Exists(_bottomRoot))
+                    files = ArchiveSniff.IterFiles(_bottomRoot, 5000).ToList();
+                else if (_directBefore != null && _directSourceDir != null && Directory.Exists(_directSourceDir))
+                    files = ArchiveSniff.IterFiles(_directSourceDir, 5000).ToList();
+                else
+                    files = new List<string> { target };
+            }
+            else if (_bottomRoot != null && Directory.Exists(_bottomRoot))
+            {
+                files = ArchiveSniff.IterFiles(_bottomRoot, 5000).ToList();
+            }
+            else
+            {
+                return;
+            }
+            if (_bottomRoot != null && _bottomRootInitialFiles.Count > 0)
+            {
+                files = files.Where(f => !_bottomRootInitialFiles.Contains(SafeFull(f))).ToList();
+            }
+            if (_directBefore != null)
+            {
+                files = files.Where(f => !_directBefore.ContainsKey(SafeFull(f))).ToList();
+            }
+            if (_directSourcePath != null)
+            {
+                var srcFull = SafeFull(_directSourcePath);
+                files = files.Where(f => !string.Equals(SafeFull(f), srcFull, StringComparison.OrdinalIgnoreCase)).ToList();
+            }
+        }
+        catch (Exception) { return; }
+        if (files.Count == 0) return;
+        if (IsBottomReached(files, out var media, out var kinds))
+        {
+            _bottomReached = true;
+            _log($"  · 判定到底：最终产物媒体文件 {media} 个（{kinds} 种格式），停止继续解压，走下一个队列项");
+        }
+    }
+
     private bool LooksLikeDisguiseCandidate(string file)
     {
         try
         {
-            if (_apate != null && ApateSniff.IsApateFile(file)) return true;
-            if (_restoreab != null && !ArchiveSniff.IsProbablyArchive(file) && ArchiveSniff.MayContainArchive(file)) return true;
+            if (_apate != null && (ApateSniff.IsApateFile(file) || ApateSniff.IsApateSuspectedName(file))) return true;
+            // [v4.1.5] re 按格式特征识别（PDF/图片前缀 + 内嵌容器），不再只认 .pdf 后缀。
+            if (_restoreab != null && !ArchiveSniff.HeaderIsArchive(file) && IsRestoreabCandidate(file)) return true;
         }
         catch (Exception) { }
         return false;
+    }
+
+    /// <summary>尝试用 re 插件解除伪装并处理产物；返回 null 表示没成功（调用方继续后续流程）。</summary>
+    private EntryResult? TryRevealWithRestoreab(string path)
+    {
+        _log($"  · 尝试调用 re 插件解除伪装：{System.IO.Path.GetFileName(path)}");
+        var rev = RevealRestoreab(path);
+        if (rev.Ok)
+        {
+            var handled = HandleRevealedSeeds(path, rev.Files);
+            if (handled.Ok && !_cancelled) DeleteDisguiseSource(path, "restoreab");
+            return handled;
+        }
+        if (_cancelled) return EntryResult.Fail("已取消");
+        _log($"  · re 插件未还原出内容：{rev.Error}");
+        return null;
+    }
+
+    /// <summary>
+    /// [v4.0.9] 默认「RE 优先」文件后缀；[v4.1.3] re 解密的合并文件目前只会伪装成 .pdf，
+    /// 因此默认只保留 .pdf（历史上的一长串后缀见 Legacy 常量，仅用于 settings.json 自动迁移）。
+    /// </summary>
+    public const string RestoreabPrioritySuffixesDefault = ".pdf";
+
+    /// <summary>[v4.0.9~v4.1.2] 旧版默认后缀列表：加载旧 settings.json 时自动替换为只含 .pdf 的新默认。</summary>
+    public const string RestoreabPrioritySuffixesLegacyDefault =
+        ".pdf;.png;.jpg;.jpeg;.webp;.bmp;.gif;.tif;.tiff;.mp4;.mkv;.avi;.mov;.wmv;.flv;.m4v;.mp3;.flac;.wav;.txt;.doc;.docx;.xls;.xlsx;.ppt;.pptx";
+
+    /// <summary>读取「RE 优先」后缀列表（settings.json 的 restoreab_priority_suffixes；留空=禁用该规则）。</summary>
+    public List<string> RestoreabPrioritySuffixes()
+    {
+        var raw = RestoreabPrioritySuffixesDefault;
+        try
+        {
+            if (_settings.Data.TryGetValue("restoreab_priority_suffixes", out var v) && v is string s)
+                raw = s;
+        }
+        catch (Exception) { }
+        var list = new List<string>();
+        foreach (var part in raw.Split(new[] { ';', ',', '，', '；', ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var ext = part.Trim().ToLowerInvariant();
+            if (ext.Length == 0) continue;
+            if (!ext.StartsWith(".")) ext = "." + ext;
+            if (!list.Contains(ext)) list.Add(ext);
+        }
+        return list;
+    }
+
+    /// <summary>文件后缀是否命中「RE 优先」规则。</summary>
+    public bool IsRestoreabPrioritySuffix(string path)
+    {
+        try
+        {
+            var ext = System.IO.Path.GetExtension(path).ToLowerInvariant();
+            if (ext.Length == 0) return false;
+            return RestoreabPrioritySuffixes().Contains(ext);
+        }
+        catch (Exception) { return false; }
     }
 
     // ==================== 插件静默解除伪装 ====================
@@ -403,13 +628,17 @@ public sealed class BottomExtractor
         var sourceDir = System.IO.Path.GetDirectoryName(source) ?? "";
         var current = source;
         var workdirs = new List<string>();
+        // [v4.1.5] 插件默认只接受还原出压缩包的结果；多层 apate 的中间层（仍是 mp4 壳）会被直接拒绝。
+        // 必须传 allow_non_archive=true 让插件把还原结果交出来，再由主程序按内容结构判断是否还有下一层。
+        var revealOptions = new Dictionary<string, object?> { ["allow_non_archive"] = true };
+        bool sourceStructural = ApateSniff.IsApateFile(source);
         try
         {
             for (int round = 0; round < rounds; round++)
             {
                 if (_abort()) { _cancelled = true; return RevealResult.Fail("已取消"); }
                 _log($"    [at] 第 {round + 1}/{rounds} 轮解除伪装…");
-                var result = _pluginRunner.RunOnCopy(info.Name, current, "", null);
+                var result = _pluginRunner.RunOnCopy(info.Name, current, "", revealOptions);
                 if (result.Workdir.Length > 0) workdirs.Add(result.Workdir);
                 if (!result.Ok)
                     return RevealResult.Fail(result.Error.Length > 0 ? result.Error : "插件执行失败");
@@ -429,7 +658,10 @@ public sealed class BottomExtractor
                     return RevealResult.Success(new List<string> { dest });
                 }
 
-                if (result.Intermediate)
+                // [v4.1.5] 插件的 intermediate 标志在 allow_non_archive=true 下只要还原结果不是压缩包就会为真
+                // （普通文本/doc 伪装也会被标 intermediate），不能据此判断是否还有下一层 apate。
+                // 改为按内容结构判断：还原产物仍满足 apate 尾部标记 + 面具头 + 逆序原始头结构 → 继续剥下一层。
+                if (ApateSniff.IsApateFile(restored))
                 {
                     if (round < rounds - 1)
                     {
@@ -441,6 +673,11 @@ public sealed class BottomExtractor
                     }
                     return RevealResult.Fail("达到最大轮数仍未解除完伪装");
                 }
+
+                // 非压缩包结果：只有源文件结构上确实是 apate 伪装才接受为普通文件（如 txt 被套壳）；
+                // 仅靠命名疑似、结构未命中的文件若还原出非压缩包内容则放弃，避免误判产出垃圾。
+                if (!sourceStructural)
+                    return RevealResult.Fail("还原结果不是压缩包且源文件不是有效 apate 伪装，已放弃");
 
                 var plainStem = FileOps.RestoredArchiveStem(source);
                 if (System.IO.Path.GetExtension(plainStem).Length == 0)
@@ -467,12 +704,15 @@ public sealed class BottomExtractor
         var info = _restoreab!;
         var sourceDir = System.IO.Path.GetDirectoryName(source) ?? "";
         var candidates = BuildRestoreabCandidates(source);
+        var options = BuildRestoreabOptions();
         PluginResult? last = null;
         foreach (var pwd in candidates)
         {
             if (_abort()) { _cancelled = true; return RevealResult.Fail("已取消"); }
             _log($"    [re] 尝试密码：{PasswordRules.DisplayPassword(pwd)}");
-            var result = _pluginRunner.RunOnCopy(info.Name, source, pwd);
+            // [v4.0.6] 传 app_dir / bz_path：adapter 处理 WinZip AES 等 zipfile 不支持的加密包时
+            // 需要找到本机 Bandizip(bz.exe) 切出容器解压；不传时插件在临时工作目录里找不到 bz.exe。
+            var result = _pluginRunner.RunOnCopy(info.Name, source, pwd, options);
             try
             {
                 if (!result.Ok)
@@ -486,27 +726,7 @@ public sealed class BottomExtractor
                     last = new PluginResult { Ok = false, Error = "插件未返回产物" };
                     continue;
                 }
-                var seeds = new List<string>();
-                if (produced.Count == 1)
-                {
-                    var dest = FileOps.UniqueTarget(sourceDir, System.IO.Path.GetFileName(produced[0]));
-                    File.Move(produced[0], dest);
-                    seeds.Add(dest);
-                }
-                else
-                {
-                    var baseDir = System.IO.Path.Combine(sourceDir, $"{System.IO.Path.GetFileNameWithoutExtension(source)}_还原");
-                    var target = baseDir;
-                    int n = 1;
-                    while (Directory.Exists(target)) target = $"{baseDir}({n++})";
-                    Directory.CreateDirectory(target);
-                    foreach (var item in produced)
-                    {
-                        var dest = System.IO.Path.Combine(target, System.IO.Path.GetFileName(item));
-                        File.Move(item, dest);
-                        seeds.Add(dest);
-                    }
-                }
+                var seeds = DeliverRestoreabFiles(source, sourceDir, result, produced);
                 _log($"    [re] 还原成功：{produced.Count} 个文件（密码：{PasswordRules.DisplayPassword(pwd)}）");
                 return RevealResult.Success(seeds);
             }
@@ -522,24 +742,95 @@ public sealed class BottomExtractor
         return RevealResult.Fail(last?.Error is { Length: > 0 } err ? err : "所有密码均失败");
     }
 
-    /// <summary>re 插件密码候选：规则(restoreab 专用密码 + 命中该文件的优先规则) → 无密码 → 上次密码 → 常用密码优先。</summary>
+    /// <summary>re 插件请求选项：app_dir（主程序目录）+ 本机 Bandizip bz.exe 路径（处理 AES 等加密 ZIP 用）。</summary>
+    private Dictionary<string, object?> BuildRestoreabOptions()
+    {
+        var opts = new Dictionary<string, object?> { ["app_dir"] = AppPaths.AppRoot() };
+        try
+        {
+            var configured = _settings.Data.TryGetValue("engine_bandizip", out var b) ? b?.ToString() ?? "" : "";
+            var bz = EngineFactory.FindBandizip(configured);
+            if (!string.IsNullOrEmpty(bz)) opts["bz_path"] = bz;
+        }
+        catch (Exception) { }
+        return opts;
+    }
+
+    /// <summary>
+    /// 把 re 插件还原出的文件搬到源文件旁：单个文件放源旁；多个文件放「&lt;原名&gt;_还原\」目录，
+    /// [v4.0.6] 保留压缩包内相对目录结构（a/x.txt、b/x.txt 不再因重名互相覆盖导致整个还原失败），
+    /// 重名时用 UniqueTarget 避让。
+    /// </summary>
+    private static List<string> DeliverRestoreabFiles(string source, string sourceDir, PluginResult result, List<string> produced)
+    {
+        var seeds = new List<string>();
+        if (produced.Count == 1)
+        {
+            var dest = FileOps.UniqueTarget(sourceDir, System.IO.Path.GetFileName(produced[0]));
+            File.Move(produced[0], dest);
+            seeds.Add(dest);
+            return seeds;
+        }
+
+        var baseDir = System.IO.Path.Combine(sourceDir, $"{System.IO.Path.GetFileNameWithoutExtension(source)}_还原");
+        var target = baseDir;
+        int n = 1;
+        while (Directory.Exists(target)) target = $"{baseDir}({n++})";
+        Directory.CreateDirectory(target);
+
+        string outRoot = "";
+        try
+        {
+            if (!string.IsNullOrEmpty(result.Output) && Directory.Exists(result.Output))
+                outRoot = System.IO.Path.GetFullPath(result.Output).TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+        }
+        catch (Exception) { outRoot = ""; }
+        var rootPrefix = outRoot.Length > 0 ? outRoot + System.IO.Path.DirectorySeparatorChar : "";
+
+        foreach (var item in produced)
+        {
+            string rel = System.IO.Path.GetFileName(item);
+            if (rootPrefix.Length > 0)
+            {
+                try
+                {
+                    var full = System.IO.Path.GetFullPath(item);
+                    if (full.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var cand = full[rootPrefix.Length..].Replace('/', System.IO.Path.DirectorySeparatorChar);
+                        if (cand.Length > 0 && !cand.Contains("..")) rel = cand;
+                    }
+                }
+                catch (Exception) { }
+            }
+            var dest = System.IO.Path.Combine(target, rel);
+            var destDir = System.IO.Path.GetDirectoryName(dest) ?? target;
+            Directory.CreateDirectory(destDir);
+            if (File.Exists(dest) || Directory.Exists(dest))
+                dest = FileOps.UniqueTarget(destDir, System.IO.Path.GetFileName(dest));
+            File.Move(item, dest);
+            seeds.Add(dest);
+        }
+        return seeds;
+    }
+
+    /// <summary>
+    /// [v4.1.3] re 插件密码候选：目前只有 coop（95%+ 的情况）与空密码两种；
+    /// 优先规则里显式配置了「文件:restoreab:…」时把规则密码排最前。
+    /// 不再尝试上次密码/密码组/使用次数，避免每个 RE 文件反复起无用进程。
+    /// </summary>
     private List<string> BuildRestoreabCandidates(string source)
     {
-        var group = PasswordRules.LoadPasswordFile(_settings.PasswordFile);
-        var priority = new List<string>();
-        var pluginPwd = ReadRestoreabRulePassword();
-        if (pluginPwd.Length > 0) priority.Add(pluginPwd);
-        if (_settings.Data.TryGetValue("priority_rules", out var pr) && pr is true)
-        {
-            var rules = PasswordRules.LoadPriorityRules(_settings.PriorityRulesFile);
-            foreach (var pwd in PasswordRules.MatchPriorityPasswords(rules, source))
-                if (!priority.Contains(pwd)) priority.Add(pwd);
-        }
-        var usageEnabled = _settings.PasswordUsageEnabled;
-        var counts = usageEnabled ? _settings.GetPasswordUsage() : null;
-        return PasswordRules.BuildCandidates(group, _settings.KnownPasswords, priority,
-            lastSuccessFirst: false, usageCounts: counts);
+        var list = new List<string>();
+        var rulePwd = ReadRestoreabRulePassword();
+        if (rulePwd.Length > 0) list.Add(rulePwd);
+        if (!list.Contains(RestoreabDefaultPassword)) list.Add(RestoreabDefaultPassword);
+        if (!list.Contains("")) list.Add("");
+        return list;
     }
+
+    /// <summary>re 插件默认解压密码（优先规则文件缺少「文件:restoreab:…」时的兜底）。</summary>
+    public const string RestoreabDefaultPassword = "coop";
 
     private string ReadRestoreabRulePassword()
     {
@@ -572,6 +863,323 @@ public sealed class BottomExtractor
         {
             _log($"  ! 删除伪装源文件异常：{ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// [v4.0.10] 到底模式最终产物收尾：递归解压内层压缩包时 PlaceBottomRoot 不参与（内层按 archive 落点），
+    /// 且文件夹里可能原本就有封面/说明/系统隐藏文件。按「本次新产出的文件」判定：
+    ///   · 本次只产出 1 个文件且文件夹里再无其它文件 → 按「原文件夹名 + 后缀」改名到上一层并删除文件夹；
+    ///   · 本次只产出 1 个文件但文件夹里还有原有文件 → 保留文件夹，把该文件改名为「原文件夹名 + 后缀」放到文件夹内；
+    ///   · 产出 0 个或 ≥2 个、KeepShell、自定义输出模式 → 不改名不移动。
+    /// </summary>
+    private void TryFinalizeBottomSingleFile(EntryResult res)
+    {
+        // 自定义输出目录模式：规则是按来源名保留同名容器文件夹（单个文件也不外移），不参与单文件外移改名
+        if (!string.IsNullOrEmpty(_outputDir)) return;
+        if (_bottomRoot == null || _settings.KeepShell) return;
+        if (!Directory.Exists(_bottomRoot)) return;
+        List<string> files;
+        try { files = Directory.EnumerateFiles(_bottomRoot, "*", SearchOption.AllDirectories).ToList(); }
+        catch (Exception) { return; }
+        string rootFull;
+        try
+        {
+            rootFull = Path.GetFullPath(_bottomRoot)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        catch (Exception) { return; }
+
+        var produced = new List<string>();
+        foreach (var f in files)
+        {
+            string full;
+            try { full = Path.GetFullPath(f); }
+            catch (Exception) { continue; }
+            if (_bottomRootInitialFiles.Contains(full)) continue; // 原本就在文件夹里的文件不算本次产出
+            if (!full.StartsWith(rootFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) continue;
+            produced.Add(full);
+        }
+        if (produced.Count != 1) return;
+        var onlyFull = produced[0];
+
+        var folderName = Path.GetFileName(rootFull);
+        if (folderName.Length == 0) return;
+        var suffix = Path.GetExtension(onlyFull);
+        var baseName = FileOps.StripPasswordBrackets(folderName);
+        if (baseName.Length == 0) baseName = "解压结果";
+        // [v4.1.5] 原文件名本身带扩展名（如 x.txt.mp4 还原为 x.txt）时不再重复拼接后缀（避免 x.txt.txt）
+        var name = suffix.Length > 0
+            ? (baseName.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) ? baseName : baseName + suffix)
+            : baseName;
+
+        if (files.Count > 1)
+        {
+            // 文件夹里还有原有文件（说明/封面/隐藏文件等）：不能删文件夹，只在文件夹内把本次单文件改名
+            try
+            {
+                var desired = Path.Combine(rootFull, name);
+                if (string.Equals(onlyFull, desired, StringComparison.OrdinalIgnoreCase)) return;
+                var destination = FileOps.UniqueTarget(rootFull, name);
+                File.Move(onlyFull, destination);
+                TryPruneEmptyParents(Path.GetDirectoryName(onlyFull), rootFull);
+                _log($"  · 到底模式收尾：解压出的单文件已改名为 {destination}（文件夹内还有原有文件，保留文件夹）");
+                _topOutput = destination;
+                res.Output = destination;
+            }
+            catch (Exception ex)
+            {
+                _log($"  · 到底模式收尾：单文件改名失败（保留原名）：{ex.Message}");
+            }
+            return;
+        }
+
+        var parent = Path.GetDirectoryName(rootFull);
+        if (string.IsNullOrEmpty(parent)) return;
+        try
+        {
+            var destination = FileOps.UniqueTarget(parent, name);
+            File.Move(onlyFull, destination);
+            try
+            {
+                Directory.Delete(rootFull, true);
+                _log($"  · 到底模式收尾：只剩一个文件，已改名为 {destination} 放到上一层，已删除该文件夹");
+            }
+            catch (Exception ex)
+            {
+                _log($"  · 到底模式收尾：只剩一个文件，已改名为 {destination} 放到上一层，但文件夹删不掉（{ex.Message}）");
+            }
+            _topOutput = destination;
+            res.Output = destination;
+        }
+        catch (Exception ex)
+        {
+            _log($"  · 到底模式收尾：单文件外移失败（保留原名）：{ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// [v4.1.0] 直接拖入单个文件（含 apate/restoreab 伪装还原出的中间压缩包链）的收尾：
+    /// 递归全部结束后，如果本次只在源文件所在目录新产出 1 个文件（可能套在 1589 之类中间文件夹里、
+    /// 名字是内层的 123.mp4），把它摊平到源文件所在目录并改名为「原文件名主干 + 实际后缀」，
+    /// 如 拖入 45678.mp4 → 还原出 1589\123.mp4 ⇒ 45678.mp4（不再留下套娃文件夹/内层名）。
+    /// 多文件产物、自定义输出、KeepShell、源文件仍保留（警告保留）时不动。
+    /// </summary>
+    private void TryFinalizeDirectFileSingle(EntryResult res)
+    {
+        if (_directSourcePath == null || _directSourceDir == null || _directBefore == null) return;
+        if (_settings.KeepShell) return;
+        if (File.Exists(_directSourcePath)) return;
+        Dictionary<string, (long Size, long Ticks)> after;
+        try { after = SnapshotDir(_directSourceDir, true); }
+        catch (Exception) { return; }
+        var produced = new List<string>();
+        foreach (var kv in after)
+        {
+            if (!_directBefore.TryGetValue(kv.Key, out var oldMeta) ||
+                oldMeta.Size != kv.Value.Size || oldMeta.Ticks != kv.Value.Ticks)
+                produced.Add(kv.Key);
+        }
+        if (produced.Count == 0) return;
+        var baseName = FileOps.RestoredArchiveStem(_directSourcePath);
+        if (baseName.Length == 0) baseName = Path.GetFileNameWithoutExtension(_directSourcePath);
+        if (baseName.Length == 0) baseName = "解压结果";
+        // [v4.1.1] 多文件产物：套娃中间文件夹摊平 / 归到「原文件名主干」文件夹，保留原文件各自名字
+        if (produced.Count >= 2)
+        {
+            TryNormalizeDirectMultiFile(produced, baseName, res);
+            return;
+        }
+        var only = produced[0];
+        if (!File.Exists(only)) return;
+        var suffix = Path.GetExtension(only);
+        // [v4.1.5] 原文件名已含真实后缀（x.txt.mp4 → x.txt）时避免拼成 x.txt.txt
+        var desiredName = suffix.Length > 0
+            ? (baseName.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) ? baseName : baseName + suffix)
+            : baseName;
+        string onlyFull, desired;
+        try
+        {
+            onlyFull = Path.GetFullPath(only);
+            desired = Path.Combine(_directSourceDir, desiredName);
+        }
+        catch (Exception) { return; }
+        if (string.Equals(onlyFull, Path.GetFullPath(desired), StringComparison.OrdinalIgnoreCase)) return;
+        var desiredFull = Path.GetFullPath(desired);
+        try
+        {
+            var moving = onlyFull;
+            // 目标路径被本次解压产生的同名文件夹占着（如伪装包原名 45678.mp4 被解成 45678.mp4\123.mp4）：
+            // 先把单文件挪到临时名、清掉空文件夹，再落到原文件名。
+            if (Directory.Exists(desired) &&
+                (_directInitialDirs == null || !_directInitialDirs.Contains(desiredFull)))
+            {
+                var temp = FileOps.UniqueTarget(_directSourceDir, ".__au_tmp__" + suffix);
+                File.Move(onlyFull, temp);
+                TryPruneEmptyParents(Path.GetDirectoryName(onlyFull), _directSourceDir, _directInitialDirs);
+                moving = temp;
+            }
+            var dest = (File.Exists(desired) || Directory.Exists(desired))
+                ? FileOps.UniqueTarget(_directSourceDir, desiredName)
+                : desired;
+            if (!string.Equals(moving, dest, StringComparison.OrdinalIgnoreCase))
+                File.Move(moving, dest);
+            TryPruneEmptyParents(Path.GetDirectoryName(onlyFull), _directSourceDir, _directInitialDirs);
+            if (!string.IsNullOrEmpty(Path.GetDirectoryName(moving)) &&
+                !string.Equals(Path.GetDirectoryName(moving), _directSourceDir, StringComparison.OrdinalIgnoreCase))
+                TryPruneEmptyParents(Path.GetDirectoryName(moving), _directSourceDir, _directInitialDirs);
+            _log($"  · 到底模式收尾：单文件已摊平并改名为 {dest}（按原文件名，去掉套娃文件夹）");
+            _topOutput = dest;
+            res.Output = dest;
+        }
+        catch (Exception ex)
+        {
+            _log($"  · 到底模式收尾：单文件摊平改名失败（保留原名）：{ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// [v4.1.1] 直接拖入单个文件解出多个文件时的整理：
+    ///   · 若产物都落在同一个中间文件夹（如伪装链的 1589\、原名_还原\、原名.mp4\）里，
+    ///     去掉这层套娃文件夹，按原文件名主干建文件夹（45678\），产物直接放进去（文件保留原名）；
+    ///   · 若产物已在「原文件名主干」文件夹里，保持不动（原有正常归档规则）；
+    ///   · 零散/多根产物则归拢到「原文件名主干」文件夹并保持相对路径。
+    /// </summary>
+    private void TryNormalizeDirectMultiFile(List<string> produced, string baseName, EntryResult res)
+    {
+        var srcDir = _directSourceDir!;
+        string srcFull;
+        try { srcFull = Path.GetFullPath(srcDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar); }
+        catch (Exception) { return; }
+        var rels = new List<(string Full, string Rel, string Top)>();
+        foreach (var f in produced)
+        {
+            string full, rel;
+            try
+            {
+                full = Path.GetFullPath(f);
+                if (!full.StartsWith(srcFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) return;
+                rel = Path.GetRelativePath(srcFull, full);
+            }
+            catch (Exception) { return; }
+            var top = rel.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[0];
+            rels.Add((full, rel, top));
+        }
+        var topSegs = rels.Select(r => r.Top).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        // 产物已经在原名文件夹里：保持原有内部结构，不动
+        if (topSegs.Any(t => string.Equals(t, baseName, StringComparison.OrdinalIgnoreCase))) return;
+
+        var target = Path.Combine(srcDir, baseName);
+        try
+        {
+            if (File.Exists(target)) target = FileOps.UniqueTarget(srcDir, baseName);
+            Directory.CreateDirectory(target);
+        }
+        catch (Exception ex)
+        {
+            _log($"  · 到底模式收尾：多文件整理创建文件夹失败（保留原状）：{ex.Message}");
+            return;
+        }
+
+        if (topSegs.Count == 1)
+        {
+            // 所有产物都在同一个中间套娃文件夹里：去掉套娃层放进原名文件夹，
+            // [v4.1.5] 保留套娃文件夹内的相对子目录结构（如 sub/a.bin），不再全部拍平到根目录。
+            var wrapper = Path.Combine(srcDir, topSegs[0]);
+            try
+            {
+                foreach (var (full, rel, top) in rels)
+                {
+                    if (!File.Exists(full)) continue;
+                    var relSub = rel.Length > top.Length
+                        ? rel[top.Length..].TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                        : "";
+                    if (relSub.Length == 0) relSub = Path.GetFileName(full);
+                    var dest = Path.Combine(target, relSub);
+                    var destDir = Path.GetDirectoryName(dest) ?? target;
+                    Directory.CreateDirectory(destDir);
+                    if (File.Exists(dest) || Directory.Exists(dest))
+                        dest = FileOps.UniqueTarget(destDir, Path.GetFileName(dest));
+                    File.Move(full, dest);
+                }
+                TryRemoveEmptyDirsUnder(wrapper, srcFull);
+                if (Directory.Exists(wrapper) && !IsInitialDir(wrapper) && !Directory.EnumerateFileSystemEntries(wrapper).Any())
+                    Directory.Delete(wrapper);
+                _log($"  · 到底模式收尾：多文件已摊平到 {target}（按原文件名，去掉套娃文件夹）");
+                _topOutput = target;
+                res.Output = target;
+            }
+            catch (Exception ex)
+            {
+                _log($"  · 到底模式收尾：多文件摊平失败（保留原状）：{ex.Message}");
+            }
+            return;
+        }
+
+        // 多根/零散产物：归到原名文件夹并保持相对路径
+        try
+        {
+            foreach (var (full, rel, top) in rels)
+            {
+                if (!File.Exists(full)) continue;
+                var dest = Path.Combine(target, rel);
+                var destDir = Path.GetDirectoryName(dest)!;
+                Directory.CreateDirectory(destDir);
+                if (File.Exists(dest) || Directory.Exists(dest))
+                    dest = FileOps.UniqueTarget(destDir, Path.GetFileName(dest));
+                File.Move(full, dest);
+                TryPruneEmptyParents(Path.GetDirectoryName(full), srcFull, _directInitialDirs);
+            }
+            _log($"  · 到底模式收尾：多文件已归拢到 {target}（按原文件名）");
+            _topOutput = target;
+            res.Output = target;
+        }
+        catch (Exception ex)
+        {
+            _log($"  · 到底模式收尾：多文件归拢失败（保留原状）：{ex.Message}");
+        }
+    }
+
+    private bool IsInitialDir(string path)
+    {
+        try { return _directInitialDirs != null && _directInitialDirs.Contains(Path.GetFullPath(path)); }
+        catch (Exception) { return false; }
+    }
+
+    private static void TryRemoveEmptyDirsUnder(string root, string stopRoot)
+    {
+        try
+        {
+            if (!Directory.Exists(root)) return;
+            foreach (var d in Directory.EnumerateDirectories(root, "*", SearchOption.AllDirectories)
+                         .OrderByDescending(x => x.Length))
+            {
+                try
+                {
+                    if (!Directory.EnumerateFileSystemEntries(d).Any()) Directory.Delete(d);
+                }
+                catch (Exception) { }
+            }
+        }
+        catch (Exception) { }
+    }
+
+    private static void TryPruneEmptyParents(string? dir, string stopRoot, HashSet<string>? preserve = null)
+    {
+        try
+        {
+            var stop = Path.GetFullPath(stopRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            while (!string.IsNullOrEmpty(dir))
+            {
+                var full = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (string.Equals(full, stop, StringComparison.OrdinalIgnoreCase)) break;
+                if (!full.StartsWith(stop + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) break;
+                if (preserve != null && preserve.Contains(full)) break;
+                if (!Directory.Exists(full) || Directory.EnumerateFileSystemEntries(full).Any()) break;
+                Directory.Delete(full);
+                dir = Path.GetDirectoryName(full);
+            }
+        }
+        catch (Exception) { }
     }
 
     // ==================== 解压前后快照（只找出本次新产生/变更的文件） ====================

@@ -1230,11 +1230,12 @@ public partial class MainWindow : Window
     {
         // 重建前记住当前选中的栏目，刷新后切回同一栏
         var selectedName = SettingsNav.SelectedItem as string;
-        // 左侧列 + 右侧内容（参考 Bandizip 设置页），保留 7 页：常规/保存/密码/过滤/规则/插件/关于
+        // 左侧列 + 右侧内容（参考 Bandizip 设置页），保留 8 页：常规/保存/压缩图片/密码/过滤/规则/插件/关于
         var builders = new (string name, Func<TabItem> build)[]
         {
             ("常规", BuildGeneralTab),
             ("保存", BuildRecordsTab),
+            ("压缩图片", BuildCaesiumTab),
             ("密码", BuildPasswordTab),
             ("过滤", BuildFilterTab),
             ("规则", BuildRulesTab),
@@ -1517,6 +1518,582 @@ public partial class MainWindow : Window
             "内置「查重」插件页不可删除、设置-插件不显示；仅本页开启记录时出现在主窗口插件下拉，主界面「查重」按钮与队列「查重」列也只在本页开启时显示。"));
 
         return new TabItem { Header = "保存", Content = panel };
+    }
+
+    // ==================== [v4.0.4+] 设置 → 压缩图片（CaesiumCLT，默认关闭） ====================
+    // 版式参考 Caesium 原版三页：压缩选项 / 图片尺寸 / 输出；总开关关闭时下方整页灰显。
+    // 自动流水线（解压）：Processor.FinishExtraction 在 stage 内原位压缩图片后再落点，只接受更小的结果；
+    // imgzip 伪装：ImgZipMaker 拼「封面 + zip」前先用同一套参数压缩封面。
+    private TabItem BuildCaesiumTab()
+    {
+        var settings = Controller.Settings;
+        object? Raw(string key) => settings.Data.TryGetValue(key, out var v) ? v : null;
+        bool GetBool(string key, bool def) => Raw(key) is bool b ? b : def;
+        int GetInt(string key, int def, int min, int max)
+        {
+            var raw = Raw(key);
+            int val = def;
+            if (raw is int i) val = i;
+            else if (raw is long l) val = l > int.MaxValue ? int.MaxValue : l < int.MinValue ? int.MinValue : (int)l;
+            else if (raw != null && int.TryParse(raw.ToString(), out var parsed)) val = parsed;
+            return Math.Clamp(val, min, max);
+        }
+        string GetStr(string key, string def)
+        {
+            var raw = Raw(key);
+            var text = raw?.ToString();
+            return string.IsNullOrEmpty(text) ? def : text!;
+        }
+        void SaveKey(string key, object? val)
+        {
+            settings.Data[key] = val;
+            settings.Save();
+        }
+
+        var root = new StackPanel { Margin = new Thickness(8) };
+
+        // ---- 总开关 + 引擎状态 ----
+        var chkMaster = new CheckBox
+        {
+            Content = "开启图片压缩（解压时压缩图片并随解压产物写入最终输出文件夹；imgzip 伪装前也先压缩封面；自动跳过非图片与伪装图片）",
+            IsChecked = settings.CaesiumEnable,
+            FontWeight = FontWeights.SemiBold,
+        };
+        root.Children.Add(chkMaster);
+        var statusText = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 8) };
+        root.Children.Add(statusText);
+
+        var body = new StackPanel();
+        root.Children.Add(body);
+
+        // ---- 原版三页（内嵌 TabControl：压缩选项 / 图片尺寸 / 输出） ----
+        var tabs = new TabControl
+        {
+            Background = Brushes.White,
+            BorderBrush = new SolidColorBrush(Color.FromRgb(0xd0, 0xd7, 0xde)),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(8, 6, 8, 8),
+        };
+        body.Children.Add(tabs);
+
+        GroupBox Group(string header) => new()
+        {
+            Header = header,
+            Margin = new Thickness(0, 0, 0, 8),
+            Padding = new Thickness(8, 2, 8, 6),
+        };
+
+        // 滑块 + 数字框联动行（改数字/拖滑块都立即写 settings.json）
+        void AddSliderRow(StackPanel parent, string label, string key, int def, int min, int max, out Slider slider, out TextBox box)
+        {
+            var line = new Grid { Margin = new Thickness(0, 3, 0, 3) };
+            line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(92) });
+            line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(52) });
+            var lbl = new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center };
+            var current = GetInt(key, def, min, max);
+            var sl = new Slider
+            {
+                Minimum = min,
+                Maximum = max,
+                Value = current,
+                IsSnapToTickEnabled = true,
+                TickFrequency = 1,
+                SmallChange = 1,
+                LargeChange = Math.Max(1, (max - min) / 10.0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 6, 0),
+            };
+            var tb = new TextBox
+            {
+                Text = current.ToString(),
+                Width = 44,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalContentAlignment = VerticalAlignment.Center,
+            };
+            bool syncing = false;
+            sl.ValueChanged += (_, _) =>
+            {
+                if (syncing) return;
+                syncing = true;
+                int v = Math.Clamp((int)Math.Round(sl.Value), min, max);
+                tb.Text = v.ToString();
+                SaveKey(key, v);
+                syncing = false;
+            };
+            tb.TextChanged += (_, _) =>
+            {
+                if (syncing) return;
+                if (!int.TryParse(tb.Text.Trim(), out var v)) return;
+                v = Math.Clamp(v, min, max);
+                if (Math.Abs(sl.Value - v) > 0.01)
+                {
+                    syncing = true;
+                    sl.Value = v;
+                    syncing = false;
+                }
+                SaveKey(key, v);
+            };
+            tb.LostFocus += (_, _) =>
+            {
+                int v = GetInt(key, def, min, max);
+                syncing = true;
+                tb.Text = v.ToString();
+                sl.Value = v;
+                syncing = false;
+            };
+            Grid.SetColumn(lbl, 0);
+            Grid.SetColumn(sl, 1);
+            Grid.SetColumn(tb, 2);
+            line.Children.Add(lbl);
+            line.Children.Add(sl);
+            line.Children.Add(tb);
+            parent.Children.Add(line);
+            slider = sl;
+            box = tb;
+        }
+
+        // 标签 + 下拉框行
+        ComboBox AddCombo(StackPanel parent, string label, string key, string def, (string Text, string Value)[] items)
+        {
+            var line = new Grid { Margin = new Thickness(0, 3, 0, 3) };
+            line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(118) });
+            line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var lbl = new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center };
+            var cmb = new ComboBox();
+            int sel = 0;
+            var cur = GetStr(key, def);
+            for (int i = 0; i < items.Length; i++)
+            {
+                cmb.Items.Add(items[i].Text);
+                if (string.Equals(items[i].Value, cur, StringComparison.OrdinalIgnoreCase)) sel = i;
+            }
+            cmb.SelectedIndex = sel;
+            cmb.SelectionChanged += (_, _) =>
+            {
+                if (cmb.SelectedIndex >= 0 && cmb.SelectedIndex < items.Length)
+                    SaveKey(key, items[cmb.SelectedIndex].Value);
+            };
+            Grid.SetColumn(lbl, 0);
+            Grid.SetColumn(cmb, 1);
+            line.Children.Add(lbl);
+            line.Children.Add(cmb);
+            parent.Children.Add(line);
+            return cmb;
+        }
+
+        CheckBox AddCheck(StackPanel parent, string text, string key, bool def, double top = 4)
+        {
+            var cb = new CheckBox
+            {
+                Content = text,
+                IsChecked = GetBool(key, def),
+                Margin = new Thickness(0, top, 0, 0),
+            };
+            cb.Checked += (_, _) => SaveKey(key, true);
+            cb.Unchecked += (_, _) => SaveKey(key, false);
+            parent.Children.Add(cb);
+            return cb;
+        }
+
+        // ================= 页 1：压缩选项 =================
+        var optPanel = new StackPanel();
+        tabs.Items.Add(new TabItem { Header = "压缩选项", Content = optPanel });
+
+        // 模式：与原版一致的下拉（当前 CaesiumCLT 仅按质量/无损两档，无损压缩见底部勾选）
+        var modeBox = Group("模式");
+        var modePanel = new StackPanel();
+        var cmbMode = new ComboBox { Margin = new Thickness(0, 0, 0, 2) };
+        cmbMode.Items.Add("图片质量");
+        cmbMode.SelectedIndex = 0;
+        cmbMode.ToolTip = "按图片质量压缩；勾选下方「无损压缩」可切换为无损压缩";
+        modePanel.Children.Add(cmbMode);
+        modeBox.Content = modePanel;
+        optPanel.Children.Add(modeBox);
+
+        // JPEG
+        var jpegBox = Group("JPEG");
+        var jpegPanel = new StackPanel();
+        AddSliderRow(jpegPanel, "图片质量", "caesium_jpeg_quality", 50, 0, 100, out _, out _);
+        AddCombo(jpegPanel, "色度二次采样", "caesium_jpeg_chroma", "auto", new[]
+        {
+            ("自动", "auto"), ("4:4:4", "4:4:4"), ("4:2:2", "4:2:2"), ("4:2:0", "4:2:0"), ("4:1:1", "4:1:1"),
+        });
+        AddCheck(jpegPanel, "渐进式（取消勾选 = 基线 JPEG / --jpeg-baseline）", "caesium_jpeg_progressive", true, 2);
+        jpegBox.Content = jpegPanel;
+        optPanel.Children.Add(jpegBox);
+
+        // PNG
+        var pngBox = Group("PNG");
+        var pngPanel = new StackPanel();
+        AddSliderRow(pngPanel, "图片质量", "caesium_png_quality", 50, 0, 100, out var pngQualitySlider, out var pngQualityBox);
+        AddSliderRow(pngPanel, "优化级别", "caesium_png_opt_level", 6, 0, 6, out var pngOptSlider, out var pngOptBox);
+        var pngOptHint = new TextBlock
+        {
+            Text = "优化级别 0–6：越高压缩越好、越慢；无损压缩时灰显不生效。",
+            Foreground = (Brush)FindResource("MutedBrush"),
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 2),
+        };
+        pngPanel.Children.Add(pngOptHint);
+        pngBox.Content = pngPanel;
+        optPanel.Children.Add(pngBox);
+
+        // WebP
+        var webpBox = Group("WebP");
+        var webpPanel = new StackPanel();
+        AddSliderRow(webpPanel, "图片质量", "caesium_webp_quality", 50, 0, 100, out _, out _);
+        webpBox.Content = webpPanel;
+        optPanel.Children.Add(webpBox);
+
+        // TIFF（仅保留原版外观：CaesiumCLT 不支持 TIFF 压缩，实际跳过 TIFF 文件）
+        var tiffBox = Group("TIFF（仅界面保留，实际跳过 TIFF）");
+        var tiffPanel = new StackPanel();
+        AddCombo(tiffPanel, "方法", "caesium_tiff_method", "Deflate", new[]
+        {
+            ("Deflate", "Deflate"), ("LZW", "LZW"), ("PackBits", "PackBits"), ("无", "None"),
+        });
+        AddSliderRow(tiffPanel, "默认级别", "caesium_tiff_level", 2, 0, 2, out _, out _);
+        tiffPanel.Children.Add(new TextBlock
+        {
+            Text = "0 = 最快，1 = 平衡，2 = 最佳。CaesiumCLT 不支持 TIFF/ BMP，压缩时自动跳过这类文件。",
+            Foreground = (Brush)FindResource("MutedBrush"),
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap,
+        });
+        tiffBox.Content = tiffPanel;
+        optPanel.Children.Add(tiffBox);
+
+        // 底部：无损压缩 / 保留元数据
+        var chkLossless = AddCheck(optPanel, "无损压缩（勾选后按无损模式压缩，PNG 图片质量与优化级别灰显）", "caesium_lossless", false, 2);
+        AddCheck(optPanel, "保留元数据（-e --keep-orientation；默认去掉 EXIF 以减小体积）", "caesium_keep_metadata", false);
+
+        void ApplyLossless()
+        {
+            bool lossless = chkLossless.IsChecked == true;
+            pngQualitySlider.IsEnabled = !lossless;
+            pngQualityBox.IsEnabled = !lossless;
+            pngOptSlider.IsEnabled = !lossless;
+            pngOptBox.IsEnabled = !lossless;
+            pngOptHint.Opacity = lossless ? 0.5 : 1.0;
+        }
+        chkLossless.Checked += (_, _) => ApplyLossless();
+        chkLossless.Unchecked += (_, _) => ApplyLossless();
+        ApplyLossless();
+
+        // ================= 页 2：图片尺寸 =================
+        var sizePanel = new StackPanel();
+        tabs.Items.Add(new TabItem { Header = "图片尺寸", Content = sizePanel });
+        var resizeMode = GetStr("caesium_resize_mode", "keep");
+        var resizeItems = new (string Text, string Value)[]
+        {
+            ("保持原始尺寸", "keep"), ("按宽度", "width"), ("按高度", "height"), ("按长边", "long"), ("按短边", "short"),
+        };
+        sizePanel.Children.Add(new TextBlock { Text = "调整方式", Margin = new Thickness(0, 0, 0, 2) });
+        var cmbResize = new ComboBox();
+        int resizeSel = 0;
+        for (int i = 0; i < resizeItems.Length; i++)
+        {
+            cmbResize.Items.Add(resizeItems[i].Text);
+            if (string.Equals(resizeItems[i].Value, resizeMode, StringComparison.OrdinalIgnoreCase)) resizeSel = i;
+        }
+        cmbResize.SelectedIndex = resizeSel;
+        sizePanel.Children.Add(cmbResize);
+        var sizeLine = new Grid { Margin = new Thickness(0, 8, 0, 2), IsEnabled = resizeItems[resizeSel].Value != "keep" };
+        sizeLine.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(118) });
+        sizeLine.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var sizeLbl = new TextBlock { Text = "目标尺寸（像素）", VerticalAlignment = VerticalAlignment.Center };
+        var txtResize = new TextBox
+        {
+            Text = GetInt("caesium_resize_value", 1920, 16, 30000).ToString(),
+            Width = 90,
+            VerticalContentAlignment = VerticalAlignment.Center,
+        };
+        void ApplyResizeValue()
+        {
+            if (!int.TryParse(txtResize.Text.Trim(), out var v)) v = 1920;
+            v = Math.Clamp(v, 16, 30000);
+            txtResize.Text = v.ToString();
+            SaveKey("caesium_resize_value", v);
+        }
+        txtResize.LostFocus += (_, _) => ApplyResizeValue();
+        txtResize.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter)
+            {
+                ApplyResizeValue();
+                e.Handled = true;
+            }
+        };
+        Grid.SetColumn(sizeLbl, 0);
+        Grid.SetColumn(txtResize, 1);
+        sizeLine.Children.Add(sizeLbl);
+        sizeLine.Children.Add(txtResize);
+        sizePanel.Children.Add(sizeLine);
+        cmbResize.SelectionChanged += (_, _) =>
+        {
+            if (cmbResize.SelectedIndex < 0) return;
+            var val = resizeItems[cmbResize.SelectedIndex].Value;
+            SaveKey("caesium_resize_mode", val);
+            sizeLine.IsEnabled = val != "keep";
+        };
+        sizePanel.Children.Add(new TextBlock
+        {
+            Text = "按宽度 / 高度 / 长边 / 短边缩放时统一附加 --no-upscale，避免把小图放大。",
+            Foreground = (Brush)FindResource("MutedBrush"),
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 6, 0, 0),
+        });
+
+        // ================= 页 3：输出 =================
+        var outPanel = new StackPanel();
+        tabs.Items.Add(new TabItem { Header = "输出", Content = outPanel });
+
+        outPanel.Children.Add(new TextBlock
+        {
+            Text = "输出文件夹（仅手动压缩用；自动解压时按解压的输出位置：指定了输出文件夹 → 压缩结果写入「指定文件夹\\包名\\」，否则随解压产物写回原文件夹）",
+            Margin = new Thickness(0, 0, 0, 2),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        var outDirLine = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+        outDirLine.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        outDirLine.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var txtOutDir = new TextBox
+        {
+            Text = Raw("caesium_out_dir")?.ToString() ?? "",
+            VerticalContentAlignment = VerticalAlignment.Center,
+        };
+        txtOutDir.LostFocus += (_, _) => SaveKey("caesium_out_dir", txtOutDir.Text.Trim());
+        var btnOutDir = new Button { Content = "选择…", Margin = new Thickness(6, 0, 0, 0), Padding = new Thickness(10, 1, 10, 1) };
+        btnOutDir.Click += (_, _) =>
+        {
+            var dlg = new OpenFolderDialog { Title = "选择图片压缩输出文件夹" };
+            if (dlg.ShowDialog(this) == true)
+            {
+                txtOutDir.Text = dlg.FolderName;
+                SaveKey("caesium_out_dir", txtOutDir.Text.Trim());
+            }
+        };
+        Grid.SetColumn(txtOutDir, 0);
+        Grid.SetColumn(btnOutDir, 1);
+        outDirLine.Children.Add(txtOutDir);
+        outDirLine.Children.Add(btnOutDir);
+        outPanel.Children.Add(outDirLine);
+
+        var chkSameFolder = AddCheck(outPanel, "输出到原文件夹（勾选后输出写在每个图片所在目录）", "caesium_same_folder", true, 2);
+        AddCheck(outPanel, "保留目录结构（手动压缩且未输出到原文件夹时，按原相对目录结构写出）", "caesium_keep_structure", true);
+        AddCheck(outPanel, "如果输出文件大于源文件就跳过（--min-savings 10%，防止越压越大）", "caesium_skip_bigger", true);
+
+        // 移动原始文件：勾选 + 下拉（永久删除 / 回收站）；取消勾选写空串 = 不移动原文件
+        var moveRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
+        var moveItems = new[] { ("永久删除", "delete"), ("移到回收站", "recycle") };
+        var curMove = GetStr("caesium_move_original", "delete");
+        var cmbMove = new ComboBox { Width = 110, Margin = new Thickness(8, 0, 0, 0) };
+        cmbMove.Items.Add(moveItems[0].Item1);
+        cmbMove.Items.Add(moveItems[1].Item1);
+        cmbMove.SelectedIndex = curMove == "recycle" ? 1 : 0;
+        var chkMove = new CheckBox
+        {
+            Content = "移动原始文件（仅手动压缩、输出另存到其它路径时）",
+            IsChecked = curMove.Length > 0,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        void PersistMove()
+        {
+            cmbMove.IsEnabled = chkMove.IsChecked == true;
+            SaveKey("caesium_move_original", chkMove.IsChecked == true ? moveItems[cmbMove.SelectedIndex < 0 ? 0 : cmbMove.SelectedIndex].Item2 : "");
+        }
+        chkMove.Checked += (_, _) => PersistMove();
+        chkMove.Unchecked += (_, _) => PersistMove();
+        cmbMove.SelectionChanged += (_, _) => { if (cmbMove.IsEnabled) PersistMove(); };
+        cmbMove.IsEnabled = chkMove.IsChecked == true;
+        moveRow.Children.Add(chkMove);
+        moveRow.Children.Add(cmbMove);
+        outPanel.Children.Add(moveRow);
+
+        outPanel.Children.Add(new TextBlock { Text = "保留文件时间：", Margin = new Thickness(0, 8, 0, 0) });
+        var timeRow = new WrapPanel { Margin = new Thickness(0, 2, 0, 0) };
+        CheckBox TimeCheck(string text, string key, bool def)
+        {
+            var cb = new CheckBox { Content = text, IsChecked = GetBool(key, def), Margin = new Thickness(0, 0, 14, 2) };
+            cb.Checked += (_, _) => SaveKey(key, true);
+            cb.Unchecked += (_, _) => SaveKey(key, false);
+            timeRow.Children.Add(cb);
+            return cb;
+        }
+        TimeCheck("创建时间", "caesium_keep_time_created", true);
+        TimeCheck("修改时间", "caesium_keep_time_modified", true);
+        TimeCheck("访问时间", "caesium_keep_time_accessed", true);
+        outPanel.Children.Add(timeRow);
+
+        AddCombo(outPanel, "格式", "caesium_format", "original", new[]
+        {
+            ("和输入保持一致", "original"), ("JPEG", "jpeg"), ("PNG", "png"), ("WebP", "webp"),
+        });
+        var suffixPanel = new StackPanel { Margin = new Thickness(0, 6, 0, 0) };
+        suffixPanel.Children.Add(new TextBlock { Text = "后缀（加在文件名主干后、扩展名前）", Margin = new Thickness(0, 0, 0, 2) });
+        var txtSuffix = new TextBox
+        {
+            Text = Raw("caesium_suffix")?.ToString() ?? "",
+            Width = 200,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalContentAlignment = VerticalAlignment.Center,
+        };
+        txtSuffix.LostFocus += (_, _) => SaveKey("caesium_suffix", txtSuffix.Text.Trim());
+        suffixPanel.Children.Add(txtSuffix);
+        outPanel.Children.Add(suffixPanel);
+
+        outPanel.Children.Add(new TextBlock
+        {
+            Text = "说明：解压自动压缩先在临时解压目录内原位压缩，再随解压产物落点（不改变解压目录结构）；" +
+                   "指定输出文件夹时，压缩好的图片最终写入该指定文件夹下的目标文件夹（如 D:\\B\\123\\）。" +
+                   "只处理内容确实是 JPG/PNG/WebP/GIF 的图片：扩展名像图片但内容不是图片的文件、以及图片头后追加了 ZIP 的简单伪装图片" +
+                   "（如 imgzip 封面伪装文件）会被自动识别并排除，原样保留；只有输出确实变小才替换原图，解压流程失败时自动保留原图。" +
+                   "输出文件夹 / 保留目录结构 / 移动原始文件仅用于下方「手动压缩所选图片…」。",
+            Foreground = (Brush)FindResource("MutedBrush"),
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 8, 0, 0),
+        });
+
+        // 输出到原文件夹勾选时禁用输出文件夹输入
+        void ApplySameFolder()
+        {
+            bool same = chkSameFolder.IsChecked == true;
+            txtOutDir.IsEnabled = !same;
+            btnOutDir.IsEnabled = !same;
+        }
+        chkSameFolder.Checked += (_, _) => ApplySameFolder();
+        chkSameFolder.Unchecked += (_, _) => ApplySameFolder();
+        ApplySameFolder();
+
+        // ---- 底部：手动压缩按钮 + 说明 ----
+        var manualRow = new WrapPanel { Margin = new Thickness(0, 2, 0, 6) };
+        var btnManual = new Button { Content = "手动压缩所选图片…", Padding = new Thickness(10, 2, 10, 2) };
+        btnManual.Click += OnCaesiumManualCompress;
+        manualRow.Children.Add(btnManual);
+        var btnOpenDir = new Button { Content = "打开引擎目录", Margin = new Thickness(8, 0, 0, 0), Padding = new Thickness(10, 2, 10, 2) };
+        btnOpenDir.Click += (_, _) => OnCaesiumOpenEngineDir();
+        manualRow.Children.Add(btnOpenDir);
+        var btnCheck = new Button { Content = "重新检测引擎", Margin = new Thickness(8, 0, 0, 0), Padding = new Thickness(10, 2, 10, 2) };
+        btnCheck.Click += (_, _) => RefreshCaesiumStatus(statusText);
+        manualRow.Children.Add(btnCheck);
+        body.Children.Add(manualRow);
+
+        body.Children.Add(new TextBlock
+        {
+            Text = "压缩引擎：CaesiumCLT v1.5.0（MIT 开源，caesiumclt.exe 放在程序目录 mod\\caesiumclt\\ 下）。" +
+                   "支持 JPG / PNG / WebP / GIF（TIFF、BMP 自动跳过）；找不到引擎时自动跳过压缩，不影响解压。" +
+                   "默认关闭，开启后解压出的图片会先压缩再写入最终目录，imgzip 伪装前也会先压缩封面图。",
+            Foreground = (Brush)FindResource("MutedBrush"),
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap,
+        });
+
+        void ApplyMaster()
+        {
+            bool on = chkMaster.IsChecked == true;
+            body.IsEnabled = on;
+            body.Opacity = on ? 1.0 : 0.55;
+        }
+        chkMaster.Checked += (_, _) =>
+        {
+            SaveKey("caesium_enable", true);
+            ApplyMaster();
+            Log("图片压缩：已开启");
+        };
+        chkMaster.Unchecked += (_, _) =>
+        {
+            SaveKey("caesium_enable", false);
+            ApplyMaster();
+            Log("图片压缩：已关闭");
+        };
+        ApplyMaster();
+        RefreshCaesiumStatus(statusText);
+
+        return new TabItem { Header = "压缩图片", Content = root };
+    }
+
+    /// <summary>[v4.0.4+] 压缩图片页：刷新引擎状态文字（找到 / 未找到 caesiumclt.exe）。</summary>
+    private void RefreshCaesiumStatus(TextBlock statusText)
+    {
+        var exe = CaesiumCompressor.LocateExe(Controller.Settings);
+        if (exe != null)
+        {
+            statusText.Text = $"压缩引擎：已找到 caesiumclt.exe（{exe}）";
+            statusText.Foreground = new SolidColorBrush(Color.FromRgb(0x1a, 0x7f, 0x37));
+        }
+        else
+        {
+            statusText.Text = "压缩引擎：未找到 caesiumclt.exe —— 请把 caesiumclt.exe 放到程序目录的 mod\\caesiumclt\\ 下（未找到时自动跳过压缩，不影响解压）。";
+            statusText.Foreground = new SolidColorBrush(Color.FromRgb(0xa0, 0x50, 0x00));
+        }
+    }
+
+    /// <summary>[v4.0.4+] 压缩图片页：打开引擎所在目录（不存在则创建）。</summary>
+    private void OnCaesiumOpenEngineDir()
+    {
+        try
+        {
+            var exe = CaesiumCompressor.LocateExe(Controller.Settings);
+            var dir = exe != null
+                ? System.IO.Path.GetDirectoryName(exe)!
+                : System.IO.Path.Combine(AppPaths.AppRoot(), "mod", "caesiumclt");
+            Directory.CreateDirectory(dir);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"无法打开引擎目录：{ex.Message}", "压缩图片", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    /// <summary>[v4.0.4+] 压缩图片页：手动选择图片，按当前「输出」页设置压缩（后台线程，避免卡界面）。</summary>
+    private async void OnCaesiumManualCompress(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFileDialog
+        {
+            Multiselect = true,
+            Title = "选择要压缩的图片（JPG / PNG / WebP / GIF）",
+            Filter = "图片文件|*.jpg;*.jpeg;*.png;*.webp;*.gif|所有文件|*.*",
+        };
+        if (dlg.ShowDialog(this) != true) return;
+        var files = dlg.FileNames.ToList();
+        if (files.Count == 0) return;
+        if (CaesiumCompressor.LocateExe(Controller.Settings) == null)
+        {
+            MessageBox.Show(this, "未找到 caesiumclt.exe，请把它放到程序目录的 mod\\caesiumclt\\ 下后重试。", "压缩图片", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        if (sender is Button btn) btn.IsEnabled = false;
+        var logs = new List<string>();
+        try
+        {
+            var settings = Controller.Settings;
+            var res = await Task.Run(() => CaesiumCompressor.CompressFiles(files, settings, m =>
+            {
+                lock (logs) logs.Add(m);
+            }));
+            List<string> snapshot;
+            lock (logs) snapshot = logs.ToList();
+            foreach (var line in snapshot) Log(line.TrimStart());
+            var saved = Math.Max(0, res.BytesBefore - res.BytesAfter);
+            var summary = res.Message.Length > 0 ? res.Message : $"完成：压缩 {res.Compressed} 个，跳过 {res.Skipped} 个，失败 {res.Failed} 个";
+            Log($"图片压缩（手动）：{summary}");
+            MessageBox.Show(this,
+                $"手动压缩完成\n\n{summary}\n选择文件 {files.Count} 个，节省 {saved / 1024.0 / 1024.0:0.##} MB",
+                "压缩图片", MessageBoxButton.OK, res.Failed > 0 && res.Compressed == 0 ? MessageBoxImage.Warning : MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"手动压缩异常：{ex.Message}", "压缩图片", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            if (sender is Button b2) b2.IsEnabled = true;
+        }
     }
 
     // [v3.7.4] 设置面板滚轮：外层 SettingsScroller 是唯一滚动宿主（各页不再套内层 ScrollViewer）。
@@ -2301,7 +2878,7 @@ public partial class MainWindow : Window
             saveBtn.Click += (_, _) => SaveRestoreabPassword(name, state);
             pwdRow.Children.Add(saveBtn);
             WireEditorShortcuts(pwd, () => SaveRestoreabPassword(name, state)); // Ctrl+S
-            top.Children.Add(MutedHint("保存后写入优先规则「文件:restoreab:<密码>」；执行顺序：此密码 → 空密码 → 密码组。"));
+            top.Children.Add(MutedHint("保存后写入优先规则「文件:restoreab:<密码>」；re 密码只尝试 coop（95%+）与空密码（规则密码优先）。"));
             // [v3.4.5+] 解除伪装成功后是否把原伪装文件移入回收站（默认关，持久化 restoreab_recycle_source）
             if (Controller.Settings.Data.TryGetValue("restoreab_recycle_source", out var rrsv))
                 state.RestoreabRecycleSource = rrsv is true;
@@ -2314,6 +2891,26 @@ public partial class MainWindow : Window
             chkRecycle.Checked += (_, _) => { state.RestoreabRecycleSource = true; Controller.Settings.Data["restoreab_recycle_source"] = true; Controller.Settings.Save(); };
             chkRecycle.Unchecked += (_, _) => { state.RestoreabRecycleSource = false; Controller.Settings.Data["restoreab_recycle_source"] = false; Controller.Settings.Save(); };
             recRow.Children.Add(chkRecycle);
+            // [v4.0.9] RE 优先后缀规则：命中这些后缀且内含压缩包签名时，优先交给 re 解除伪装（密码默认 coop）
+            var suffixRow = NewOptionRow(top, "RE 优先后缀（分号分隔）：");
+            var suffixBox = new TextBox
+            {
+                Text = Controller.Settings.Data.TryGetValue("restoreab_priority_suffixes", out var spv) && spv is string sps
+                    ? sps
+                    : BottomExtractor.RestoreabPrioritySuffixesDefault,
+                TextWrapping = TextWrapping.NoWrap,
+            };
+            suffixRow.Children.Add(suffixBox);
+            void SaveSuffixRule()
+            {
+                var val = suffixBox.Text.Trim();
+                Controller.Settings.Data["restoreab_priority_suffixes"] = val;
+                Controller.Settings.Save();
+                PluginLog(name, "RE 优先后缀已保存：" + (val.Length == 0 ? "（空 = 关闭后缀优先规则）" : val));
+            }
+            suffixBox.LostFocus += (_, _) => SaveSuffixRule();
+            suffixBox.KeyDown += (_, e) => { if (e.Key == Key.Enter) SaveSuffixRule(); };
+            top.Children.Add(MutedHint("re 解密的合并文件目前只会是 .pdf（默认只填 .pdf 即可）；其他后缀的伪装文件交给 apate 或强转模式改后缀处理。密码只尝试 coop（95%+）与空密码。留空 = 关闭 .pdf 的 re 优先规则。"));
         }
         else if (kind == "apate")
         {
@@ -2469,20 +3066,21 @@ public partial class MainWindow : Window
             var delRow = NewOptionRow(top, "压缩成功后删除原文件夹：");
             var chkDel = new CheckBox
             {
-                Content = "删除原文件夹（移入回收站，可还原）",
+                Content = "删除原文件夹 / 压缩包（移入回收站，可还原）",
                 IsChecked = state.ImgZipDeleteSource,
             };
             chkDel.Checked += (_, _) => { state.ImgZipDeleteSource = true; Controller.Settings.Data["imgzip_delete_source"] = true; Controller.Settings.Save(); };
             chkDel.Unchecked += (_, _) => { state.ImgZipDeleteSource = false; Controller.Settings.Data["imgzip_delete_source"] = false; Controller.Settings.Save(); };
             delRow.Children.Add(chkDel);
-            top.Children.Add(MutedHint("上半队列：拖入含图片/视频的文件夹（不含压缩包、不含子文件夹）→ 复制头张图片作封面，整个文件夹打包后简单伪装成图片。下半区：拖入图片伪装的压缩包以临时打开。"));
+            top.Children.Add(MutedHint("上半队列：拖入含图片/视频的文件夹（不含压缩包、不含子文件夹）或图片压缩包（zip/rar/7z）→ 取首张图片作封面，简单伪装成图片（文件夹打包成 zip；压缩包则封面+原压缩包）。下半区：拖入图片伪装的压缩包以临时打开。"));
+            top.Children.Add(MutedHint("封面预压缩：在「⚙ 设置 → 压缩图片」开启总开关后，伪装前会先用 CaesiumCLT 压缩封面图再拼接（更小的伪装文件头）；未开启或缺少引擎时使用原封面。"));
         }
 
         DockPanel.SetDock(top, Dock.Top);
         dp.Children.Add(top);
 
         // ---- 队列（列宽收紧：文件 * / 状态 64 / 说明 *；行悬停 350ms 弹全路径 tooltip） ----
-        var queueLabel = new TextBlock { Text = kind == "bil" ? "插件队列（拖入 B 站缓存文件夹 / entry.json）：" : kind == "flatten" ? "插件队列（拖入文件夹 / 文件）：" : kind == "imgzip" ? "插件队列（拖入含图片 / 视频的文件夹）：" : "插件队列（拖入文件）：" };
+        var queueLabel = new TextBlock { Text = kind == "bil" ? "插件队列（拖入 B 站缓存文件夹 / entry.json）：" : kind == "flatten" ? "插件队列（拖入文件夹 / 文件）：" : kind == "imgzip" ? "插件队列（拖入含图片 / 视频的文件夹或压缩包）：" : "插件队列（拖入文件）：" };
         DockPanel.SetDock(queueLabel, Dock.Top);
         dp.Children.Add(queueLabel);
 
@@ -2665,8 +3263,9 @@ public partial class MainWindow : Window
             case "imgzip":
                 return
                     "【imgzip 插件页 · 详细介绍】\n\n" +
-                    "· 上半区队列：拖入含图片 / 视频的文件夹（不含压缩包、不含子文件夹）→ 复制首张图片作封面，整个文件夹打包后伪装成图片（封面+zip）。\n" +
-                    "· 压缩成功后删除原文件夹：默认开，移入回收站可还原。\n" +
+                    "· 上半区队列：拖入含图片 / 视频的文件夹（不含压缩包、不含子文件夹）或图片压缩包（zip/rar/7z）→ 取首张图片作封面，简单伪装成图片：文件夹打包成 zip（封面+zip）；压缩包取包内第一张可用图片作封面（封面+原压缩包，原包内容不变）。\n" +
+                    "· 封面预压缩：在「设置 → 压缩图片」开启后，伪装前会先用 CaesiumCLT 压缩封面图（更小的封面 + zip）；未开启或引擎缺失时用原封面。\n" +
+                    "· 压缩成功后删除原文件夹 / 原压缩包：默认开，移入回收站可还原。\n" +
                     "· 下半区：拖入「图片伪装的压缩包」→ 同目录临时副本加 .zip 后缀并用系统默认应用打开，窗口关闭后自动清理后缀（也可点「完成 / 清理后缀」手动清理）。";
             default:
                 return
@@ -3421,6 +4020,8 @@ public partial class MainWindow : Window
         // [v3.6.0+] 候选顺序与主流程一致：规则(插件页密码 + 命中的优先规则) → 无密码 → 上次密码 → 常用密码优先 → 密码组
         var groupList = PasswordRules.LoadPasswordFile(Controller.Settings.PasswordFile);
         var priority = new List<string>();
+        // [v4.0.7] 插件页密码框为空/规则缺失时兜底用 re 插件默认密码 coop
+        if (string.IsNullOrEmpty(password)) password = BottomExtractor.RestoreabDefaultPassword;
         if (!string.IsNullOrEmpty(password)) priority.Add(password);
         if (Controller.Settings.Data.TryGetValue("priority_rules", out var pr) && pr is true)
         {
@@ -3433,6 +4034,16 @@ public partial class MainWindow : Window
         var candidates = PasswordRules.BuildCandidates(groupList, Controller.Settings.KnownPasswords,
             priority, lastFirst, usageEnabled ? Controller.Settings.GetPasswordUsage() : null);
         var lastPwd = Controller.Settings.KnownPasswords.FirstOrDefault(k => !string.IsNullOrEmpty(k)) ?? "";
+        // [v4.0.6] 把主程序目录与本机 Bandizip(bz.exe) 路径传给 re 插件：其处理 WinZip AES 等
+        // Python zipfile 不支持的加密 ZIP 时需要调用 bz.exe；插件在临时工作目录里自己找不到。
+        var restoreabOpts = new Dictionary<string, object?> { ["app_dir"] = AppContext.BaseDirectory };
+        try
+        {
+            var bzConfigured = Controller.Settings.Data.TryGetValue("engine_bandizip", out var bzRaw) ? bzRaw?.ToString() ?? "" : "";
+            var bzPath = EngineFactory.FindBandizip(bzConfigured);
+            if (!string.IsNullOrEmpty(bzPath)) restoreabOpts["bz_path"] = bzPath;
+        }
+        catch (Exception) { }
 
         PluginResult? last = null;
         int attempt = 0;
@@ -3448,7 +4059,7 @@ public partial class MainWindow : Window
                 : groupIndex >= 0 ? $"密码组第 {groupIndex + 1} 项"
                 : "优先规则密码";
             Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"尝试 {label}…"));
-            var result = Controller.PluginRunner.RunOnCopy(name, source, pwd);
+            var result = Controller.PluginRunner.RunOnCopy(name, source, pwd, restoreabOpts);
             if (result.Ok)
             {
                 DeliverRestoreab(name, source, iid, result, pwd, recycleSource);
@@ -3543,14 +4154,17 @@ public partial class MainWindow : Window
         var current = source;
         var workdirs = new List<string>();
         var sourceDir = System.IO.Path.GetDirectoryName(source)!;
+        // [v4.1.5] allow_non_archive=true：多层 apate 的中间层（仍是 mp4 壳）默认会被插件当「非压缩包」拒绝；
+        // 主程序拿到还原结果后按内容结构判断是否还有下一层（或最终为普通文件）。
+        var revealOptions = new Dictionary<string, object?> { ["allow_non_archive"] = true };
+        bool sourceStructural = ApateSniff.IsApateFile(source);
         try
         {
             for (int round = 0; round < maxRounds; round++)
             {
                 Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"第 {round + 1}/{maxRounds} 轮解除…"));
-                // [v3.4.5+] 还原结果由插件按内容分类（压缩包 / 普通文件 / 仍是伪装层 intermediate），
-                // 不再用 allow_non_archive 控制是否接受非压缩包结果。
-                var result = Controller.PluginRunner.RunOnCopy(name, current, "", null);
+                // [v4.1.5] 还原结果由主程序按内容分类：压缩包 / 下一层 apate 伪装 / 普通文件。
+                var result = Controller.PluginRunner.RunOnCopy(name, current, "", revealOptions);
                 if (result.Workdir.Length > 0) workdirs.Add(result.Workdir);
                 if (!result.Ok)
                 {
@@ -3584,8 +4198,8 @@ public partial class MainWindow : Window
                     if (recycleSource) RecycleApateSource(name, source);
                     return result;
                 }
-                // [v3.4.5+] 内层仍是 apate 伪装层（多层伪装）：复制中间产物继续下一轮；轮数用尽判失败
-                if (result.Intermediate)
+                // [v4.1.5] 内层仍是 apate 伪装层（多层伪装）：按内容结构判断（allow_non_archive 下普通文件也会被标 intermediate）。
+                if (ApateSniff.IsApateFile(restored))
                 {
                     if (round < maxRounds - 1)
                     {
@@ -3599,7 +4213,15 @@ public partial class MainWindow : Window
                     Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, "失败", noMore.Error));
                     return noMore;
                 }
-                // [v3.4.5+] 普通文件（如 新建文本文档.txt.mp4 → 新建文本文档.txt）：解除成功但非压缩包，
+                // [v4.1.5] 非压缩包结果：源文件结构上不是 apate 伪装时放弃，避免命名疑似文件误还原出垃圾。
+                if (!sourceStructural)
+                {
+                    var bad = new PluginResult { Ok = false, Error = "还原结果不是压缩格式，已放弃" };
+                    Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"解除失败：{System.IO.Path.GetFileName(source)} - {bad.Error}"));
+                    Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, "失败", bad.Error));
+                    return bad;
+                }
+                // 普通文件（如 新建文本文档.txt.mp4 → 新建文本文档.txt）：解除成功但非压缩包，
                 // 直接放在源文件旁；目标名沿用清理后的主干名（已带扩展名时不再追加），无扩展名按内容补常见扩展名
                 var plainStem = FileOps.RestoredArchiveStem(source);
                 if (System.IO.Path.GetExtension(plainStem).Length == 0)
@@ -3853,12 +4475,13 @@ public partial class MainWindow : Window
 
     // ==================== [v3.2.0+] imgzip 专属流程 ====================
     // 上半队列：拖入「含图片/视频、无压缩包、无子文件夹」的文件夹 → 头张图片作封面，
-    // 整个文件夹打包成 zip，再拼成「封面 + 压缩包」的伪装图片；按选项决定是否把原文件夹移入回收站。
+    // 整个文件夹打包成 zip，再拼成「封面 + 压缩包」的伪装图片；也支持拖入图片压缩包（zip/rar/7z）→ 包内首张图片作封面 + 原压缩包；按选项决定是否把原文件夹/原压缩包移入回收站。
     // 下半区：拖入「图片伪装的压缩包」→ 临时加 .zip 后缀并用系统默认应用打开，关闭后自动删后缀。
     private PluginResult RunImgzipFolder(string name, PluginPageState state, string source, string iid, bool deleteSource)
     {
         // 核心算法在 Kernel/Core/ImgZipMaker.cs（可独立端到端测试）；这里只负责把结果写进队列行
-        var rep = ImgZipMaker.Make(source, deleteSource, System.IO.Path.Combine(Controller.Settings.Dir, "tmp"));
+        // [v4.0.4] 传入 Settings：开启「设置 → 压缩图片」时，ImgZipMaker 先用 CaesiumCLT 预压缩封面图再伪装
+        var rep = ImgZipMaker.Make(source, deleteSource, System.IO.Path.Combine(Controller.Settings.Dir, "tmp"), Controller.Settings);
         Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, rep.Status, rep.Detail));
         if (rep.Ok && rep.Output != null)
             Controller.UiQueue.Enqueue(new UiMessage.PluginRowOutput(name, iid, rep.Output));

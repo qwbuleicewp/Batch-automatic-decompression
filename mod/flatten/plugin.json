@@ -1,12 +1,12 @@
 {
   "id": "flatten-folders",
-  "name": "批量文件夹平摊整理",
+  "name": "批量文件夹平摊整理（私有）",
   "version": "1.0.0",
-  "author": "批量自动解压 (Batch-automatic-decompression) 作者",
+  "author": "private-use",
   "upstream": "本地实现（主程序 C# 专属流程直接整理原目录）",
-  "license": "MIT",
+  "license": "private-use (not for distribution)",
   "min_app_version": "3.1.0",
-  "visibility": "public",
+  "visibility": "private",
   "enabled_default": false,
   "capabilities": [
     "organize"

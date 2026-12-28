@@ -46,6 +46,7 @@ public static class ApateSniff
         (new byte[] { 0x66, 0x4C, 0x61, 0x43 }, "flac"),
         (new byte[] { 0x4F, 0x67, 0x67, 0x53 }, "ogg"),
         (new byte[] { 0x1A, 0x45, 0xDF, 0xA3 }, "mkv"),
+        (new byte[] { 0x6D, 0x6F, 0x6F, 0x76 }, "mov"), // [v4.1.5] apate mov 面具头 "moov"（4 字节）
         (new byte[] { 0x46, 0x4C, 0x56 }, "flv"),
         (new byte[] { 0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11 }, "wmv"),
         (new byte[] { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 }, "ole"),
@@ -66,6 +67,91 @@ public static class ApateSniff
 
     /// <summary>是否为 apate 伪装文件（只读检测，不修改文件）。</summary>
     public static bool IsApateFile(string path) => Inspect(path).Matched;
+
+    // [v4.1.3] 「压缩包扩展名 + 媒体/图片后缀」双重后缀（如 xxx.7z.mp4、xxx.zip.mp4）：
+    // 这类命名 85%+ 是 apate 伪装，即使结构识别失败也应优先尝试 apate 解除伪装。
+    private static readonly HashSet<string> ChainArchiveExts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".cab",
+    };
+
+    private static readonly HashSet<string> ChainOuterExts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".m4v", ".ts", ".mpg", ".mpeg", ".webm",
+        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".pdf", ".mp3", ".wav", ".flac",
+    };
+
+    /// <summary>
+    /// [v4.1.3] 文件名是否为「压缩包后缀 + 媒体/图片后缀」的双重后缀（如 a.7z.mp4）：大概率是 apate 伪装。
+    /// 仅做命名判断，不读文件内容。
+    /// </summary>
+    public static bool IsArchiveChainDisguise(string path)
+    {
+        try
+        {
+            var name = System.IO.Path.GetFileName(path);
+            if (string.IsNullOrEmpty(name)) return false;
+            int lastDot = name.LastIndexOf('.');
+            if (lastDot <= 0) return false;
+            var outerExt = name[lastDot..];
+            if (!ChainOuterExts.Contains(outerExt)) return false;
+            var stem = name[..lastDot];
+            int prevDot = stem.LastIndexOf('.');
+            if (prevDot < 0) return false;
+            var innerExt = stem[prevDot..];
+            return ChainArchiveExts.Contains(innerExt) && prevDot > 0;
+        }
+        catch (Exception) { return false; }
+    }
+
+    /// <summary>
+    /// [v4.1.3/4.1.4] 到底模式下应优先尝试 apate 的命名特征：
+    ///   ① 压缩包后缀 + 媒体/图片后缀（如 a.7z.mp4、a.zip.mp4）；
+    ///   ② 重复媒体/图片后缀链（如 a.mp4.mp4、a.mp4.mp4.mp4，apate 多次伪装常见命名）。
+    /// 仅用于到底模式自动判定；插件页不受影响，仍对任意文件通用。
+    /// </summary>
+    public static bool IsApateSuspectedName(string path)
+    {
+        try
+        {
+            if (IsArchiveChainDisguise(path)) return true;
+            var name = System.IO.Path.GetFileName(path);
+            if (string.IsNullOrEmpty(name)) return false;
+            int mediaTrail = 0;
+            var cur = name;
+            while (true)
+            {
+                int dot = cur.LastIndexOf('.');
+                if (dot <= 0) break;
+                var ext = cur[dot..];
+                if (!ChainOuterExts.Contains(ext)) break;
+                mediaTrail++;
+                cur = cur[..dot];
+            }
+            return mediaTrail >= 2;
+        }
+        catch (Exception) { return false; }
+    }
+
+    /// <summary>
+    /// [v4.1.5] 去掉文件名末尾连续的媒体/图片/PDF 伪装后缀（如 a.mp4.mp4.mp4 → a、a.jpg.jpg → a）。
+    /// 仅用于 apate 还原后的命名主干推导，不改原文件；至少保留一个非空字符。
+    /// </summary>
+    public static string StripTrailingDisguiseSuffixes(string name)
+    {
+        var cur = name ?? "";
+        for (int i = 0; i < 8; i++)
+        {
+            int dot = cur.LastIndexOf('.');
+            if (dot <= 0) break;
+            var ext = cur[dot..];
+            if (!ChainOuterExts.Contains(ext)) break;
+            var next = cur[..dot];
+            if (next.Length == 0) break;
+            cur = next;
+        }
+        return cur;
+    }
 
     /// <summary>按 apate 伪装结构校验文件；失败时 Reason 说明原因。</summary>
     public static Info Inspect(string path)

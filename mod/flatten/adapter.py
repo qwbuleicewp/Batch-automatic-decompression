@@ -1,8 +1,5 @@
 # -*- coding: utf-8 -*-
-# SPDX-License-Identifier: MIT
-# Copyright (c) 2026 批量自动解压 (Batch-automatic-decompression) 作者
-# 本程序按 MIT 许可发布，按“原样”提供，不附带任何担保；详见同目录 LICENSE。
-"""批量文件夹平摊整理插件（MIT 开源）—— 协议壳。
+"""批量文件夹平摊整理插件（私有，不对外分发）—— 协议壳。
 
 三模式（对应项目进度说明 三-四）：
   模式一·正常平摊    子文件夹里的文件移到外层（名字不改）；

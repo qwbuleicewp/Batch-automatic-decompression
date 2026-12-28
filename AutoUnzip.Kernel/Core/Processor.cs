@@ -74,30 +74,51 @@ public class Processor
         lock (_activeLock) _activeTrialEngines.Remove(eng);
     }
 
-    /// <summary>
-    /// [v4.0.0 自适应快速碰撞密码] 按实时空余物理内存 + CPU + 在跑任务数 + 解压后总大小计算并发度。
-    /// 解压后大小未知时传 0（不按大小限流）；内存查询失败由 AdaptiveParallel.Resolve 保守处理。
-    /// </summary>
-    private AdaptiveParallelPlan ResolveParallelDegree(double uncompressedSizeMB)
+    // [v4.0.0 自适应快速碰撞密码] 按实时空余物理内存 + CPU + 在跑任务数 + 解压后总大小计算并发度。
+    // 解压后大小未知时传 0（不按大小限流）；内存查询失败由 AdaptiveParallel.Resolve 保守处理。
+    // [v4.0.10] memAccelActive 表示本条是否真的走内存加速：只有内存加速实际生效时才按解压后大小压并发，
+    // 避免 7z/RAR/加密包等走不到内存加速的格式被“开”误限流（与关闭时行为一致）。
+    private AdaptiveParallelPlan ResolveParallelDegree(double uncompressedSizeMB, bool memAccelActive)
     {
         int configured = _parallelLimitOverride.HasValue
             ? Math.Clamp(_parallelLimitOverride.Value, 1, AdaptiveParallel.MaxDegree)
             : _settings.PasswordParallel;
         int activeTasks = Math.Max(1, _activeTasksProvider?.Invoke() ?? 1);
-        return AdaptiveParallel.Resolve(configured, activeTasks, _settings.MemAccelEnable, uncompressedSizeMB);
+        return AdaptiveParallel.Resolve(configured, activeTasks, memAccelActive, uncompressedSizeMB);
+    }
+
+    /// <summary>
+    /// [v4.1.2] 校验模式（只验密码不落盘）的并发度：轻量 CPU 任务，按 CPU 核数自适应（保留 2 核给系统/主程序，
+    /// 上限 8 路：12 核 → 8 路），并扣除在跑批量任务数；可用物理内存 &lt; 1GB 时强制 1 路。
+    /// 不再受外部引擎整包试解用的 password_parallel（默认 2、上限 4）限制。
+    /// </summary>
+    private int ResolveVerifyDegree()
+    {
+        int activeTasks = Math.Max(1, _activeTasksProvider?.Invoke() ?? 1);
+        int cpuCap = Math.Clamp(Environment.ProcessorCount - 2, 1, AdaptiveParallel.VerifyMaxDegree);
+        int degree = Math.Max(1, cpuCap - (activeTasks - 1));
+        if (_parallelLimitOverride.HasValue)
+            degree = Math.Min(degree, Math.Clamp(_parallelLimitOverride.Value, 1, AdaptiveParallel.VerifyMaxDegree));
+        try
+        {
+            var avail = MemoryStatus.AvailablePhysicalMemoryBytes();
+            if (avail.HasValue && avail.Value > 0 && avail.Value < 1024L * 1024 * 1024) degree = 1;
+        }
+        catch (Exception) { degree = 1; }
+        return Math.Max(1, degree);
     }
 
     /// <summary>输出自适应并发度决策明细，便于用户核对限流原因。</summary>
-    private void LogParallelDecision(AdaptiveParallelPlan plan, string prefix)
+    private void LogParallelDecision(AdaptiveParallelPlan plan, string prefix, string memAccelLabel)
     {
         _log($"{prefix}并发上限 {plan.Degree}（CPU {Environment.ProcessorCount} 核 / 设置 {plan.Configured} / " +
              $"可用内存 {plan.AvailMB:0.#} MB / 预算 {plan.MemBudgetMB:0.#} MB / " +
-             $"解压后约 {plan.UncompressedSizeMB:0.#} MB / 内存加速{(plan.MemAccelEnabled ? "开" : "关")} / " +
+             $"解压后约 {plan.UncompressedSizeMB:0.#} MB / 内存加速：{memAccelLabel} / " +
              $"在跑任务 {plan.ActiveTasks} / 限流：{plan.LimitReason}）");
     }
 
     public FileReport ProcessOne(string path, IEnumerable<string>? batchPaths = null, string placeMode = "archive",
-        string? extractRoot = null, string? outputDir = null)
+        string? extractRoot = null, string? outputDir = null, string? customTargetDir = null)
     {
         _lastTried = new List<string>();
         _lastMatched = "";
@@ -106,11 +127,11 @@ public class Processor
         LastUsedMemoryAccel = false;
         if (Aborted) return CancelledReport(path);
         // [v3.0.0+] 移除坏包结果 txt 生成：失败信息只在队列/日志显示，不再在包旁写「包名结果.txt」
-        return ProcessOneImpl(path, batchPaths, placeMode, extractRoot, outputDir);
+        return ProcessOneImpl(path, batchPaths, placeMode, extractRoot, outputDir, customTargetDir);
     }
 
     private FileReport ProcessOneImpl(string path, IEnumerable<string>? batchPaths, string placeMode,
-        string? extractRoot, string? outputDir)
+        string? extractRoot, string? outputDir, string? customTargetDir)
     {
         try
         {
@@ -142,7 +163,7 @@ public class Processor
                 }
                 else
                 {
-                    var report = ProcessVolumeGroup(group, path, placeMode, extractRoot, outputDir);
+                    var report = ProcessVolumeGroup(group, path, placeMode, extractRoot, outputDir, customTargetDir);
                     if (Aborted) return CancelledReport(path);
                     if (report.Status == "success") return report;
                     // [v3.7.7+] 空间预检已明确判失败：不再按单个文件重复尝试，直接保留分卷原名与失败原因
@@ -158,7 +179,7 @@ public class Processor
                 _log($"  · 解析到主卷：{System.IO.Path.GetFileName(target)}");
             if (ArchiveSniff.IsProbablyArchive(target))
             {
-                var report = ProcessArchive(target, path, placeMode, extractRoot, outputDir);
+                var report = ProcessArchive(target, path, placeMode, extractRoot, outputDir, customTargetDir);
                 if (Aborted) return CancelledReport(path);
                 if (report.Status == "success") return report;
                 if (!_settings.StrongMode) return report;
@@ -172,7 +193,7 @@ public class Processor
                 return new FileReport(path, "skipped", "非压缩文件，强转模式未开启");
             }
 
-            return ProcessStrong(path, placeMode, extractRoot, outputDir);
+            return ProcessStrong(path, placeMode, extractRoot, outputDir, customTargetDir);
         }
         catch (Exception ex)
         {
@@ -182,7 +203,7 @@ public class Processor
     }
 
     private FileReport ProcessVolumeGroup(List<string> group, string display, string placeMode,
-        string? extractRoot = null, string? outputDir = null)
+        string? extractRoot = null, string? outputDir = null, string? customTargetDir = null)
     {
         if (Aborted) return CancelledReport(display);
         if (group.Count == 0) return new FileReport(display, "failed", "空分卷组");
@@ -231,7 +252,7 @@ public class Processor
                 renamed.Add((final, original));
             }
 
-            var report = ProcessArchive(finalPaths[0], display, placeMode, extractRoot, outputDir);
+            var report = ProcessArchive(finalPaths[0], display, placeMode, extractRoot, outputDir, customTargetDir);
             // 中断时 finally 负责把分卷改回原名，不进入后续落点/删包
             succeeded = !Aborted && report.Status == "success";
             return Aborted ? CancelledReport(display) : report;
@@ -263,10 +284,10 @@ public class Processor
     }
 
     private FileReport ProcessArchive(string archive, string display, string placeMode,
-        string? extractRoot = null, string? outputDir = null)
+        string? extractRoot = null, string? outputDir = null, string? customTargetDir = null)
     {
         var (ok, _, detail) = ExtractAndFinish(archive, placeMode, System.IO.Path.GetFileName(display),
-            System.IO.Path.GetFileName(display), null, extractRoot, outputDir, out var statusLabel);
+            System.IO.Path.GetFileName(display), null, extractRoot, outputDir, out var statusLabel, customTargetDir);
         if (Aborted) return CancelledReport(display);
         if (ok)
             return new FileReport(display, "success", detail, LastOutput, _lastMatched);
@@ -274,7 +295,8 @@ public class Processor
         return new FileReport(display, "failed", detail) { StatusLabel = statusLabel };
     }
 
-    private FileReport ProcessStrong(string path, string placeMode, string? extractRoot = null, string? outputDir = null)
+    private FileReport ProcessStrong(string path, string placeMode, string? extractRoot = null, string? outputDir = null,
+        string? customTargetDir = null)
     {
         var kind = ArchiveSniff.SniffKindDeep(path);
         if (kind.Length == 0)
@@ -320,7 +342,7 @@ public class Processor
                 if (strongStem.Length == 0) strongStem = System.IO.Path.GetFileNameWithoutExtension(path);
                 (ok, _, detail) = ExtractAndFinish(candidate, placeMode,
                     strongStem, System.IO.Path.GetFileName(path), strongStem,
-                    extractRoot, outputDir, out var spaceLabel);
+                    extractRoot, outputDir, out var spaceLabel, customTargetDir);
                 if (spaceLabel != null) spaceFailed = true;
             }
             catch (Exception ex)
@@ -366,7 +388,7 @@ public class Processor
     // [v3.6.4+] extractRoot：拖入文件夹本身（到底模式 bottom_root 用它作整理落点，并写进临时目录的上下文标记）
     private (bool ok, bool warning, string detail) ExtractAndFinish(string archive,
         string placeMode, string avoidName, string originalName, string? stemOverride,
-        string? extractRoot, string? outputDir, out string? statusLabel)
+        string? extractRoot, string? outputDir, out string? statusLabel, string? customTargetDir = null)
     {
         statusLabel = null;
         if (Aborted) return (false, false, CliEngine.CancelledMarker);
@@ -427,17 +449,24 @@ public class Processor
             if (stage == null)
                 return (false, false, $"无法在 {parent} 创建临时目录（可能无写权限）");
         }
-        else
+        else if (accel.Outcome == MemoryAccelOutcome.NeedsPassword)
         {
-            _log("  · 内存加速跳过：" + accel.Detail);
+            // [v4.1.0] 加密包：先走多线程密码碰撞（内置解码校验），命中后再用内存加速正式解压
+            _log("  · " + accel.Detail);
         }
+        else if (_settings.MemAccelEnable)
+        {
+            // [v4.0.10] 只在开关打开时说明本条为何没走内存加速；开关关闭由启动日志统一说明，不再逐条刷屏。
+            _log("  · 内存加速不适用，本条走常规引擎：" + accel.Detail);
+        }
+        bool accelNeedsPassword = accel.Outcome == MemoryAccelOutcome.NeedsPassword;
 
         if (accelSuccess)
         {
             _log("  · 解压成功（无密码，内存加速）");
             _lastMatched = "";
             return FinishExtraction(stage, archive, placeMode, avoidName, originalName,
-                stemOverride, extractRoot, "", false, new List<string>(), customDir, out statusLabel);
+                stemOverride, extractRoot, "", false, new List<string>(), customDir, out statusLabel, customTargetDir);
         }
 
         var matchPath = originalName.Length > 0
@@ -494,7 +523,7 @@ public class Processor
         // 失败则缓存结果，循环到「无密码」候选时直接复用（不重复调用引擎）并按原顺序补记日志，
         // 保持「规则命中 → 无密码 → 密码组」的日志与候选顺序不变。
         var emptyIndex = candidates.IndexOf("");
-        var preTriedEmpty = emptyIndex > 0;
+        var preTriedEmpty = !accelNeedsPassword && emptyIndex > 0;
         (bool ok, bool warning, string message)? emptyProbe = null;
         if (preTriedEmpty)
         {
@@ -533,18 +562,41 @@ public class Processor
         double uncompressedSizeMB = space.NeededBytes is long neededBytes && neededBytes > 0
             ? neededBytes / SpacePrecheck.SafetyFactor / (1024.0 * 1024.0)
             : 0;
-        var plan = ResolveParallelDegree(uncompressedSizeMB);
+        // [v4.0.10] 走到这里说明本条没有走成内存加速（成功时上方已直接返回），并行试解不再按
+        // 「内存加速解压后大小」压并发，否则 7z/RAR/加密包开启内存加速反而比关闭更慢。
+        var plan = ResolveParallelDegree(uncompressedSizeMB, false);
         int degree = plan.Degree;
-        bool tryParallel = !found && !Aborted && degree >= 2
-            && candidates.Count >= 2 && _engine is not BuiltinEngine;
+        // [v4.1.0] 加密且内置解码支持的包：多线程只做密码校验（不落盘），命中后再走内存加速解压。
+        bool accelVerifyMode = accelNeedsPassword && !found && !Aborted && candidates.Count >= 1;
+        // [v4.1.2] 校验模式并发度独立计算：只验证密码、不落盘、每线程占用极小，按 CPU 自适应（12 核→8 路），
+        // 不再被面向「外部引擎整包试解」的 password_parallel 默认 2 卡住。
+        int verifyDegree = accelVerifyMode ? ResolveVerifyDegree() : 0;
+        bool tryParallel = accelVerifyMode || (!found && !Aborted && degree >= 2
+            && candidates.Count >= 2 && _engine is not BuiltinEngine);
         // 无论是否启动并行，都输出一次自适应决策明细，便于用户核对限流原因
         if (!found && !Aborted)
-            LogParallelDecision(plan, tryParallel ? "  · 并行试解启动：" : "  · 并行试解评估：");
+        {
+            if (accelVerifyMode)
+            {
+                var activeNow = Math.Max(1, _activeTasksProvider?.Invoke() ?? 1);
+                _log($"  · 并行碰撞密码：并发上限 {verifyDegree}（校验模式：内置解码只验密码不落盘，按 CPU {Environment.ProcessorCount} 核自适应，" +
+                     $"不受 password_parallel 限制 / 在跑任务 {activeNow}）");
+            }
+            else
+            {
+                LogParallelDecision(plan, tryParallel ? "  · 并行试解启动：" : "  · 并行试解评估：",
+                    _settings.MemAccelEnable ? "开·本条不适用" : "关");
+            }
+        }
         if (tryParallel)
         {
             TryDeleteDir(stage);
+            Func<IExtractEngine>? trialFactory = accelVerifyMode
+                ? () => new PasswordVerifyEngine(() => Aborted)
+                : null;
+            Func<int>? degreeProvider = accelVerifyMode ? ResolveVerifyDegree : null;
             var parallel = TryPasswordParallel(archive, parent, candidates, preTriedEmpty, emptyProbe,
-                uncompressedSizeMB, reasons, ref triedIndex);
+                uncompressedSizeMB, reasons, ref triedIndex, trialFactory, degreeProvider);
             if (parallel.Cancelled || Aborted)
             {
                 _cancelled = true;
@@ -552,16 +604,82 @@ public class Processor
             }
             if (parallel.Winner != null)
             {
-                found = true;
-                warning = parallel.Winner.Result!.Warning;
-                successPassword = parallel.Winner.Password;
-                message = parallel.Winner.Result.Message;
-                stage = parallel.Winner.Stage!;
+                var winPwd = parallel.Winner.Password;
+                if (!accelVerifyMode)
+                {
+                    found = true;
+                    warning = parallel.Winner.Result!.Warning;
+                    successPassword = winPwd;
+                    message = parallel.Winner.Result.Message;
+                    stage = parallel.Winner.Stage!;
+                }
+                else
+                {
+                    // [v4.1.0] 密码命中后：用内存加速正式解压一次（不再让外部引擎重复解压）
+                    successPassword = winPwd;
+                    TryDeleteDir(parallel.Winner.Stage!);
+                    stage = FileOps.MakeStageDir(parent);
+                    if (stage == null)
+                        return (false, false, $"无法在 {parent} 创建临时目录（可能无写权限）");
+                    var acc2 = MemoryAccelExtractor.TryExtractWithPassword(archive, stage, winPwd,
+                        _settings, () => Aborted, _log);
+                    if (acc2.Outcome == MemoryAccelOutcome.Cancelled)
+                    {
+                        TryDeleteDir(stage);
+                        _cancelled = true;
+                        return (false, false, CliEngine.CancelledMarker);
+                    }
+                    if (acc2.Outcome == MemoryAccelOutcome.UnsafePath)
+                    {
+                        TryDeleteDir(stage);
+                        return (false, false, acc2.Detail);
+                    }
+                    if (acc2.Outcome == MemoryAccelOutcome.Success)
+                    {
+                        LastUsedMemoryAccel = true;
+                        found = true;
+                        warning = false;
+                        message = "内存加速解压成功";
+                    }
+                    else
+                    {
+                        // 内存门槛不满足 / 内置解码器不支持该算法等：密码已知道，回退常规引擎直接解压一次
+                        _log("  · 内存加速未生效（" + acc2.Detail + "），改用常规引擎（密码已命中）");
+                        TryDeleteDir(stage);
+                        stage = FileOps.MakeStageDir(parent);
+                        if (stage == null)
+                            return (false, false, $"无法在 {parent} 创建临时目录（可能无写权限）");
+                        var (okEx, warnEx, msgEx) = _engine.Extract(archive, stage, winPwd);
+                        if (CliEngine.IsCancelled(msgEx) || Aborted)
+                        {
+                            TryDeleteDir(stage);
+                            _cancelled = true;
+                            return (false, false, CliEngine.CancelledMarker);
+                        }
+                        if (okEx)
+                        {
+                            found = true;
+                            warning = warnEx;
+                            message = msgEx;
+                        }
+                        else
+                        {
+                            message = msgEx;
+                            reasons.Add(ClassifyFailure(msgEx));
+                            _log($"  ! 已命中密码但解压失败：{message}，回退常规流程");
+                            stage = FileOps.MakeStageDir(parent);
+                            if (stage == null)
+                                return (false, false, $"无法在 {parent} 创建临时目录（可能无写权限）");
+                        }
+                    }
+                }
             }
             else
             {
-                _log($"  · 并行试解未命中（已尝试 {parallel.TriedCount} 个密码" +
-                     (parallel.Fatal.Length > 0 ? $"，{parallel.Fatal}" : "") + "），回退单线程串行重试一次");
+                _log(accelVerifyMode
+                    ? $"  · 内置解码密码校验全部未命中（已尝试 {parallel.TriedCount} 个密码），回退常规引擎重试"
+                    : $"  · 并行试解未命中（已尝试 {parallel.TriedCount} 个密码" +
+                      (parallel.Fatal.Length > 0 ? $"，{parallel.Fatal}" : "") + "），回退单线程串行重试一次");
                 reasons.Clear();
                 triedIndex = 0;
                 stage = FileOps.MakeStageDir(parent);
@@ -655,13 +773,14 @@ public class Processor
         }
 
         return FinishExtraction(stage, archive, placeMode, avoidName, originalName,
-            stemOverride, extractRoot, successPassword, warning, priority, customDir, out statusLabel);
+            stemOverride, extractRoot, successPassword, warning, priority, customDir, out statusLabel, customTargetDir);
     }
 
     /// <summary>解压成功后的统一后置流程：过滤 → 到底标记 → PlaceExtracted → 删原包（v3.7.6 先落点后删包）。</summary>
     private (bool ok, bool warning, string detail) FinishExtraction(string stage, string archive,
         string placeMode, string avoidName, string originalName, string? stemOverride, string? extractRoot,
-        string successPassword, bool warning, List<string> priority, string? customDir, out string? statusLabel)
+        string successPassword, bool warning, List<string> priority, string? customDir, out string? statusLabel,
+        string? customTargetDir = null)
     {
         statusLabel = null;
         var parent = System.IO.Path.GetDirectoryName(archive) ?? "";
@@ -691,14 +810,12 @@ public class Processor
         if (_settings.FilterDelete)
             FilterByHash(stage);
 
-        var keepArchive = warning && _settings.KeepOnWarning;
-        if (keepArchive)
-            _log("  · 解压工具报告警告，压缩包已保留");
-
+        // [v3.6.4+] 在临时解压目录里写上下文标记：原拖入文件夹路径 + 名字。
+        // 整理/命名时以标记里的原文件夹名为准（不再靠 placeMode / 路径比较去猜）。
+        // [v4.0.5] 提前到压缩之前写：指定输出文件夹时要用标记里的名字计算压缩输出文件夹（D:\B\包名）。
+        string? contextRootPath = null, contextRootName = null;
         if (placeMode == "bottom_root")
         {
-            // [v3.6.4+] 在临时解压目录里写上下文标记：原拖入文件夹路径 + 名字。
-            // 整理/命名时以标记里的原文件夹名为准（不再靠 placeMode / 路径比较去猜）。
             var markerRoot = !string.IsNullOrEmpty(extractRoot) && Directory.Exists(extractRoot) ? extractRoot! : parent;
             string rootFull = markerRoot;
             string rootName = "";
@@ -712,7 +829,41 @@ public class Processor
                 rootName = System.IO.Path.GetFileName(markerRoot);
             }
             FileOps.WriteContextMarker(stage, rootFull, rootName);
+            contextRootPath = rootFull;
+            contextRootName = rootName;
         }
+
+        // [v4.0.5] 指定输出文件夹（如 D:\B）时，图片压缩的输出文件夹就用该指定文件夹下的目标文件夹
+        // （D:\B\123\，与 PlaceIntoCustomFolder 的落点规则完全一致）；未指定输出文件夹时为空（随解压产物写回原文件夹）。
+        string? caesiumOutputDir = null;
+        if (customDir != null)
+        {
+            caesiumOutputDir = !string.IsNullOrEmpty(customTargetDir)
+                ? customTargetDir
+                : ResolveCustomTargetDir(customDir, archive, placeMode, extractRoot, contextRootPath, contextRootName);
+        }
+
+        // [v4.0.4+] 设置 → 压缩图片：在 stage（压缩包同目录，通常为 SSD）内先压缩图片再整理落点，
+        // 减少后续搬运写入量；失败/未找到 caesiumclt.exe 时保留原图继续解压，不阻断流程。
+        // [v4.0.5] 先做内容识别：非图片、以及图片头后追加 ZIP 的简单伪装图片（imgzip 封面伪装文件等）
+        // 一律排除、原样保留；压缩结果随解压产物写入最终输出文件夹（指定输出文件夹时即 D:\B\123\）。
+        if (_settings.CaesiumEnable)
+        {
+            var caesiumResult = CaesiumCompressor.CompressStage(stage, _settings, _log, () => Aborted, caesiumOutputDir);
+            if (caesiumResult.Message.Length > 0) _log("  · 图片压缩：" + caesiumResult.Message);
+            if (!string.IsNullOrEmpty(caesiumResult.OutputDir) && caesiumResult.Compressed > 0)
+                _log($"  · 图片压缩：输出到指定文件夹 {caesiumResult.OutputDir}");
+            if (caesiumResult.Aborted || Aborted)
+            {
+                TryDeleteDir(stage);
+                _cancelled = true;
+                return (false, false, CliEngine.CancelledMarker);
+            }
+        }
+
+        var keepArchive = warning && _settings.KeepOnWarning;
+        if (keepArchive)
+            _log("  · 解压工具报告警告，压缩包已保留");
 
         if (Aborted)
         {
@@ -720,7 +871,11 @@ public class Processor
             _cancelled = true;
             return (false, false, CliEngine.CancelledMarker);
         }
-        var (placed, detail) = PlaceExtracted(stage, archive, placeMode, avoidName, stemOverride, extractRoot, customDir);
+        // [v4.0.2 回归修复] 删包在 PlaceExtracted 之后，整理落点判断「是否只剩一个产物」时
+        // 必须排除本次原包与分卷；keepArchive 时不传，避免误把已保留的原包一起删掉。
+        var sourceArchives = keepArchive ? null : DeleteTargets(archive);
+        var (placed, detail) = PlaceExtracted(stage, archive, placeMode, avoidName, stemOverride,
+            extractRoot, customDir, sourceArchives, customTargetDir);
         if (!placed)
         {
             var failedDir = FileOps.RenameFailedStage(stage, parent);
@@ -785,20 +940,111 @@ public class Processor
         }
     }
 
+    /// <summary>[v4.0.2+] 自定义输出下，按原拖入文件夹名在输出目录内建子目录名（去掉密码括号段）。</summary>
+    private static string? CustomSubFolderName(string? preferred, string? fallback)
+    {
+        var raw = !string.IsNullOrWhiteSpace(preferred) ? preferred!.Trim() : fallback?.Trim();
+        if (string.IsNullOrEmpty(raw)) return null;
+        try
+        {
+            raw = System.IO.Path.GetFileName(raw.TrimEnd(System.IO.Path.DirectorySeparatorChar,
+                System.IO.Path.AltDirectorySeparatorChar));
+        }
+        catch (Exception) { }
+        if (string.IsNullOrEmpty(raw)) return null;
+        var sub = FileOps.StripPasswordBrackets(raw).Trim();
+        return sub.Length > 0 ? sub : raw;
+    }
+
+    /// <summary>规范化目录完整路径（统一 / 与 \、尾斜杠、大小写比较由调用方处理）；失败返回 null。</summary>
+    internal static string? NormalizeDirPath(string? dir)
+    {
+        if (string.IsNullOrWhiteSpace(dir)) return null;
+        try
+        {
+            return System.IO.Path.GetFullPath(dir)
+                .TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+        }
+        catch (Exception) { return null; }
+    }
+
+    /// <summary>按规范化完整路径判断两个目录是否相同（Windows 大小写不敏感）。</summary>
+    internal static bool SameDir(string? a, string? b)
+    {
+        var x = NormalizeDirPath(a);
+        var y = NormalizeDirPath(b);
+        return x != null && y != null && string.Equals(x, y, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// [v4.0.2+] 计算自定义输出下「同一拖入批次」的唯一归档容器（输出目录\来源名）。
+    /// 输出目录本身就是源拖入文件夹时直接返回输出目录，避免 a\a 自嵌套；
+    /// 递归调用复用顶层算出的容器，避免内层压缩包按自身主干名散落到输出目录根。
+    /// </summary>
+    internal static string? ResolveCustomTargetDir(string? customDir, string archive, string placeMode,
+        string? extractRoot, string? contextRootPath = null, string? contextRootName = null)
+    {
+        var fullCustom = NormalizeDirPath(customDir);
+        if (fullCustom == null) return null;
+        var sourceRoot = !string.IsNullOrEmpty(contextRootPath) ? contextRootPath
+            : !string.IsNullOrEmpty(extractRoot) ? extractRoot
+            : placeMode is "into_root" or "bottom_root" ? System.IO.Path.GetDirectoryName(archive) : null;
+        if (SameDir(fullCustom, sourceRoot)) return fullCustom;
+
+        string? folderName = null;
+        if (placeMode is "into_root" or "bottom_root")
+            folderName = placeMode == "bottom_root" && !string.IsNullOrEmpty(contextRootName)
+                ? CustomSubFolderName(contextRootName, null)
+                : CustomSubFolderName(extractRoot, System.IO.Path.GetDirectoryName(archive));
+        if (string.IsNullOrEmpty(folderName)) folderName = CustomSubFolderName(FileOps.ArchiveStem(archive, false), null);
+        if (string.IsNullOrEmpty(folderName)) folderName = "解压结果";
+        return System.IO.Path.Combine(fullCustom, folderName!);
+    }
+
     // [v3.2.7+] stemOverride：强转时指定命名主干，避免残留伪装后缀
     // [v3.6.4+] extractRoot：到底模式 bottom_root 的拖入文件夹（无标记时的兜底落点）
-    // [第四节 新想法 3] customDir：自定义输出目录；非空时所有落点以它为根，且单文件不外移出该目录
+    // [第四节 新想法 3] customDir：自定义输出目录；非空时所有落点以它为根
+    // [v4.0.2+] 自定义输出时一律在输出目录下按「拖入文件夹名 / 压缩包名」建子文件夹，不散放、不外移
     private (bool placed, string detail) PlaceExtracted(string stage, string archive, string placeMode, string avoidName,
-        string? stemOverride = null, string? extractRoot = null, string? customDir = null)
+        string? stemOverride = null, string? extractRoot = null, string? customDir = null,
+        List<string>? sourceArchives = null, string? customTargetDir = null)
     {
         var parent = customDir ?? (System.IO.Path.GetDirectoryName(archive) ?? "");
         LastOutput = null;
 
         // [v3.6.4+] 先读取并删除临时目录里的上下文标记（原拖入文件夹路径/名字）
         var context = FileOps.ReadContextMarker(stage);
+
+        // [v3.0.0+] 成功后容器名去掉密码括号（()/（）及混用）
+        // [v3.6.0+] 改为始终去掉括号段（开头/结尾/中间、中英文 4 组合、仅前半/仅后半都识别）
+        // [v3.2.7+] 强转时改用调用方传入的「去掉伪装后缀的原主干」
+        var rawStem = !string.IsNullOrEmpty(stemOverride)
+            ? stemOverride
+            : (FileOps.ArchiveStem(archive, false) ?? "解压结果");
+        var stem = FileOps.StripPasswordBrackets(rawStem).Trim();
+        if (stem.Length == 0) stem = "解压结果";
+
+        if (customDir != null)
+        {
+            // [v4.0.2+] 自定义输出目录：输出目录\<来源名> 作为唯一容器，绝不散放到输出目录根
+            //   · 拖入文件夹且仅 1 个包（into_root / bottom_root）→ 原拖入文件夹名
+            //   · 直接拖压缩包 / 拖入文件夹内有多个包（archive / wrap）→ 各压缩包主干名
+            //   · 输出目录 == 源拖入文件夹 → 直接落在输出目录本身，不拼子目录（避免 a\a）
+            //   · customTargetDir：到底模式递归时沿用顶层批次容器，不按内层包名散落
+            var target = !string.IsNullOrEmpty(customTargetDir) ? customTargetDir!
+                : ResolveCustomTargetDir(customDir, archive, placeMode, extractRoot,
+                    context?.rootPath, context?.rootName);
+            if (string.IsNullOrEmpty(target)) target = System.IO.Path.Combine(customDir, stem);
+            var folderLabel = System.IO.Path.GetFileName(target!.TrimEnd(System.IO.Path.DirectorySeparatorChar,
+                System.IO.Path.AltDirectorySeparatorChar));
+            if (string.IsNullOrEmpty(folderLabel)) folderLabel = target;
+            _log($"  · 自定义输出：按名称整理 -> {folderLabel}");
+            return PlaceIntoCustomFolder(stage, target!, archive);
+        }
+
         if (placeMode == "bottom_root")
             return PlaceBottomRoot(stage, System.IO.Path.GetDirectoryName(archive) ?? "", extractRoot,
-                context?.rootPath, context?.rootName, customDir);
+                context?.rootPath, context?.rootName, sourceArchives, archive);
 
         var flattened = FileOps.FlattenSameNameNesting(stage);
         if (flattened > 0)
@@ -813,15 +1059,6 @@ public class Processor
             return (true, "");
         }
 
-        // [v3.0.0+] 成功后容器名去掉密码括号（()/（）及混用）
-        // [v3.6.0+] 改为始终去掉括号段（开头/结尾/中间、中英文 4 组合、仅前半/仅后半都识别）
-        // [v3.2.7+] 强转时改用调用方传入的「去掉伪装后缀的原主干」
-        var rawStem = !string.IsNullOrEmpty(stemOverride)
-            ? stemOverride
-            : (FileOps.ArchiveStem(archive, false) ?? "解压结果");
-        var stem = FileOps.StripPasswordBrackets(rawStem).Trim();
-        if (stem.Length == 0) stem = "解压结果";
-
         // ---- 单包直铺 ----
         if (placeMode is "into_parent" or "into_root")
         {
@@ -829,7 +1066,7 @@ public class Processor
                 Directory.Exists(e) && string.Equals(System.IO.Path.GetFileName(e), stem, StringComparison.OrdinalIgnoreCase)).ToList();
             if (containers.Count > 0)
             {
-                var (moved, error) = MergeContainersInto(stage, parent, containers);
+                var (moved, error) = MergeContainersInto(stage, parent, containers, archive);
                 if (error != null) return (false, error);
                 var note = _settings.KeepShell ? $"，保留空壳 {System.IO.Path.GetFileName(containers[0])}" : "";
                 _log($"  · 内容已摊入：{System.IO.Path.GetFileName(parent)}（{moved} 个文件{note}）");
@@ -842,7 +1079,7 @@ public class Processor
                     // [v3.6.2+] 拖入文件夹解出单个顶层文件夹：一律把内容摊入拖入文件夹（去掉内层文件夹，
                     // 同名也摊平避免 a\a 套娃）；之后若只剩一个文件，由下方 HoistSingleFileOut
                     // 改名为「拖入文件夹名+后缀」并删除该文件夹（如 a\v\666.mp4 → a.mp4）。
-                    var (moved, error) = FlattenTopInto(top, parent);
+                    var (moved, error) = FlattenTopInto(top, parent, archive);
                     if (error != null) return (false, error);
                     TryDeleteDir(stage);
                     var note = _settings.KeepShell ? $"，保留空壳 {System.IO.Path.GetFileName(top)}" : "";
@@ -857,14 +1094,14 @@ public class Processor
                         if (hoisted > 0) _log($"  · 省套娃：从 {hoisted} 个子文件夹里提出文件");
                         var collapsed = FileOps.CollapseSingleChain(top);
                         if (collapsed > 0) _log($"  · 省套娃：向上合并 {collapsed} 层目录");
-                        var error = FileOps.MoveInto(top, parent, _settings.Overwrite);
+                        var error = MoveIntoPlaced(top, parent, archive);
                         if (error != null) return (false, error);
                         TryDeleteDir(stage);
                         _log($"  · 已放到：{System.IO.Path.GetFileName(parent)}\\{System.IO.Path.GetFileName(top)}");
                     }
                     else
                     {
-                        var (moved, error) = FlattenTopInto(top, parent);
+                        var (moved, error) = FlattenTopInto(top, parent, archive);
                         if (error != null) return (false, error);
                         TryDeleteDir(stage);
                         var note = _settings.KeepShell ? $"，保留空壳 {System.IO.Path.GetFileName(top)}" : "";
@@ -875,16 +1112,17 @@ public class Processor
                 {
                     var hoisted = FileOps.HoistSingleFileChildren(stage);
                     if (hoisted > 0) _log($"  · 省套娃：把 {hoisted} 个文件夹里的文件提到上层");
-                    var error = DumpInto(stage, parent);
+                    var error = DumpInto(stage, parent, archive);
                     if (error != null) return (false, error);
                     _log($"  · 解压结果已摊入文件夹：{System.IO.Path.GetFileName(parent)}");
                 }
             }
 
             // [第四节 新想法 3] 自定义输出时绝不把单文件外移出用户指定目录（外移会删除该目录）
-            if (placeMode == "into_root" && customDir == null)
+            // [v4.0.2+] keep_shell=true 时跳过单文件外移：保留容器与空壳 v（外移会删除容器并绕过空壳语义）
+            if (placeMode == "into_root" && customDir == null && !_settings.KeepShell)
             {
-                var hoistedTo = HoistSingleFileOut(parent);
+                var hoistedTo = HoistSingleFileOut(parent, null, sourceArchives);
                 if (hoistedTo != null)
                 {
                     LastOutput = hoistedTo;
@@ -912,7 +1150,12 @@ public class Processor
                 System.IO.Path.GetFileName(archive),
             };
             if (blocked.Contains(newName))
-                newName = System.IO.Path.GetFileName(onlyFile);
+            {
+                // [v4.0.10] 新名字与原包/待处理文件同名（多层嵌套时内层包与当前包同名）：
+                // 旧实现回退成内层原名（1.zip → 再下一层变 1.mp4）；改为在目标目录取唯一名（a.zip → a(2).zip），
+                // 括号段在后续命名时会被 StripPasswordBrackets 去掉，最终仍按原文件夹名/原包名定名。
+                newName = System.IO.Path.GetFileName(FileOps.UniqueTarget(parent, newName));
+            }
 
             var source = onlyFile;
             if (System.IO.Path.GetFileName(onlyFile) != newName)
@@ -929,7 +1172,7 @@ public class Processor
                     source = onlyFile;
                 }
             }
-            var error = FileOps.MoveInto(source, parent, _settings.Overwrite);
+            var error = MoveIntoPlaced(source, parent, archive);
             if (error != null) return (false, error);
             TryDeleteDir(stage);
             _log($"  · 压缩包里只有一个文件，直接改名为：{System.IO.Path.GetFileName(source)}");
@@ -948,7 +1191,7 @@ public class Processor
             if (collapsed > 0) _log($"  · 省套娃：向上合并 {collapsed} 层目录");
             if (Directory.Exists(System.IO.Path.Combine(parent, System.IO.Path.GetFileName(top))))
                 _log($"  · 目标已存在同名文件夹，合并进：{System.IO.Path.GetFileName(top)}");
-            var error = FileOps.MoveInto(top, parent, _settings.Overwrite);
+            var error = MoveIntoPlaced(top, parent, archive);
             if (error != null) return (false, error);
             TryDeleteDir(stage);
             _log($"  · 已放到：{System.IO.Path.GetFileName(top)}");
@@ -970,14 +1213,14 @@ public class Processor
                 if (collapsed > 0) _log($"  · 省套娃：向上合并 {collapsed} 层目录");
                 if (Directory.Exists(System.IO.Path.Combine(parent, System.IO.Path.GetFileName(top))))
                     _log($"  · 目标已存在同名文件夹，合并进：{System.IO.Path.GetFileName(top)}");
-                var error = FileOps.MoveInto(top, parent, _settings.Overwrite);
+                var error = MoveIntoPlaced(top, parent, archive);
                 if (error != null) return (false, error);
                 TryDeleteDir(stage);
                 _log($"  · 已放到：{System.IO.Path.GetFileName(top)}");
                 LastOutput = System.IO.Path.Combine(parent, System.IO.Path.GetFileName(top));
                 return (true, "");
             }
-            var (moved, err2) = FlattenTopInto(top, System.IO.Path.Combine(parent, container));
+            var (moved, err2) = FlattenTopInto(top, System.IO.Path.Combine(parent, container), archive);
             if (err2 != null) return (false, err2);
             TryDeleteDir(stage);
             var note2 = _settings.KeepShell ? $"，保留空壳 {System.IO.Path.GetFileName(top)}" : "";
@@ -991,7 +1234,7 @@ public class Processor
             Directory.Exists(e) && string.Equals(System.IO.Path.GetFileName(e), stem, StringComparison.OrdinalIgnoreCase)).ToList();
         if (containers2.Count > 0)
         {
-            var (moved, error) = MergeContainersInto(stage, System.IO.Path.Combine(parent, stem), containers2);
+            var (moved, error) = MergeContainersInto(stage, System.IO.Path.Combine(parent, stem), containers2, archive);
             if (error != null) return (false, error);
             var note = _settings.KeepShell ? $"，保留空壳 {System.IO.Path.GetFileName(containers2[0])}" : "";
             _log($"  · 内容已摊入：{stem}（{moved} 个文件{note}）");
@@ -1020,12 +1263,11 @@ public class Processor
     ///   · 平铺后还有多个文件：保留 a 文件夹，文件直接放在 a 下。
     /// </summary>
     private (bool placed, string detail) PlaceBottomRoot(string stage, string archiveParent, string? extractRoot,
-        string? markerRoot, string? markerName, string? customDir = null)
+        string? markerRoot, string? markerName, List<string>? sourceArchives = null, string? protectPath = null)
     {
         LastOutput = null;
         var targetRoot = "";
-        if (!string.IsNullOrEmpty(customDir)) targetRoot = customDir!;
-        else if (!string.IsNullOrEmpty(markerRoot) && Directory.Exists(markerRoot)) targetRoot = markerRoot!;
+        if (!string.IsNullOrEmpty(markerRoot) && Directory.Exists(markerRoot)) targetRoot = markerRoot!;
         else if (!string.IsNullOrEmpty(extractRoot) && Directory.Exists(extractRoot)) targetRoot = extractRoot!;
         else targetRoot = archiveParent;
         if (string.IsNullOrEmpty(targetRoot)) return (false, "找不到原拖入文件夹");
@@ -1057,7 +1299,7 @@ public class Processor
         {
             // 解压出的唯一顶层文件夹（如 v）：把内容摊入拖入文件夹 a，去掉内层 v
             var top = entries[0];
-            var (moved, error) = FlattenTopInto(top, targetRoot);
+            var (moved, error) = FlattenTopInto(top, targetRoot, protectPath);
             if (error != null) return (false, error);
             TryDeleteDir(stage);
             var note = _settings.KeepShell ? $"，保留空壳 {System.IO.Path.GetFileName(top)}" : "";
@@ -1068,7 +1310,7 @@ public class Processor
             // 单文件 / 多个顶层项：整体移到拖入文件夹 a 下
             foreach (var entry in entries)
             {
-                var error = FileOps.MoveInto(entry, targetRoot, _settings.Overwrite);
+                var error = MoveIntoPlaced(entry, targetRoot, protectPath);
                 if (error != null) return (false, error);
             }
             TryDeleteDir(stage);
@@ -1077,44 +1319,10 @@ public class Processor
                 : $"  · 解压结果已摊入：{rawName}");
         }
 
-        if (customDir != null)
-        {
-            // [第四节 新想法 3] 自定义输出目录是用户选定的最终落点：绝不外移文件、绝不删除该目录；
-            // 若平铺后只剩一个文件，按原拖入文件夹名在目录内改名，保持到底模式的命名习惯。
-            if (hadFiles)
-            {
-                var remaining = ArchiveSniff.IterFiles(targetRoot, 2).ToList();
-                if (remaining.Count == 1)
-                {
-                    var source = remaining[0];
-                    var suffix = System.IO.Path.GetExtension(source);
-                    var baseName = FileOps.StripPasswordBrackets(rawName);
-                    if (baseName.Length == 0) baseName = "解压结果";
-                    var name = suffix.Length > 0 ? baseName + suffix : baseName;
-                    if (!string.Equals(System.IO.Path.GetFileName(source), name, StringComparison.OrdinalIgnoreCase))
-                    {
-                        try
-                        {
-                            var dest = FileOps.UniqueTarget(targetRoot, name);
-                            File.Move(source, dest);
-                            _log($"  · 自定义输出：单文件按原文件夹名改名为 {System.IO.Path.GetFileName(dest)}");
-                            LastOutput = dest;
-                            return (true, "");
-                        }
-                        catch (Exception ex) { _log($"  · 单文件改名失败（保留原名）：{ex.Message}"); }
-                    }
-                    LastOutput = source;
-                    return (true, "");
-                }
-            }
-            LastOutput = targetRoot;
-            return (true, "");
-        }
-
-        if (hadFiles)
+        if (hadFiles && !_settings.KeepShell)
         {
             // 平铺后 a 里只剩一个文件 → 改名为「原文件夹名+后缀」放到上一层并删除 a（a\666.mp4 → a.mp4）
-            var hoisted = HoistSingleFileOut(targetRoot, rawName);
+            var hoisted = HoistSingleFileOut(targetRoot, rawName, sourceArchives);
             if (hoisted != null)
             {
                 LastOutput = hoisted;
@@ -1125,9 +1333,63 @@ public class Processor
         return (true, "");
     }
 
-    private string? HoistSingleFileOut(string folder, string? rootName = null)
+    /// <summary>
+    /// [v4.0.2+] 自定义输出目录专用落点：把本次解压内容统一摊入「输出目录\来源名」，
+    /// 来源名 = 单包拖入文件夹的原文件夹名，或压缩包主干名（多包文件夹按各包名）。
+    /// 即使只有一个文件也保留该容器文件夹，绝不散放到输出目录根、绝不外移删除容器。
+    /// </summary>
+    private (bool placed, string detail) PlaceIntoCustomFolder(string stage, string target, string? protectPath = null)
     {
-        var remaining = ArchiveSniff.IterFiles(folder, 2).ToList();
+        if (string.IsNullOrEmpty(target)) return (false, "找不到输出目录");
+
+        var flattened = FileOps.FlattenSameNameNesting(stage);
+        if (flattened > 0) _log($"  · 省略套娃：合并同名文件夹 {flattened} 层");
+
+        var entries = FileOps.ListEntries(stage);
+        // [v4.0.2+] 空包 / 全过滤 / 只有空文件夹时不创建目标容器：
+        // 必须在确认真的有产物后才建目录，否则输出目录会留下空的 输出目录\来源名（且绝不删用户预存在的目录）
+        if (entries.Count == 0 || !ArchiveSniff.IterFiles(stage, 1).Any())
+        {
+            TryDeleteDir(stage);
+            _log("  · 压缩包里没有文件，未生成文件夹");
+            return (true, "");
+        }
+
+        try { Directory.CreateDirectory(target); }
+        catch (Exception ex) { return (false, ex.Message); }
+
+        if (entries.Count == 1 && Directory.Exists(entries[0]))
+        {
+            // 包内唯一顶层文件夹：内容摊入 输出目录\<来源名>，不再多套一层
+            var top = entries[0];
+            var (moved, error) = FlattenTopInto(top, target, protectPath);
+            if (error != null) return (false, error);
+            TryDeleteDir(stage);
+            var note = _settings.KeepShell ? $"，保留空壳 {System.IO.Path.GetFileName(top)}" : "";
+            _log($"  · 内容已摊入：{System.IO.Path.GetFileName(target)}（{moved} 个文件{note}）");
+        }
+        else
+        {
+            var hoisted = FileOps.HoistSingleFileChildren(stage);
+            if (hoisted > 0) _log($"  · 省套娃：把 {hoisted} 个文件夹里的文件提到上层");
+            var error = DumpInto(stage, target, protectPath);
+            if (error != null) return (false, error);
+            _log($"  · 解压结果已摊入：{System.IO.Path.GetFileName(target)}");
+        }
+        LastOutput = target;
+        return (true, "");
+    }
+
+    private string? HoistSingleFileOut(string folder, string? rootName = null, List<string>? sourceArchives = null)
+    {
+        // [v4.0.2 回归修复] 删包发生在 PlaceExtracted 之后：判断「是否只剩一个产物文件」时排除
+        // 本次原包及其分卷兄弟。IterFiles 第二参数是文件数量上限，取「排除数 + 2」即可保证
+        // 过滤后结果精确区分 0 / 1 / ≥2 个产物，不会因上限过早截断而漏看用户留在文件夹里的其它文件。
+        var excluded = FullPathSet(sourceArchives);
+        var scanned = ArchiveSniff.IterFiles(folder, excluded.Count + 2).ToList();
+        var remaining = excluded.Count == 0
+            ? scanned
+            : scanned.Where(f => !excluded.Contains(FullPathKey(f) ?? f)).ToList();
         if (remaining.Count != 1) return null;
         var source = remaining[0];
         var suffix = System.IO.Path.GetExtension(source);
@@ -1141,6 +1403,13 @@ public class Processor
         {
             var destination = FileOps.UniqueTarget(System.IO.Path.GetDirectoryName(folder)!, name);
             File.Move(source, destination);
+            // 先走正常删包路径（尊重回收站设置）清理排除掉的原包/分卷，避免被下方 Directory.Delete
+            // 递归删除而绕过回收站；此处失败不报错，随后的 DeleteArchive 会重试并给出最终删除结果。
+            if (sourceArchives != null)
+                foreach (var item in sourceArchives)
+                {
+                    if (File.Exists(item)) ShellInterop.DeleteFile(item, _settings.RecycleBin);
+                }
             try
             {
                 Directory.Delete(folder, true);
@@ -1159,7 +1428,55 @@ public class Processor
         }
     }
 
-    private (int moved, string? error) MergeContainersInto(string stage, string target, List<string> folders)
+    /// <summary>
+    /// [v4.0.10] 落点移动时保护「当前正在处理的压缩包」不被解压产物覆盖：
+    /// 例如 a\1.zip 内只含一个也叫 1.zip 的内层包，自定义输出目录 == a 时旧实现会把内层包写回 a\1.zip、
+    /// 随后删原包把刚写出的新产物一并删掉（产物丢失）。同名冲突时改用唯一名（1(2).zip）。
+    /// </summary>
+    private string? MoveIntoPlaced(string entry, string targetDir, string? protectPath)
+    {
+        try
+        {
+            if (!string.IsNullOrEmpty(protectPath) && File.Exists(entry))
+            {
+                var dest = System.IO.Path.Combine(targetDir, System.IO.Path.GetFileName(entry));
+                if (SameFullPath(dest, protectPath!))
+                {
+                    Directory.CreateDirectory(targetDir);
+                    var alt = FileOps.UniqueTarget(targetDir, System.IO.Path.GetFileName(entry));
+                    File.Move(entry, alt);
+                    return null;
+                }
+            }
+        }
+        catch (Exception ex) { return ex.Message; }
+        return FileOps.MoveInto(entry, targetDir, _settings.Overwrite);
+    }
+
+    private (int moved, string? error) FlattenFilesIntoPlaced(string sourceDir, string targetDir, string? protectPath)
+    {
+        int moved = 0;
+        foreach (var item in ArchiveSniff.IterFiles(sourceDir))
+        {
+            var error = MoveIntoPlaced(item, targetDir, protectPath);
+            if (error != null) return (moved, error);
+            moved++;
+        }
+        return (moved, null);
+    }
+
+    private static bool SameFullPath(string a, string b)
+    {
+        try
+        {
+            return string.Equals(System.IO.Path.GetFullPath(a), System.IO.Path.GetFullPath(b),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception) { return false; }
+    }
+
+    private (int moved, string? error) MergeContainersInto(string stage, string target, List<string> folders,
+        string? protectPath = null)
     {
         try { Directory.CreateDirectory(target); }
         catch (Exception ex) { return (0, ex.Message); }
@@ -1167,13 +1484,13 @@ public class Processor
         int moved = 0;
         foreach (var folder in folders)
         {
-            var (count, error) = FileOps.FlattenFilesInto(folder, target);
+            var (count, error) = FlattenFilesIntoPlaced(folder, target, protectPath);
             moved += count;
             if (error != null) return (moved, error);
             FileOps.PruneEmptyDirs(folder);
             if (_settings.KeepShell && !string.Equals(System.IO.Path.GetFileName(folder), System.IO.Path.GetFileName(target), StringComparison.OrdinalIgnoreCase))
             {
-                var err = FileOps.MoveInto(folder, target, _settings.Overwrite);
+                var err = MoveIntoPlaced(folder, target, protectPath);
                 if (err != null) return (moved, err);
             }
             else
@@ -1184,23 +1501,23 @@ public class Processor
 
         foreach (var entry in FileOps.ListEntries(stage))
         {
-            var err = FileOps.MoveInto(entry, target, _settings.Overwrite);
+            var err = MoveIntoPlaced(entry, target, protectPath);
             if (err != null) return (moved, err);
         }
         TryDeleteDir(stage);
         return (moved, null);
     }
 
-    private (int moved, string? error) FlattenTopInto(string top, string target)
+    private (int moved, string? error) FlattenTopInto(string top, string target, string? protectPath = null)
     {
         try { Directory.CreateDirectory(target); }
         catch (Exception ex) { return (0, ex.Message); }
-        var (moved, error) = FileOps.FlattenFilesInto(top, target);
+        var (moved, error) = FlattenFilesIntoPlaced(top, target, protectPath);
         if (error != null) return (moved, error);
         FileOps.PruneEmptyDirs(top);
         if (_settings.KeepShell)
         {
-            var err = FileOps.MoveInto(top, target, _settings.Overwrite);
+            var err = MoveIntoPlaced(top, target, protectPath);
             if (err != null) return (moved, err);
         }
         else
@@ -1210,11 +1527,11 @@ public class Processor
         return (moved, null);
     }
 
-    private string? DumpInto(string stage, string targetDir)
+    private string? DumpInto(string stage, string targetDir, string? protectPath = null)
     {
         foreach (var entry in FileOps.ListEntries(stage))
         {
-            var error = FileOps.MoveInto(entry, targetDir, _settings.Overwrite);
+            var error = MoveIntoPlaced(entry, targetDir, protectPath);
             if (error != null) return error;
         }
         TryDeleteDir(stage);
@@ -1246,6 +1563,18 @@ public class Processor
 
     private string DeleteArchive(string archive)
     {
+        var errors = new List<string>();
+        foreach (var item in DeleteTargets(archive))
+        {
+            var error = ShellInterop.DeleteFile(item, _settings.RecycleBin);
+            if (error.Length > 0) errors.Add($"{System.IO.Path.GetFileName(item)}: {error}");
+        }
+        return string.Join("; ", errors);
+    }
+
+    /// <summary>本次需要删除的原包与分卷兄弟（去重），供删包与单文件外移时的排除判断共用。</summary>
+    private static List<string> DeleteTargets(string archive)
+    {
         var targets = new List<string> { archive };
         targets.AddRange(VolumeSiblings(archive));
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1256,14 +1585,25 @@ public class Processor
             seen.Add(item);
             unique.Add(item);
         }
+        return unique;
+    }
 
-        var errors = new List<string>();
-        foreach (var item in unique)
+    private static string? FullPathKey(string path)
+    {
+        try { return System.IO.Path.GetFullPath(path); }
+        catch (Exception) { return null; }
+    }
+
+    private static HashSet<string> FullPathSet(IEnumerable<string>? paths)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (paths == null) return set;
+        foreach (var p in paths)
         {
-            var error = ShellInterop.DeleteFile(item, _settings.RecycleBin);
-            if (error.Length > 0) errors.Add($"{System.IO.Path.GetFileName(item)}: {error}");
+            var full = FullPathKey(p);
+            if (full != null) set.Add(full);
         }
-        return string.Join("; ", errors);
+        return set;
     }
 
     private static List<string> VolumeSiblings(string archive)
@@ -1327,6 +1667,26 @@ public class Processor
         public bool Cancelled;
     }
 
+    /// <summary>
+    /// [v4.1.0] 并行碰撞阶段的「只校验密码」引擎：用 SharpCompress 打开压缩包并读第一个加密条目的一小段，
+    /// 不落盘、不真正解压（正确密码随后由 MemoryAccelExtractor.TryExtractWithPassword 走内存加速解压一次）。
+    /// </summary>
+    private sealed class PasswordVerifyEngine : IExtractEngine
+    {
+        private readonly Func<bool> _abort;
+        public PasswordVerifyEngine(Func<bool> abort) { _abort = abort; }
+        public string Name => "MemoryAccelVerify";
+        public IExtractEngine Clone() => new PasswordVerifyEngine(_abort);
+        public void Cancel() { }
+        public (bool ok, bool warning, string message) Extract(string archive, string outDir, string password)
+        {
+            if (_abort()) return (false, false, CliEngine.CancelledMarker);
+            return MemoryAccelExtractor.VerifyPassword(archive, password, _abort)
+                ? (true, false, "密码校验通过")
+                : (false, false, "密码错误");
+        }
+    }
+
     private sealed class TrialSlot
     {
         public int Index;
@@ -1353,7 +1713,8 @@ public class Processor
     /// </summary>
     private ParallelTrialOutcome TryPasswordParallel(string archive, string parent, List<string> candidates,
         bool preTriedEmpty, (bool ok, bool warning, string message)? emptyProbe,
-        double uncompressedSizeMB, List<string> reasons, ref int triedIndex)
+        double uncompressedSizeMB, List<string> reasons, ref int triedIndex,
+        Func<IExtractEngine>? trialEngineFactory = null, Func<int>? degreeProvider = null)
     {
         var outcome = new ParallelTrialOutcome();
         var window = new List<TrialSlot>(); // 按 Index 升序：已派发但尚未收集/清理的槽位
@@ -1375,7 +1736,10 @@ public class Processor
                 }
 
                 // 每轮派发前按实时内存重算并发度；仅在档位变化时写一行简短日志并限频，避免内存抖动刷屏
-                int degree = Math.Max(1, ResolveParallelDegree(uncompressedSizeMB).Degree);
+                // 并行试解阶段内存加速对本条不生效（见上方说明），固定 false；校验模式改用轻量 CPU 自适应并发。
+                int degree = Math.Max(1, degreeProvider != null
+                    ? degreeProvider()
+                    : ResolveParallelDegree(uncompressedSizeMB, false).Degree);
                 if (lastDegree != 0 && degree != lastDegree)
                 {
                     var now = DateTime.UtcNow;
@@ -1462,7 +1826,7 @@ public class Processor
                 {
                     int index = nextIndex++;
                     var slot = CreateTrialSlot(archive, parent, candidates[index], index,
-                        preTriedEmpty, emptyProbe);
+                        preTriedEmpty, emptyProbe, trialEngineFactory);
                     window.Add(slot);
                     if (slot.Thread?.IsAlive == true) running++;
                 }
@@ -1484,7 +1848,8 @@ public class Processor
 
     /// <summary>构造单个试解槽位：空密码预试结果直接复用（不占线程），否则独占 Engine 与 stage 启动线程。</summary>
     private TrialSlot CreateTrialSlot(string archive, string parent, string password, int index,
-        bool preTriedEmpty, (bool ok, bool warning, string message)? emptyProbe)
+        bool preTriedEmpty, (bool ok, bool warning, string message)? emptyProbe,
+        Func<IExtractEngine>? trialEngineFactory = null)
     {
         var slot = new TrialSlot { Index = index, Password = password };
         // 空密码预试结果复用：不占线程、不重复调用引擎，日志/顺序仍按候选位置输出
@@ -1503,7 +1868,7 @@ public class Processor
         try
         {
             // 必须按同配置构造独立实例：CliEngine._proc 共享单字段不可跨线程复用
-            engine = EngineFactory.BuildIndependent(_engine);
+            engine = trialEngineFactory != null ? trialEngineFactory() : EngineFactory.BuildIndependent(_engine);
             trialStage = FileOps.MakeStageDir(parent);
         }
         catch (Exception ex)
@@ -1619,7 +1984,8 @@ public class Processor
 
     private static void TryDeleteDir(string path)
     {
-        try { Directory.Delete(path, true); } catch (Exception) { }
+        // [v4.1.6] 用强制删除（先清只读属性），避免含只读文件的临时目录删不掉而残留
+        FileOps.DeleteTreeForce(path);
     }
 
     public static string ClassifyFailure(string? text)
