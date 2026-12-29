@@ -1,7 +1,7 @@
 {
   "id": "restoreab-reveal",
   "name": "restoreAB 合并文件还原（私有）",
-  "version": "0.1.0",
+  "version": "0.1.3",
   "author": "private-study",
   "upstream": "author-provided source: tests/restore_tool.py (permission granted 2026-12-10)",
   "license": "author permission granted for private plugin; not for public distribution",
@@ -12,7 +12,7 @@
     "unmask",
     "extract"
   ],
-  "entrypoint": "restoreab.exe",
-  "timeout_ms": 30000,
+  "entrypoint": "restoreAB.exe",
+  "timeout_ms": 600000,
   "max_size_mb": 2048
 }
