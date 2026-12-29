@@ -4,21 +4,21 @@ setlocal
 cd /d "%~dp0"
 
 rem ============================================================
-rem  自动解压软件 C# 版(v3.7.5)- 一键打包成 exe
+rem  自动解压软件 C# 版(v4.2.6)- 一键打包成 exe
 rem
-rem  产物：自动解压软件CSharp.exe（单文件，双击即用）
+rem  产物：自动解压软件CSharp.exe（单文件，无数字签名，双击即用）
 rem  用法：
 rem    打包.bat                       自包含单文件（默认，约 140MB，
 rem                                   拷到任何电脑都能跑，无需装 .NET）
-rem    打包.bat framework             依赖框架版（约几百 KB，但目标电脑
+rem    打包.bat framework             依赖框架版（约 3.7MB，但目标电脑
 rem                                   需装 .NET 8 桌面运行时）
 rem
 rem  本目录（over/）是可独立打包的最小源码集：把整个 over 文件夹拷到
 rem  任意位置，双击本 bat 即可在本目录产出 自动解压软件CSharp.exe，
 rem  不依赖上级目录或 Python 版任何文件（app_icon.ico / Kernel / slnx 都在本目录）。
-rem  注意：密码 / 过滤 / 规则（passwords.txt、filter_hashes.txt、priority_rules.txt）与
-rem  插件目录 mod/ 均不打包进本目录；打出的 exe 主程序可独立运行，如需插件功能，
-rem  把 mod 文件夹放到 exe 同目录即可（配置目录 = exe 同目录）。
+rem  本目录仅保留编译打包所需的最小源码，不含 mod/、签名证书与运行配置；
+rem  打出的 exe 无数字签名，可独立运行；如需插件或自定义配置，把 mod 与
+rem  passwords.txt / settings.json 等放到 exe 同目录即可（配置目录 = exe 同目录）。
 rem  刻意不用 delayed expansion（中文 + chcp 936 踩过坑）。
 rem ============================================================
 

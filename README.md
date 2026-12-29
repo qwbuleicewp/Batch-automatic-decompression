@@ -1,4 +1,4 @@
-# 自动批量解压（C# 版 v4.2.5）
+# 自动批量解压（C# 版 v4.2.6）
 
 Windows 批量解压小工具：把压缩包或文件夹拖进窗口，按预设密码组自动逐个尝试解压，解压到原目录并清理原包；悬浮球模式下也可直接拖到小球上。
 
@@ -21,9 +21,9 @@ Windows 批量解压小工具：把压缩包或文件夹拖进窗口，按预设
 | 脚本 | 作用 |
 | --- | --- |
 | `运行CSharp.bat` | `dotnet run` 增量编译并启动，需本机装 .NET SDK 8.0+ |
-| `打包.bat` | `dotnet publish` 发布 exe 到本目录 `自动解压软件CSharp.exe`，并自动数字签名 |
+| `打包CSharp.bat` | `dotnet publish` 发布 exe 到本目录 `自动解压软件CSharp.exe`，并自动数字签名 |
 
-- 默认出**自包含单文件**（约 140MB，目标机无需 .NET 8）；要框架依赖单文件（约 1MB，需 .NET 8 桌面运行时）：`打包.bat framework`。
+- 默认出**自包含单文件**（约 140MB，目标机无需 .NET 8）；要框架依赖单文件（约 3.55MB，需 .NET 8 桌面运行时）：`打包CSharp.bat framework`。
 - 两个 bat 均为 GBK 编码 + CRLF 换行，修改时保持该编码。
 
 ---
@@ -110,13 +110,13 @@ dotnet publish AutoUnzip/AutoUnzip.csproj -c Release -r win-x64 -p:PublishSingle
 dotnet publish AutoUnzip/AutoUnzip.csproj -c Release -r win-x64 -p:PublishSingleFile=true -p:SelfContained=true
 ```
 
-推荐直接用 `打包.bat`（自动签名）。产物在 `AutoUnzip/bin/Release/net8.0-windows/win-x64/publish/`。
+推荐直接用 `打包CSharp.bat`（自动签名）。产物在 `AutoUnzip/bin/Release/net8.0-windows/win-x64/publish/`。
 
 ### 数字签名
 
 - `签名证书/AutoUnzipCodeSigning.cer`：自签名代码签名证书公钥（发布者 `AutoUnzip Personal Code Signing`，指纹 `8CE331DD89F5E0F2D3CB8B62CA5E6983B560A57C`）。
 - `签名证书/安装签名证书.bat`：在目标电脑安装信任（当前用户即可；右键以管理员身份运行可对全机所有用户生效）。
-- `签名证书/签名.ps1`：给主程序与自有插件签名；`打包.bat` 已自动调用。无证书时自动跳过，不影响打包。
+- `签名证书/签名.ps1`：给主程序与自有插件签名；`打包CSharp.bat` 已自动调用。无证书时自动跳过，不影响打包。
 
 ---
 
@@ -129,7 +129,7 @@ AutoUnzip.Kernel/         核心类库（解压逻辑、插件协议等）
 mod/                      扩展插件目录（可选，含 .exe 与源码）
 docs/                     插件接口等文档
 签名证书/                 自签名代码签名证书与安装 / 签名脚本
-运行CSharp.bat / 打包.bat   源码启动与打包脚本
+运行CSharp.bat / 打包CSharp.bat   源码启动与打包脚本
 自动解压软件CSharp.exe     打包产物（已自动签名）
 passwords.txt / settings.json 等  用户数据（自动生成）
 Python版归档/             旧 Python 版源码与文档（历史参考）
