@@ -1,15 +1,11 @@
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
-
 namespace AutoUnzip.Kernel;
-
-/// <summary>插件清单（plugin.json）与扫描信息。</summary>
 public class PluginInfo
 {
     public string Path { get; set; } = "";
     public Dictionary<string, JsonElement> Manifest { get; set; } = new();
-
     public string Id => GetManifestString("id") ?? System.IO.Path.GetFileNameWithoutExtension(Path);
     public string Name => GetManifestString("name") ?? System.IO.Path.GetFileNameWithoutExtension(Path);
     public string EntryPoint => GetManifestString("entrypoint") ?? "adapter.py";
@@ -22,7 +18,6 @@ public class PluginInfo
             return 60000;
         }
     }
-
     public string? GetManifestString(string key)
     {
         if (Manifest.TryGetValue(key, out var el) && el.ValueKind == JsonValueKind.String)
@@ -30,15 +25,8 @@ public class PluginInfo
         return null;
     }
 }
-
-/// <summary>插件协议（stdin/stdout 单行 JSON），跨语言通用：C# 与 Python 插件都遵守。</summary>
 public static class PluginProtocol
 {
-    /// <summary>
-    /// 请求结构。主程序发给插件的 stdin（单行 UTF-8 JSON）：
-    /// {action, path, output, password, options}
-    /// 插件 stdout 回复单行 JSON：{ok, files[], output, changed, reason, log[], error}
-    /// </summary>
     public static string BuildRequest(string action, string path, string output, string password,
         Dictionary<string, object?>? options = null)
     {
@@ -52,7 +40,6 @@ public static class PluginProtocol
         };
         return JsonSerializer.Serialize(req);
     }
-
     public static Dictionary<string, JsonElement> ParseResponse(string stdout, string stderr)
     {
         try
@@ -70,19 +57,14 @@ public static class PluginProtocol
         }
     }
 }
-
-/// <summary>插件扫描器（对应 _scan_plugin_infos）。</summary>
 public static class PluginScanner
 {
     public static string ModDir(SettingsStore settings) => System.IO.Path.Combine(settings.Dir, "mod");
-
-    /// <summary>扫 mod/ 下目录(zip 或 文件夹 或 单个 .exe)，读 plugin.json，按 id 去重（目录优先）。</summary>
     public static List<PluginInfo> Scan(SettingsStore settings)
     {
         var infos = new List<PluginInfo>();
         var modDir = ModDir(settings);
         if (!Directory.Exists(modDir)) return infos;
-
         foreach (var path in Directory.EnumerateFileSystemEntries(modDir)
                      .OrderBy(p => System.IO.Path.GetFileName(p), StringComparer.OrdinalIgnoreCase))
         {
@@ -110,7 +92,6 @@ public static class PluginScanner
                 }
                 else if (System.IO.Path.GetExtension(path).Equals(".exe", StringComparison.OrdinalIgnoreCase))
                 {
-                    // 裸 exe 作为插件：生成默认清单
                     var stem = System.IO.Path.GetFileNameWithoutExtension(path);
                     manifest = new Dictionary<string, JsonElement>
                     {
@@ -129,8 +110,6 @@ public static class PluginScanner
             if (manifest != null)
                 infos.Add(new PluginInfo { Path = path, Manifest = manifest });
         }
-
-        // 按 id 去重，目录形态优先
         var unique = new Dictionary<string, PluginInfo>(StringComparer.OrdinalIgnoreCase);
         foreach (var info in infos)
         {
@@ -141,7 +120,6 @@ public static class PluginScanner
         }
         return unique.Values.OrderBy(i => System.IO.Path.GetFileName(i.Path), StringComparer.OrdinalIgnoreCase).ToList();
     }
-
     private static Dictionary<string, JsonElement> ParseManifest(string text)
     {
         var json = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(text);

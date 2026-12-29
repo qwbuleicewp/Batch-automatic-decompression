@@ -46,6 +46,8 @@ public sealed class BottomExtractor
     private string? _directSourceDir;
     private Dictionary<string, (long Size, long Ticks)>? _directBefore;
     private HashSet<string>? _directInitialDirs;
+    // [异主干配对] 已试拼验证的完整分卷组，透传给 Processor.ProcessOne
+    private List<string>? _forcedVolumeGroup;
 
     private static readonly HashSet<string> JpgExts = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -102,9 +104,10 @@ public sealed class BottomExtractor
     // ==================== 入口 ====================
 
     public FileReport Process(string path, IEnumerable<string>? batchPaths = null, string placeMode = "archive",
-        string? extractRoot = null, string? outputDir = null)
+        string? extractRoot = null, string? outputDir = null, List<string>? forcedVolumeGroup = null)
     {
         _outputDir = outputDir;
+        _forcedVolumeGroup = forcedVolumeGroup;
         // 顶层固定唯一归档容器：拖入文件夹→原文件夹名、直接拖包/多包→包主干名、输出目录==源目录→输出目录本身
         _customTargetDir = Processor.ResolveCustomTargetDir(outputDir, path, placeMode, extractRoot);
         _bottomRoot = null;
@@ -351,7 +354,7 @@ public sealed class BottomExtractor
         var before = SnapshotScopes(scopes);
         if (_abort()) { _cancelled = true; return EntryResult.Fail("已取消"); }
 
-        var report = _processor.ProcessOne(path, pool, placeMode, extractRoot, outputDir, _customTargetDir);
+        var report = _processor.ProcessOne(path, pool, placeMode, extractRoot, outputDir, _customTargetDir, _forcedVolumeGroup);
         if (_abort()) { _cancelled = true; return EntryResult.Fail("已取消"); }
         if (report.Status != "success")
         {

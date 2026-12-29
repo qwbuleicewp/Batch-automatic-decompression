@@ -1,8 +1,5 @@
 using Microsoft.Win32;
-
 namespace AutoUnzip.Kernel;
-
-/// <summary>引擎选择（Bandizip 优先，其次 7-Zip，最后内置）。</summary>
 public static class EngineFactory
 {
     public static IExtractEngine Build(SettingsStore settings)
@@ -13,20 +10,14 @@ public static class EngineFactory
         if (seven != null) return new SevenZipEngine(seven);
         return new BuiltinEngine();
     }
-
-    /// <summary>[新想法1] 按同配置构造独立引擎实例，供并行密码试解线程独占（避免共享 CliEngine._proc）。</summary>
     public static IExtractEngine BuildIndependent(IExtractEngine template) => template.Clone();
-
     public static string? FindBandizip(string custom = "")
     {
         var candidates = new List<string>();
         if (custom.Length > 0) candidates.Add(custom);
-
         var root = AppPaths.AppRoot();
         candidates.Add(System.IO.Path.Combine(root, "bandizip", "bz.exe"));
         candidates.Add(System.IO.Path.Combine(root, "bz.exe"));
-
-        // 注册表
         try
         {
             foreach (var sub in new[] { @"SOFTWARE\Bandizip", @"SOFTWARE\WOW6432Node\Bandizip" })
@@ -36,7 +27,6 @@ public static class EngineFactory
             }
             AddFromRegistry(candidates, Registry.CurrentUser, @"SOFTWARE\Bandizip",
                 new[] { "ProgramFolder", "InstallPath", "ProgramPath" });
-
             foreach (var sub in new[]
             {
                 @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
@@ -58,7 +48,6 @@ public static class EngineFactory
             }
         }
         catch (Exception) { }
-
         foreach (var env in new[] { "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "LOCALAPPDATA" })
         {
             var baseDir = Environment.GetEnvironmentVariable(env);
@@ -67,7 +56,6 @@ public static class EngineFactory
         }
         candidates.Add(System.IO.Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Bandizip", "bz.exe"));
-
         foreach (var item in candidates)
         {
             try { if (File.Exists(item)) return item; }
@@ -75,7 +63,6 @@ public static class EngineFactory
         }
         return null;
     }
-
     private static void AddFromRegistry(List<string> candidates, RegistryKey hive, string sub, string[] valueNames)
     {
         try
@@ -93,7 +80,6 @@ public static class EngineFactory
         }
         catch (Exception) { }
     }
-
     public static string? Find7z(string custom = "")
     {
         var candidates = new List<string>();
@@ -103,7 +89,6 @@ public static class EngineFactory
         candidates.Add(System.IO.Path.Combine(root, "7zip", "7za.exe"));
         candidates.Add(System.IO.Path.Combine(root, "7z.exe"));
         candidates.Add(System.IO.Path.Combine(root, "7za.exe"));
-
         foreach (var env in new[] { "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432" })
         {
             var baseDir = Environment.GetEnvironmentVariable(env);
@@ -113,7 +98,6 @@ public static class EngineFactory
                 candidates.Add(System.IO.Path.Combine(baseDir, "NanaZip", "7z.exe"));
             }
         }
-
         foreach (var item in candidates)
         {
             try

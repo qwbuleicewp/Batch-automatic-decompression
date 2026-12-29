@@ -1,12 +1,8 @@
 namespace AutoUnzip.Kernel;
-
-/// <summary>名字相似度（长名字规则，对应 names_are_similar / pick_longer_name）。</summary>
 public static class NameSimilar
 {
     public const double Threshold = 0.50;
-
     private static string Norm(string text) => (text ?? "").Trim().ToLowerInvariant();
-
     public static bool AreSimilar(string a, string b, double threshold = Threshold)
     {
         var left = Norm(a);
@@ -23,15 +19,12 @@ public static class NameSimilar
             return false;
         }
     }
-
-    /// <summary>difflib.SequenceMatcher.ratio 的等价实现（最长公共子序列比例）。</summary>
     private static double SequenceRatio(string a, string b)
     {
         if (a.Length == 0 && b.Length == 0) return 1.0;
         var matches = LongestCommonSubsequenceLength(a, b);
         return 2.0 * matches / (a.Length + b.Length);
     }
-
     private static int LongestCommonSubsequenceLength(string a, string b)
     {
         var prev = new int[b.Length + 1];
@@ -46,7 +39,6 @@ public static class NameSimilar
         }
         return prev[b.Length];
     }
-
     public static string PickLongerName(string a, string b)
     {
         var aa = a ?? "";

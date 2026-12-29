@@ -1,10 +1,7 @@
 using System.IO.Compression;
 using SharpCompress.Archives;
 using SharpCompress.Readers;
-
 namespace AutoUnzip.Kernel;
-
-/// <summary>imgzip 文件夹打包伪装结果（[v3.2.0+]）。Status = 成功 / 失败 / 跳过。</summary>
 public sealed class ImgZipReport
 {
     public string Status = "失败";
@@ -12,18 +9,6 @@ public sealed class ImgZipReport
     public string? Output;
     public bool Ok => Status == "成功";
 }
-
-/// <summary>
-/// [v3.2.0+] imgzip 文件夹打包伪装核心算法（主程序专属流程，不依赖外部压缩软件与 Python）。
-/// 规则（项目进度说明 三-一~三-四之外的 imgzip 新需求）：
-///   - 文件夹：不含压缩包、不含子文件夹；按文件名排序取第一张图片作封面，整个文件夹打包成 zip，
-///     伪装为「封面 + zip」落在同目录 &lt;文件夹名&gt;&lt;封面后缀&gt;；
-///   - 压缩包（zip/rar/7z）：按包内条目顺序取第一张可用图片作封面，伪装为「封面 + 原压缩包字节」
-///     落在同目录 &lt;压缩包主干&gt;&lt;封面后缀&gt;，原压缩包内容保持不变；
-///   - 封面内容校验（图片魔数，跳过 __MACOSX / ._ 资源叉与非图片内容）；
-///   - 产物二次校验（总大小 + 封面偏移处原压缩包起始字节）；
-///   - 成功后按选项把原文件夹 / 原压缩包移入回收站（默认开，可还原）。
-/// </summary>
 public static class ImgZipMaker
 {
     public static readonly HashSet<string> ImageExts = new(StringComparer.OrdinalIgnoreCase)
@@ -34,24 +19,18 @@ public static class ImgZipMaker
     {
         ".mp4", ".mov", ".avi", ".mkv", ".flv", ".webm", ".m4v", ".wmv", ".ts", ".m2ts", ".mpg", ".mpeg",
     };
-
-    // [v4.0.4+] settings 可选参数：非空且开启 caesium_enable 时，先用 CaesiumCLT 预压缩封面再拼接（减小伪装图片体积）
-    // [imgzip v1.3.0] 压缩包输入：封面条目上限（防止异常大条目占用内存/临时空间）
     private const long MaxCoverBytes = 128L * 1024 * 1024;
-
     public static ImgZipReport Make(string source, bool deleteSource, string tmpRoot, SettingsStore? settings = null)
     {
         if (File.Exists(source))
             return MakeFromArchive(source, deleteSource, tmpRoot, settings);
         if (!Directory.Exists(source))
             return new ImgZipReport { Status = "跳过", Detail = "请拖入含图片/视频的文件夹或图片压缩包（zip/rar/7z）" };
-
         var baseDir = Path.GetFullPath(source).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         try
         {
             if (Directory.EnumerateDirectories(baseDir).Any())
                 return new ImgZipReport { Status = "跳过", Detail = "含子文件夹，已跳过" };
-
             var files = Directory.EnumerateFiles(baseDir)
                 .OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToList();
             if (files.Any(f => FileTypes.ArchiveExts.Contains(Path.GetExtension(f)) || ArchiveSniff.HeaderIsArchive(f)))
@@ -62,15 +41,12 @@ public static class ImgZipMaker
                     return ImageExts.Contains(ext) || VideoExts.Contains(ext);
                 }))
                 return new ImgZipReport { Status = "跳过", Detail = "文件夹里没有图片或视频，已跳过" };
-
             var images = files.Where(f => ImageExts.Contains(Path.GetExtension(f))).ToList();
             if (images.Count == 0)
                 return new ImgZipReport { Status = "跳过", Detail = "未找到图片，无法取头张图片作封面，已跳过" };
-
             var cover = images[0];
             var coverExt = Path.GetExtension(cover).ToLowerInvariant();
             if (coverExt == ".jpeg") coverExt = ".jpg";
-
             Directory.CreateDirectory(tmpRoot);
             var tmp = Path.Combine(tmpRoot, "imgzip_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tmp);
@@ -78,7 +54,6 @@ public static class ImgZipMaker
             {
                 var coverCopy = Path.Combine(tmp, "cover" + coverExt);
                 File.Copy(cover, coverCopy, true);
-                // [v4.0.4+] 封面预压缩：仅当开启压缩图片且压缩结果确实更小时替换封面，否则沿用原图
                 var coverFinal = coverCopy;
                 bool coverCompressed = false;
                 if (settings != null && settings.CaesiumEnable)
@@ -92,7 +67,6 @@ public static class ImgZipMaker
                 }
                 var zipPath = Path.Combine(tmp, "payload.zip");
                 ZipFile.CreateFromDirectory(baseDir, zipPath, CompressionLevel.Optimal, includeBaseDirectory: false);
-
                 var parentDir = Path.GetDirectoryName(baseDir)!;
                 var dest = FileOps.UniqueTarget(parentDir, Path.GetFileName(baseDir) + coverExt);
                 long coverLen;
@@ -104,8 +78,6 @@ public static class ImgZipMaker
                     coverLen = cin.Length;
                     zin.CopyTo(fs);
                 }
-
-                // 二次校验：体积 = 封面 + zip，且封面偏移处能看到 ZIP 魔数
                 var expected = coverLen + new FileInfo(zipPath).Length;
                 var magic = new byte[4];
                 bool okSize = new FileInfo(dest).Length == expected;
@@ -120,7 +92,6 @@ public static class ImgZipMaker
                     try { File.Delete(dest); } catch (Exception) { }
                     return new ImgZipReport { Status = "失败", Detail = "伪装文件二次校验失败" };
                 }
-
                 string extra;
                 if (deleteSource)
                 {
@@ -128,7 +99,6 @@ public static class ImgZipMaker
                     extra = err == null ? "；原文件夹已移入回收站" : $"；原文件夹移入回收站失败（{err}）";
                 }
                 else extra = "；原文件夹已保留";
-
                 return new ImgZipReport
                 {
                     Status = "成功",
@@ -146,9 +116,6 @@ public static class ImgZipMaker
             return new ImgZipReport { Status = "失败", Detail = ex.Message };
         }
     }
-
-
-    /// <summary>[imgzip v1.3.0] 压缩包输入：取包内首张可用图片作封面，拼「封面 + 原压缩包字节」简单伪装。</summary>
     private static ImgZipReport MakeFromArchive(string archive, bool deleteSource, string tmpRoot, SettingsStore? settings)
     {
         var source = Path.GetFullPath(archive);
@@ -157,7 +124,6 @@ public static class ImgZipMaker
             var kind = ArchiveSniff.SniffKind(source);
             if (kind is not ("zip" or "rar" or "7z" or "tar"))
                 return new ImgZipReport { Status = "跳过", Detail = "不是可识别的压缩包（支持 zip/rar/7z），已跳过" };
-
             Directory.CreateDirectory(tmpRoot);
             var tmp = Path.Combine(tmpRoot, "imgzip_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tmp);
@@ -170,8 +136,6 @@ public static class ImgZipMaker
                 var coverCopy = Path.Combine(tmp, "cover" + coverExt);
                 if (!string.Equals(Path.GetFullPath(coverPath), Path.GetFullPath(coverCopy), StringComparison.OrdinalIgnoreCase))
                     File.Move(coverPath, coverCopy, true);
-
-                // 封面预压缩：与文件夹流程一致，仅当开启压缩图片且压缩结果确实更小时替换封面
                 var coverFinal = coverCopy;
                 bool coverCompressed = false;
                 if (settings != null && settings.CaesiumEnable)
@@ -183,7 +147,6 @@ public static class ImgZipMaker
                         coverCompressed = true;
                     }
                 }
-
                 var parentDir = Path.GetDirectoryName(source)!;
                 var stem = FileOps.RestoredArchiveStem(source);
                 var dest = FileOps.UniqueTarget(parentDir, stem + coverExt);
@@ -196,8 +159,6 @@ public static class ImgZipMaker
                     coverLen = cin.Length;
                     zin.CopyTo(fs);
                 }
-
-                // 二次校验：体积 = 封面 + 原压缩包，且封面偏移处就是原压缩包的起始字节
                 long archiveLen = new FileInfo(source).Length;
                 bool okSize = new FileInfo(dest).Length == coverLen + archiveLen;
                 bool okHead = okSize;
@@ -222,7 +183,6 @@ public static class ImgZipMaker
                     try { File.Delete(dest); } catch (Exception) { }
                     return new ImgZipReport { Status = "失败", Detail = "伪装文件二次校验失败" };
                 }
-
                 string extra;
                 if (deleteSource)
                 {
@@ -230,7 +190,6 @@ public static class ImgZipMaker
                     extra = err == null ? "；原压缩包已移入回收站" : $"；原压缩包移入回收站失败（{err}）";
                 }
                 else extra = "；原压缩包已保留";
-
                 return new ImgZipReport
                 {
                     Status = "成功",
@@ -248,8 +207,6 @@ public static class ImgZipMaker
             return new ImgZipReport { Status = "失败", Detail = ex.Message };
         }
     }
-
-    /// <summary>按压缩包条目顺序取第一张内容确实是图片的条目（跳过 __MACOSX 与 ._ 资源叉），解到临时目录。</summary>
     private static (string? Cover, string Name, string? Error) ExtractFirstImage(string archive, string tmp)
     {
         IArchive arc;
@@ -262,7 +219,6 @@ public static class ImgZipMaker
         {
             return (null, "", $"读取压缩包失败：{ex.Message}");
         }
-
         using (arc)
         {
             List<IArchiveEntry> entries;
@@ -270,7 +226,6 @@ public static class ImgZipMaker
             catch (Exception ex) { return (null, "", $"读取压缩包目录失败：{ex.Message}"); }
             if (arc.IsEncrypted || entries.Any(e => e.IsEncrypted))
                 return (null, "", "压缩包已加密，无法读取封面（请先解压或解除密码后再拖入）");
-
             int index = 0;
             foreach (var entry in entries)
             {
@@ -283,7 +238,6 @@ public static class ImgZipMaker
                 var ext = Path.GetExtension(leaf);
                 if (!ImageExts.Contains(ext)) continue;
                 if (entry.Size > MaxCoverBytes) continue;
-
                 index++;
                 var cand = Path.Combine(tmp, "cover_try_" + index + ext.ToLowerInvariant());
                 try
@@ -307,15 +261,12 @@ public static class ImgZipMaker
                 }
                 catch (Exception)
                 {
-                    // 单个条目读取失败（损坏/冷门算法/加密）：继续尝试下一张
                 }
                 try { if (File.Exists(cand)) File.Delete(cand); } catch (Exception) { }
             }
             return (null, "", "压缩包里没有可用图片（按扩展名未找到或内容不是图片），无法取首张图片作封面，已跳过");
         }
     }
-
-    /// <summary>按文件头魔数识别真实图片格式，返回规范扩展名；不是图片返回 null。</summary>
     private static string? DetectImageExt(string path)
     {
         try

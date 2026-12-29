@@ -1,50 +1,33 @@
 using System.Runtime.InteropServices;
-
 namespace AutoUnzip;
-
-/// <summary>剪贴板文件操作（CF_HDROP，对应 _set_clipboard_files / _get_clipboard_files）。</summary>
 public static class ClipboardFiles
 {
     private const int CF_HDROP = 15;
-
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool OpenClipboard(IntPtr hWndNewOwner);
-
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool EmptyClipboard();
-
     [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
-
     [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr GetClipboardData(uint uFormat);
-
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool CloseClipboard();
-
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern uint RegisterClipboardFormat(string lpszFormat);
-
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool IsClipboardFormatAvailable(uint format);
-
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
-
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr GlobalLock(IntPtr hMem);
-
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GlobalUnlock(IntPtr hMem);
-
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr GlobalFree(IntPtr hMem);
-
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern UIntPtr GlobalSize(IntPtr hMem);
-
     private const uint GMEM_MOVEABLE = 0x0002;
-
     [StructLayout(LayoutKind.Sequential)]
     private struct DROPFILES
     {
@@ -54,7 +37,6 @@ public static class ClipboardFiles
         public int fNC;
         public int fWide;
     }
-
     public static bool SetClipboardFiles(IEnumerable<string> paths, bool cut = false)
     {
         var list = paths.Select(p => System.IO.Path.GetFullPath(p)).ToList();
@@ -63,7 +45,6 @@ public static class ClipboardFiles
         {
             var payload = string.Join("\0", list) + "\0";
             var raw = System.Text.Encoding.Unicode.GetBytes(payload);
-
             var df = new DROPFILES { pFiles = (uint)Marshal.SizeOf<DROPFILES>(), fWide = 1 };
             int size = Marshal.SizeOf<DROPFILES>() + raw.Length;
             var hg = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)size);
@@ -76,7 +57,6 @@ public static class ClipboardFiles
                 Marshal.Copy(raw, 0, IntPtr.Add(ptr, Marshal.SizeOf<DROPFILES>()), raw.Length);
             }
             finally { GlobalUnlock(hg); }
-
             if (!OpenClipboard(IntPtr.Zero)) { GlobalFree(hg); return false; }
             try
             {
@@ -108,7 +88,6 @@ public static class ClipboardFiles
         }
         catch (Exception) { return false; }
     }
-
     public static List<string> GetClipboardFiles()
     {
         try
@@ -145,7 +124,6 @@ public static class ClipboardFiles
         }
         catch (Exception) { return new List<string>(); }
     }
-
     public static bool ClipboardIsCut()
     {
         try
@@ -167,7 +145,6 @@ public static class ClipboardFiles
         }
         catch (Exception) { return false; }
     }
-
     public static void ClearSystemClipboard()
     {
         try

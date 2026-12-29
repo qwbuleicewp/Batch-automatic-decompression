@@ -1,20 +1,7 @@
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
-
 namespace AutoUnzip.Kernel;
-
-/// <summary>
-/// [v3.7.2+] Everything 官方 SDK（Everything64.dll）直连封装。
-/// 不依赖 es.exe：本机只要有 Everything 在后台运行（IPC 窗口存在），即可按文件名查询全盘路径与大小。
-/// 
-/// DLL 以嵌入资源随程序发布，首次使用时释放到数据目录（exe 同目录，绿色便携），
-/// 再通过 NativeLibrary.SetDllImportResolver 从该绝对路径加载，兼容单文件发布。
-/// 
-/// 与 EverythingBridge 的关系：本类负责「能否连上 + 按名字查询」；EverythingBridge.EverythingIndex
-/// 负责缓存一次全盘扫描结果做存在性校准。若 DLL 缺失 / 架构不符 / Everything 未运行，
-/// IsAvailable() 返回 false，调用方回退为「只配对记录值，不更新在线状态变动」。
-/// </summary>
 public static class EverythingSdk
 {
     private const string DllName = "Everything64.dll";
@@ -23,27 +10,21 @@ public static class EverythingSdk
     private static IntPtr _lib = IntPtr.Zero;
     private static bool _initTried;
     private static bool _available;
-
-    // Everything SDK 常量
     private const int EVERYTHING_OK = 0;
     private const uint REQUEST_FULL_PATH_AND_FILE_NAME = 0x00000004;
     private const uint REQUEST_SIZE = 0x00000010;
     private const uint SORT_NAME_ASCENDING = 1;
-
     static EverythingSdk()
     {
         try { NativeLibrary.SetDllImportResolver(typeof(EverythingSdk).Assembly, Resolve); }
         catch (Exception) { /* 已注册过则忽略 */ }
     }
-
     private static IntPtr Resolve(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
     {
         if (!string.Equals(libraryName, DllName, StringComparison.OrdinalIgnoreCase)) return IntPtr.Zero;
         lock (_gate)
             return _lib;
     }
-
-    /// <summary>释放内嵌 DLL 到数据目录并加载；返回是否可用（Everything 在运行且 DB 已加载）。</summary>
     public static bool IsAvailable()
     {
         lock (_gate)
@@ -62,7 +43,6 @@ public static class EverythingSdk
                     s.CopyTo(ms);
                     bytes = ms.ToArray();
                 }
-                // 版本/大小变化才覆盖，避免每次启动写盘
                 if (!File.Exists(target) || new FileInfo(target).Length != bytes.Length)
                     File.WriteAllBytes(target, bytes);
                 _lib = NativeLibrary.Load(target);
@@ -80,11 +60,7 @@ public static class EverythingSdk
             return _available;
         }
     }
-
-    /// <summary>Release DLL 绝对路径（供诊断显示）。</summary>
     public static string LoadedPath => _loadedPath ?? "";
-
-    /// <summary>按文件名（全字匹配）查询完整路径；Everything 不可用/超时返回空列表。</summary>
     public static List<string> QueryByName(string fileName, int maxResults = 200)
     {
         var result = new List<string>();
@@ -113,8 +89,6 @@ public static class EverythingSdk
         }
         return result;
     }
-
-    /// <summary>一次全盘扫描（搜索 "*"）建立在线路径索引；上限防止超大盘失控。</summary>
     public static EverythingBridge.EverythingIndex? BuildIndex(int maxResults = 3_000_000)
     {
         if (!IsAvailable()) return null;
@@ -143,9 +117,6 @@ public static class EverythingSdk
         }
         return index.Count > 0 ? index : null;
     }
-
-    // ---- P/Invoke（通过 DllImportResolver 指向释放的绝对路径）----
-
     [DllImport(DllName, CharSet = CharSet.Unicode)]
     private static extern void Everything_SetSearchW(string searchString);
     [DllImport(DllName)]
@@ -174,7 +145,6 @@ public static class EverythingSdk
     private static extern uint Everything_GetMajorVersion();
     [DllImport(DllName)]
     private static extern uint Everything_GetLastError();
-
     private static void SetSearch(string s) => Everything_SetSearchW(s);
     private static void Reset() => Everything_Reset();
     private static void SetMatchWholeWord(bool b) => Everything_SetMatchWholeWord(b);

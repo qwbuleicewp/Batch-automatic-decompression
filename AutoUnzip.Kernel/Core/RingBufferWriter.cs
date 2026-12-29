@@ -1,10 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.ExceptionServices;
 using System.Threading.Channels;
-
 namespace AutoUnzip.Kernel;
-
-/// <summary>一次环形缓冲解压的运行时统计（日志/诊断用）。</summary>
 public sealed record RingBufferStats(
     int BlockCount,
     int BlockSize,
@@ -12,29 +9,13 @@ public sealed record RingBufferStats(
     int BlockWrites,
     int FileCount,
     long ElapsedMs);
-
-/// <summary>
-/// [新想法 2] 固定大小环形缓冲写入器：解压线程（单生产者）只把解码字节写入预分配内存块，
-/// 独立落盘线程（单消费者）按序把块写入 stage 目录，块用完即归还，缓冲区满时生产者背压等待。
-///
-/// 线程边界：
-///  · 生产者：调用 WriteEntryAsync 的解压线程；不直接碰磁盘文件，只写内存块 + 计算 CRC32。
-///  · 消费者：构造时启动的后台 Task；串行写文件，保证条目内顺序、条目间完整。
-///  · 有界 Channel（容量 = 块数）+ 空闲块池（块数个 byte[]）+ SemaphoreSlim 背压。
-///  · 任一侧异常或 _abort() 为真 → 取消 Channel、两侧立即退出，异常向上传播。
-/// </summary>
 public sealed class RingBufferWriter : IDisposable
 {
     public const int DefaultBlockCount = 6;
     public const int DefaultBlockSize = 1024 * 1024; // 1 MiB
-
-    /// <summary>成功启用次数（诊断/验证用）。</summary>
     public static long SuccessCount;
-    /// <summary>回退次数（诊断/验证用）。</summary>
     public static long FallbackCount;
-    /// <summary>最近一次成功统计。</summary>
     public static RingBufferStats? LastStats;
-
     private sealed class Block
     {
         public byte[] Data = Array.Empty<byte>();
@@ -42,7 +23,6 @@ public sealed class RingBufferWriter : IDisposable
         public int EntryId;
         public bool EndOfEntry;
     }
-
     private readonly string _outDir;
     private readonly int _blockCount;
     private readonly int _blockSize;
@@ -56,7 +36,6 @@ public sealed class RingBufferWriter : IDisposable
     private readonly Timer? _abortTimer;
     private readonly Task _consumer;
     private readonly System.Diagnostics.Stopwatch _sw = System.Diagnostics.Stopwatch.StartNew();
-
     private int _nextEntryId;
     private long _totalBytes;
     private int _blockWrites;
@@ -64,10 +43,7 @@ public sealed class RingBufferWriter : IDisposable
     private volatile ExceptionDispatchInfo? _consumerError;
     private volatile bool _completed;
     private bool _disposed;
-
-    /// <summary>消费者线程捕获的异常（区分「磁盘写入失败」与「用户中断」）。</summary>
     public Exception? ConsumerError => _consumerError?.SourceException;
-
     public RingBufferWriter(string outDir, int blockCount = DefaultBlockCount,
         int blockSize = DefaultBlockSize, Func<bool>? abort = null,
         Func<string, Exception?>? injectWriteError = null)
@@ -80,7 +56,6 @@ public sealed class RingBufferWriter : IDisposable
         _freeSlots = new SemaphoreSlim(_blockCount, _blockCount);
         for (int i = 0; i < _blockCount; i++)
             _freeBuffers.Enqueue(new byte[_blockSize]);
-
         _channel = Channel.CreateBounded<Block>(new BoundedChannelOptions(_blockCount)
         {
             SingleReader = true,
@@ -88,10 +63,8 @@ public sealed class RingBufferWriter : IDisposable
             FullMode = BoundedChannelFullMode.Wait,
             AllowSynchronousContinuations = false,
         });
-
         if (_abort != null)
         {
-            // 轮询 _abort()：暂停/终止时即使生产者正阻塞在满通道上也能立刻唤醒退出
             _abortTimer = new Timer(_ =>
             {
                 try { if (_abort()) _cts.Cancel(); } catch (Exception) { }
@@ -99,23 +72,14 @@ public sealed class RingBufferWriter : IDisposable
         }
         _consumer = Task.Run(ConsumeLoopAsync);
     }
-
-    /// <summary>注册一个条目及其相对路径（实际文件名由消费者在落盘时解析）。</summary>
     public int RegisterEntry(string relativeName)
     {
         var id = Interlocked.Increment(ref _nextEntryId);
         _entries[id] = relativeName;
         return id;
     }
-
-    /// <summary>校验相对路径是否可安全落在 outDir 内（供预检调用）。</summary>
     public static string? ResolveSafeDestination(string outDir, string relativeName) =>
         FileOps.SafePathUnder(outDir, relativeName);
-
-    /// <summary>
-    /// 生产者：把单个条目的解码流分块写入环形缓冲；同时计算字节数与 CRC32。
-    /// 返回 (解压字节数, CRC32)；末尾总发送一个 EndOfEntry 块，保证消费者关闭该文件。
-    /// </summary>
     public async Task<(long bytes, uint crc32)> WriteEntryAsync(int entryId, Stream source, CancellationToken ct)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _cts.Token);
@@ -151,7 +115,6 @@ public sealed class RingBufferWriter : IDisposable
                 current = null; // 已移交消费者
             }
             CheckAbort(token);
-            // 末尾块：携带最后不足一块的数据（可能 Length=0），通知消费者结束当前文件
             current ??= await RentBufferAsync(token).ConfigureAwait(false);
             await _channel.Writer.WriteAsync(new Block
             {
@@ -169,7 +132,6 @@ public sealed class RingBufferWriter : IDisposable
         }
         catch (OperationCanceledException) when (_consumerError != null)
         {
-            // 消费者已因落盘异常取消通道：把真实异常抛给上层，避免误判为「用户中断」
             _consumerError.Throw();
             throw;
         }
@@ -182,7 +144,6 @@ public sealed class RingBufferWriter : IDisposable
             }
         }
     }
-
     private async Task<byte[]> RentBufferAsync(CancellationToken token)
     {
         await _freeSlots.WaitAsync(token).ConfigureAwait(false);
@@ -190,8 +151,6 @@ public sealed class RingBufferWriter : IDisposable
         _freeSlots.Release();
         throw new InvalidOperationException("环形缓冲空闲块池状态异常");
     }
-
-    /// <summary>结束写入并等待落盘线程全部完成；消费者异常在此处重新抛出。</summary>
     public async Task<RingBufferStats> CompleteAsync(CancellationToken ct)
     {
         _channel.Writer.TryComplete();
@@ -215,13 +174,11 @@ public sealed class RingBufferWriter : IDisposable
         Interlocked.Increment(ref SuccessCount);
         return stats;
     }
-
     private void CheckAbort(CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         if (_abort != null && _abort()) throw new OperationCanceledException();
     }
-
     private async Task ConsumeLoopAsync()
     {
         FileStream? currentFile = null;
@@ -289,7 +246,6 @@ public sealed class RingBufferWriter : IDisposable
             }
         }
     }
-
     private string ResolveDestination(int entryId)
     {
         var name = _entries.TryGetValue(entryId, out var n) ? n : "";
@@ -298,7 +254,6 @@ public sealed class RingBufferWriter : IDisposable
             throw new InvalidDataException($"压缩包内存在非法路径，已拦截：{name}");
         return path;
     }
-
     public void Dispose()
     {
         if (_disposed) return;
@@ -311,13 +266,10 @@ public sealed class RingBufferWriter : IDisposable
         _cts.Dispose();
     }
 }
-
-/// <summary>标准 IEEE CRC32 查表（用于内存加速路径逐条目校验解码结果）。</summary>
 internal static class Crc32Table
 {
     public const uint Initial = 0xFFFFFFFFu;
     private static readonly uint[] Table = Build();
-
     private static uint[] Build()
     {
         var table = new uint[256];
@@ -330,13 +282,11 @@ internal static class Crc32Table
         }
         return table;
     }
-
     public static uint Update(uint crc, byte[] data, int length)
     {
         for (int i = 0; i < length; i++)
             crc = Table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
         return crc;
     }
-
     public static uint Finalize(uint crc) => crc ^ Initial;
 }

@@ -385,6 +385,17 @@ public static class ArchiveSniff
                 groupHasArchiveHeader[key] = false;
         }
 
+        // [异主干配对] 按 (位宽, 编号) 索引，用于识别「孤立卷存在编号互补的异主干伙伴」
+        var byWidthNum = new Dictionary<(int width, int num), List<(string stem, string path)>>();
+        foreach (var name in allFiles)
+        {
+            var i0 = VolumeDetect.SplitVolumeInfo(name);
+            if (i0 == null || !int.TryParse(i0.Value.number, out var n0)) continue;
+            var k0 = (i0.Value.number.Length, n0);
+            if (!byWidthNum.TryGetValue(k0, out var l0)) byWidthNum[k0] = l0 = new List<(string, string)>();
+            l0.Add((i0.Value.stem, name));
+        }
+
         foreach (var name in allFiles.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
         {
             var ext = System.IO.Path.GetExtension(name).ToLowerInvariant();
@@ -402,12 +413,42 @@ public static class ArchiveSniff
                     bool isVolume = stemCounts.GetValueOrDefault(key) >= 2 &&
                                     groupHasArchiveHeader.GetValueOrDefault(key);
                     if (isVolume) { found.Add(name); continue; }
+                    // 仅当同批（拖入文件夹内）存在编号互补、位宽相同、主干不同的伙伴时才收录孤立编号卷，
+                    // 避免把 photo.2024.jpg 等普通文件误收进队列；最终是否配对仍由试拼验证决定。
+                    if (HasCrossStemComplement(name, info.Value, byWidthNum)) { found.Add(name); continue; }
                 }
                 if (includeOthers) found.Add(name);
             }
             if (found.Count >= limit) return found;
         }
         return found;
+    }
+
+    /// <summary>孤立编号卷是否有编号从 1 连续、位宽相同、主干不同的同批伙伴（且首卷像压缩包）。</summary>
+    private static bool HasCrossStemComplement(string name, (string stem, string number, string tail) info,
+        Dictionary<(int width, int num), List<(string stem, string path)>> byWidthNum)
+    {
+        if (!int.TryParse(info.number, out var num) || num < 1 || num > CrossStemVolumeResolver.MaxGroupVolumes)
+            return false;
+        var width = info.number.Length;
+        foreach (var (key, list) in byWidthNum)
+        {
+            var (w, n) = key;
+            if (w != width || n == num || n > CrossStemVolumeResolver.MaxGroupVolumes) continue;
+            if (Math.Min(num, n) != 1) continue;
+            // 候选链要求 1..max 每个编号都在同批出现，且存在与首卷主干不同的伙伴
+            bool continuous = true;
+            for (int k = 1; k <= Math.Max(num, n); k++)
+                if (!byWidthNum.ContainsKey((width, k))) { continuous = false; break; }
+            if (!continuous) continue;
+            foreach (var item in list)
+            {
+                if (string.Equals(item.stem, info.stem, StringComparison.OrdinalIgnoreCase)) continue;
+                var leadPath = n == 1 ? item.path : name;
+                if (HeaderIsArchive(leadPath) || PrefixStripLocator.Inspect(leadPath).Matched) return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>同一组分卷只保留编号最小的那一卷。</summary>

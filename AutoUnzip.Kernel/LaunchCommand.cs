@@ -1,17 +1,12 @@
 using System.IO;
 using System.Text;
-
 namespace AutoUnzip.Kernel;
-
-/// <summary>[v4.2.0] 启动/单实例转发命令：主队列（Q）或插件队列（W）。</summary>
 public sealed class LaunchCommand
 {
     public string Mode { get; set; } = "queue";   // queue / plugin
     public string Plugin { get; set; } = "";      // 插件 id 或显示名
     public List<string> Paths { get; set; } = new();
     public bool IsPlugin => string.Equals(Mode, "plugin", StringComparison.OrdinalIgnoreCase);
-
-    /// <summary>解析命令行：支持 --queue、--plugin-queue &lt;插件&gt; 与直接传入的文件/文件夹路径。</summary>
     public static LaunchCommand ParseArgs(IEnumerable<string>? args)
     {
         var cmd = new LaunchCommand();
@@ -33,15 +28,9 @@ public sealed class LaunchCommand
         return cmd;
     }
 }
-
-/// <summary>
-/// [v4.2.0] 单实例命令队列（临时目录 spool 文件）：右键菜单多选会为每个选中项各启动一次进程，
-/// 后续实例把命令写成原子 .req 文件，由已运行主窗口轮询合并后一次性入队，避免丢路径/互相取消展开。
-/// </summary>
 public static class LaunchCommandQueue
 {
     public static string Dir => System.IO.Path.Combine(System.IO.Path.GetTempPath(), "AutoUnzip_launch_queue");
-
     public static bool Enqueue(LaunchCommand cmd)
     {
         try
@@ -59,7 +48,6 @@ public static class LaunchCommandQueue
         }
         catch (Exception) { return false; }
     }
-
     public static List<LaunchCommand> Drain()
     {
         var result = new List<LaunchCommand>();

@@ -119,7 +119,8 @@ public class Processor
     }
 
     public FileReport ProcessOne(string path, IEnumerable<string>? batchPaths = null, string placeMode = "archive",
-        string? extractRoot = null, string? outputDir = null, string? customTargetDir = null)
+        string? extractRoot = null, string? outputDir = null, string? customTargetDir = null,
+        List<string>? forcedVolumeGroup = null)
     {
         _lastTried = new List<string>();
         _lastMatched = "";
@@ -128,11 +129,11 @@ public class Processor
         LastUsedMemoryAccel = false;
         if (Aborted) return CancelledReport(path);
         // [v3.0.0+] 移除坏包结果 txt 生成：失败信息只在队列/日志显示，不再在包旁写「包名结果.txt」
-        return ProcessOneImpl(path, batchPaths, placeMode, extractRoot, outputDir, customTargetDir);
+        return ProcessOneImpl(path, batchPaths, placeMode, extractRoot, outputDir, customTargetDir, forcedVolumeGroup);
     }
 
     private FileReport ProcessOneImpl(string path, IEnumerable<string>? batchPaths, string placeMode,
-        string? extractRoot, string? outputDir, string? customTargetDir)
+        string? extractRoot, string? outputDir, string? customTargetDir, List<string>? forcedVolumeGroup = null)
     {
         try
         {
@@ -152,8 +153,10 @@ public class Processor
             var size = ArchiveSniff.HumanSize(new FileInfo(path).Length);
             _log($"■ {System.IO.Path.GetFileName(path)}  ({size})");
 
-            // 1) 先找分卷组证据
-            var group = VolumeDetect.FindVolumeGroup(path, batchPaths);
+            // 1) 先找分卷组证据（异主干试拼已验证的组显式透传，避免退回按同 stem 过滤而漏组）
+            var group = forcedVolumeGroup != null && forcedVolumeGroup.Count > 0
+                ? forcedVolumeGroup
+                : VolumeDetect.FindVolumeGroup(path, batchPaths);
             if (group.Count > 0)
             {
                 var first = group[0];
@@ -355,14 +358,34 @@ public class Processor
             _log($"  · 强转模式：内容为 {headKind}（非压缩格式），加后缀碰撞不适用，跳过");
             return new FileReport(path, "skipped", $"不是压缩包（内容为 {headKind}）");
         }
-        foreach (var ext in FileTypes.StrongSuffixes)
+        // [v4.2.6] 只复制一次源文件到无后缀临时副本，后续每个后缀仅 File.Move 改名复用，避免大文件重复复制。
+        var parent = System.IO.Path.GetDirectoryName(path) ?? "";
+        var baseCopy = System.IO.Path.Combine(parent, $".__auto_unzip_suffix_{Guid.NewGuid():N}");
+        try
         {
-            if (Aborted) return CancelledReport(path);
-            var report = TrySuffixCollision(path, path, ext, placeMode, extractRoot, outputDir, customTargetDir);
-            if (report.Status == "success") return report;
+            try
+            {
+                File.Copy(path, baseCopy, overwrite: false);
+            }
+            catch (Exception ex)
+            {
+                _log($"  ! 复制源文件用于加后缀碰撞失败：{ex.Message}");
+                return new FileReport(path, "failed", $"复制源文件失败：{ex.Message}");
+            }
+            foreach (var ext in FileTypes.StrongSuffixes)
+            {
+                if (Aborted) return CancelledReport(path);
+                var report = TrySuffixCollision(path, path, baseCopy, ext, placeMode, extractRoot, outputDir, customTargetDir);
+                if (report.Status == "success") return report;
+            }
+            _log("  · 强转模式：结构定位与加后缀碰撞（.zip/.rar/.7z）均未命中，跳过");
+            return new FileReport(path, "skipped", "不是压缩包（结构定位与加后缀碰撞均未命中）");
         }
-        _log("  · 强转模式：结构定位与加后缀碰撞（.zip/.rar/.7z）均未命中，跳过");
-        return new FileReport(path, "skipped", "不是压缩包（结构定位与加后缀碰撞均未命中）");
+        finally
+        {
+            // [v4.2.6] 兜底：无论成功/失败/取消/异常，若无后缀临时副本仍存在则清理，避免泄漏。
+            if (File.Exists(baseCopy)) TryDeleteFile(baseCopy);
+        }
     }
 
     /// <summary>
@@ -459,20 +482,21 @@ public class Processor
     }
 
     /// <summary>
-    /// [v4.2.3] 加后缀碰撞：把 source 完整复制成临时副本并追加候选后缀（.zip/.rar/.7z），
-    /// 交给现有 ExtractAndFinish 逐一尝试。原文件全程只读；成功按设置清理原文件，失败只删副本。
+    /// [v4.2.6] 加后缀碰撞：接收已复制好的无后缀 baseCopy，用 File.Move 追加候选后缀（.zip/.rar/.7z）
+    /// 复用同一份副本，交给现有 ExtractAndFinish 逐一尝试。原文件全程只读；成功按设置清理原文件，
+    /// 失败/异常把副本移回无后缀状态供下一轮复用（由外层 finally 兜底清理）。
     /// </summary>
-    private FileReport TrySuffixCollision(string source, string display, string ext, string placeMode,
+    private FileReport TrySuffixCollision(string source, string display, string baseCopy, string ext, string placeMode,
         string? extractRoot, string? outputDir, string? customTargetDir)
     {
-        var parent = System.IO.Path.GetDirectoryName(source) ?? "";
-        var copy = System.IO.Path.Combine(parent, $".__auto_unzip_suffix_{Guid.NewGuid():N}{ext}");
+        // [v4.2.6] 同目录纯改名追加后缀（零 IO 复制），baseCopy 已被 ProcessStrong 提前复制好。
+        var copy = baseCopy + ext;
         try
         {
             var displayName = System.IO.Path.GetFileName(display);
             var stem = FileOps.RestoredArchiveStem(display);
             if (stem.Length == 0) stem = FileOps.StripPasswordBrackets(System.IO.Path.GetFileNameWithoutExtension(display));
-            File.Copy(source, copy, overwrite: false);
+            File.Move(baseCopy, copy);
             var (ok, warning, detail) = ExtractAndFinish(copy, placeMode, displayName, displayName, stem,
                 extractRoot, outputDir, out var statusLabel, customTargetDir, new[] { source });
             if (Aborted)
@@ -482,7 +506,8 @@ public class Processor
             }
             if (!ok)
             {
-                TryDeleteFile(copy);
+                // [v4.2.6] 失败回滚：把带后缀副本移回无后缀 baseCopy，供下一轮后缀复用；move 失败也不删源文件、最多泄漏临时副本。
+                try { File.Move(copy, baseCopy); } catch (Exception) { }
                 _log($"  · 加后缀 {ext} 解压未成功：{detail}");
                 return new FileReport(display, "failed", detail) { StatusLabel = statusLabel };
             }
@@ -505,7 +530,13 @@ public class Processor
         }
         catch (Exception ex)
         {
-            TryDeleteFile(copy);
+            // [v4.2.6] 异常回滚：副本移回 baseCopy 交给外层 finally 兜底；移回失败则直接删副本，避免泄漏。
+            try
+            {
+                if (File.Exists(copy) && !File.Exists(baseCopy)) File.Move(copy, baseCopy);
+                else TryDeleteFile(copy);
+            }
+            catch (Exception) { }
             return new FileReport(display, "failed", $"{ex.GetType().Name}: {ex.Message}");
         }
     }

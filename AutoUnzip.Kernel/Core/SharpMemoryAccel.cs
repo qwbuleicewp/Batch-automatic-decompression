@@ -1,19 +1,10 @@
 using System.IO.Compression;
 using SharpCompress.Archives;
 using SharpCompress.Readers;
-
 namespace AutoUnzip.Kernel;
-
-/// <summary>
-/// [v4.1.0] 内存加速扩展路径：用 SharpCompress 解码 7Z / RAR / 加密 ZIP / 分卷（ZIP·TAR·7Z·RAR），
-/// 解码字节同样经 RingBufferWriter（6×1MB 环形缓冲 + 独立落盘线程）写入 stage。
-/// 未加密包在密码试解前直接走这里；加密包先由 Processor 并行碰撞密码（只做校验），命中后再走这里正式解压。
-/// 无法解码（冷门算法/损坏/不支持）时返回 NotApplicable/Failed，由调用方回退原外部引擎流程。
-/// </summary>
 internal static class SharpMemoryAccel
 {
     public static bool IsSupportedKind(string kind) => kind is "zip" or "rar" or "7z" or "tar";
-
     private static string Label(string kind) => kind switch
     {
         "zip" => "ZIP",
@@ -22,13 +13,11 @@ internal static class SharpMemoryAccel
         "tar" => "TAR",
         _ => kind.ToUpperInvariant(),
     };
-
     private static string LabelOf(string archive)
     {
         try { return Label(ArchiveSniff.SniffKind(archive)); }
         catch (Exception) { return "压缩包"; }
     }
-
     private static List<FileInfo>? ResolveParts(string archive)
     {
         try
@@ -45,14 +34,12 @@ internal static class SharpMemoryAccel
         }
         catch (Exception) { return null; }
     }
-
     private static ReaderOptions Options(string? password)
     {
         var opts = new ReaderOptions { LeaveStreamOpen = false };
         if (!string.IsNullOrEmpty(password)) opts.Password = password;
         return opts;
     }
-
     private static bool LooksPasswordRelated(Exception ex)
     {
         if (ex is SharpCompress.Common.CryptographicException) return true;
@@ -66,15 +53,12 @@ internal static class SharpMemoryAccel
         }
         return false;
     }
-
     private static MemoryAccelResult NeedsPassword(string archive)
     {
         var label = LabelOf(archive);
         return new MemoryAccelResult(MemoryAccelOutcome.NeedsPassword,
             $"检测到加密 {label}，先并行碰撞密码，命中后走内存加速");
     }
-
-    /// <summary>无密码尝试：未加密直接内存加速解压；加密返回 NeedsPassword；不支持/损坏返回 NotApplicable 回退。</summary>
     public static MemoryAccelResult TryExtractNoPassword(string archive, string stage, SettingsStore settings,
         Func<bool> abort, Action<string> log)
     {
@@ -82,7 +66,6 @@ internal static class SharpMemoryAccel
         if (abort()) return new MemoryAccelResult(MemoryAccelOutcome.Cancelled, "已中断（暂停）");
         var parts = ResolveParts(archive);
         if (parts == null) return MemoryAccelExtractor.Skip("分卷不完整或文件不存在");
-
         IArchive arc;
         try
         {
@@ -96,7 +79,6 @@ internal static class SharpMemoryAccel
         {
             return MemoryAccelExtractor.Skip("内置解码器无法打开（" + ex.Message + "）");
         }
-
         using (arc)
         {
             List<IArchiveEntry> entries;
@@ -112,8 +94,6 @@ internal static class SharpMemoryAccel
             {
                 return MemoryAccelExtractor.Skip("读取目录失败（" + ex.Message + "）");
             }
-            // [v4.2.0 修订] IsEncrypted / IsDirectory 对损坏包可能惰性枚举再抛异常（如伪造 RAR 头触发
-            // SharpCompress 内部 LINQ First 空序列异常），此处必须与读目录一样兜底回退，不能让异常穿透。
             bool encrypted;
             try
             {
@@ -128,8 +108,6 @@ internal static class SharpMemoryAccel
             return ExtractCore(arc, entries, archive, stage, abort, log, "NoPassword");
         }
     }
-
-    /// <summary>密码命中后的内存加速正式解压。</summary>
     public static MemoryAccelResult TryExtractWithPassword(string archive, string stage, string password,
         SettingsStore settings, Func<bool> abort, Action<string> log)
     {
@@ -137,7 +115,6 @@ internal static class SharpMemoryAccel
         if (abort()) return new MemoryAccelResult(MemoryAccelOutcome.Cancelled, "已中断（暂停）");
         var parts = ResolveParts(archive);
         if (parts == null) return MemoryAccelExtractor.Skip("分卷不完整或文件不存在");
-
         IArchive arc;
         try
         {
@@ -147,7 +124,6 @@ internal static class SharpMemoryAccel
         {
             return MemoryAccelExtractor.Skip("内置解码器打开失败（" + ex.Message + "）");
         }
-
         using (arc)
         {
             List<IArchiveEntry> entries;
@@ -162,11 +138,6 @@ internal static class SharpMemoryAccel
             return ExtractCore(arc, entries, archive, stage, abort, log, "WithPassword");
         }
     }
-
-    /// <summary>
-    /// 并行碰撞阶段的密码校验：只打开压缩包并读第一个加密文件的一小段触发解密校验，不落盘。
-    /// 返回 false 表示密码不对或该包无法用内置解码器处理（调用方最终可回退外部引擎）。
-    /// </summary>
     public static bool VerifyPassword(string archive, string password, Func<bool> abort)
     {
         if (abort()) return false;
@@ -179,7 +150,8 @@ internal static class SharpMemoryAccel
             IArchiveEntry? target;
             if (arc.IsSolid)
             {
-                target = entries.FirstOrDefault(e => !e.IsDirectory && e.Size > 0)
+                target = entries.FirstOrDefault(e => !e.IsDirectory && e.IsEncrypted && e.Size > 0)
+                    ?? entries.FirstOrDefault(e => !e.IsDirectory && e.Size > 0)
                     ?? entries.FirstOrDefault(e => !e.IsDirectory);
             }
             else
@@ -196,7 +168,6 @@ internal static class SharpMemoryAccel
             int read = s.Read(buf, 0, buf.Length);
             if (read == 0 && target.Size > 0)
             {
-                // 个别流首次 Read 可能返回 0，再试一次
                 read = s.Read(buf, 0, buf.Length);
             }
             return target.Size <= 0 || read > 0;
@@ -206,9 +177,7 @@ internal static class SharpMemoryAccel
             return false;
         }
     }
-
     private static string EntryName(string? key) => (key ?? "").Trim();
-
     private static MemoryAccelResult ExtractCore(IArchive arc, List<IArchiveEntry> entries, string archive,
         string stage, Func<bool> abort, Action<string> log, string modeTag)
     {
@@ -242,14 +211,12 @@ internal static class SharpMemoryAccel
         }
         if (files.Count == 0)
             return MemoryAccelExtractor.Skip("空包/无文件");
-
         var admission = MemoryAccelExtractor.EvaluateAdmission(total);
         if (!admission.Allowed)
             return MemoryAccelExtractor.SkipMemoryGate(admission.Reason, total,
                 admission.AvailableBytes, admission.ThresholdBytes);
         var avail = admission.AvailableBytes;
         var threshold = admission.ThresholdBytes;
-
         var kind = arc.Type.ToString();
         var label = kind switch
         {
@@ -264,7 +231,6 @@ internal static class SharpMemoryAccel
         var blockSize = RingBufferWriter.DefaultBlockSize;
         log($"  · 内存加速：{label} 解码，解压后约 {MemoryAccelExtractor.Mb(total)} MB ≤ 可用内存 80%" +
             $"（可用 {MemoryAccelExtractor.Mb(avail)} MB），环形缓冲 {blocks} × {MemoryAccelExtractor.Mb(blockSize)} MB");
-
         try
         {
             foreach (var d in dirs)
@@ -272,18 +238,10 @@ internal static class SharpMemoryAccel
                 var safe = FileOps.SafePathUnder(stage, d);
                 if (safe != null) Directory.CreateDirectory(safe);
             }
-            // [v4.2.5] 顺序流式读取（ExtractAllEntries）：实体包（如加密 7Z）会被 SharpCompress 视为一个整体压缩块，
-            // 旧实现逐条目 OpenEntryStream 每条目都从块头重新解码到本条目开头（O(n²)），文件一多就慢到「卡死」。
-            // 改用前向 Reader 顺序解一次，边解边写环形缓冲；条目仍按预检计划核对路径/长度/CRC。
-            var plan = new Dictionary<string, Queue<(long Size, uint Crc)>>(StringComparer.Ordinal);
-            foreach (var (entry, name) in files)
+            var plan = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var (_, name) in files)
             {
-                if (!plan.TryGetValue(name, out var q))
-                {
-                    q = new Queue<(long, uint)>();
-                    plan[name] = q;
-                }
-                q.Enqueue((entry.Size, unchecked((uint)entry.Crc)));
+                plan[name] = plan.TryGetValue(name, out var n) ? n + 1 : 1;
             }
             using var writer = new RingBufferWriter(stage, blocks, blockSize, abort, null);
             using var reader = arc.ExtractAllEntries();
@@ -295,16 +253,16 @@ internal static class SharpMemoryAccel
                 var raw = EntryName(re.Key);
                 if (raw.Length == 0) continue;
                 if (re.IsDirectory || raw.EndsWith('/') || raw.EndsWith('\\')) continue;
-                if (!plan.TryGetValue(raw, out var queue) || queue.Count == 0)
+                if (!plan.TryGetValue(raw, out var remain) || remain <= 0)
                     throw new InvalidDataException($"解压条目与目录预检不一致：{raw}");
-                var expected = queue.Dequeue();
+                plan[raw] = remain - 1;
                 var id = writer.RegisterEntry(raw);
                 using var src = reader.OpenEntryStream();
                 var (bytes, crc32) = writer.WriteEntryAsync(id, src, CancellationToken.None)
                     .GetAwaiter().GetResult();
-                if (expected.Size >= 0 && bytes != expected.Size)
+                if (re.Size >= 0 && bytes != re.Size)
                     throw new InvalidDataException($"条目长度校验失败：{raw}");
-                if (expected.Crc != 0 && expected.Crc != crc32)
+                if (re.Crc != 0 && unchecked((uint)re.Crc) != crc32)
                     throw new InvalidDataException($"条目 CRC 校验失败：{raw}");
                 processed++;
             }

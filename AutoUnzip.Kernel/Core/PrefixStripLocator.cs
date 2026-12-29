@@ -1,9 +1,6 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
-
 namespace AutoUnzip.Kernel;
-
-/// <summary>[v4.2.0] 只读前缀定位结果：真正压缩包起始偏移 L、压缩包类型与校验说明。</summary>
 public sealed class PrefixStripResult
 {
     public bool Matched;
@@ -15,22 +12,9 @@ public sealed class PrefixStripResult
     public string PrefixKind = "";    // 前缀完整文件类型（jpg / png / pdf / mp4 / mkv / avi / flv / ts ...）
     public bool IsEncrypted;          // ZIP 加密标志（本地头/中央目录 general purpose bit 0）
     public bool Ok => Matched;
-
     public static PrefixStripResult NoMatch(string reason) =>
         new() { Matched = false, Reason = reason };
 }
-
-/// <summary>
-/// [v4.2.0] 只读定位器：从字节流中找出真正压缩包（ZIP / 7z / RAR）的起始位置 L。
-///   - 原文件全程只读、零改写；不把整个文件读进内存。
-///   - L=0：普通压缩包（后缀错了/丢了）；L&gt;0：copy /b 类简单前缀伪装。
-///   - 校验：ZIP EOCD + 中央目录 + 本地文件头；7z StartHeader CRC + NextHeader 范围/CRC；
-///     RAR 主头类型 + 头部 CRC；L&gt;0 时额外要求前缀是完整媒体/图片/PDF 文件，避免误剥普通文件里内嵌的压缩包字节。
-///   - [v4.2.4] 取消前缀 1MB 上限：真实视频（几百 MB）后拼接压缩包也能识别。
-///     前缀校验改为只读头部/尾部样本；ZIP 仍由 EOCD 计算 L（O(1MB)），
-///     7z/RAR 拼接在常见视频容器后时用「容器边界推算」直接得到 L（MP4/MOV 逐盒遍历、MKV/WebM EBML 长度、
-///     AVI/WAV RIFF 长度、FLV 标签遍历、PNG 块遍历、BMP 头长度），不再全文扫描。
-/// </summary>
 public static class PrefixStripLocator
 {
     public const long MaxPrefixBytes = 1L << 40;     // 前缀实际上限（1TB，仅防异常偏移）
@@ -40,7 +24,6 @@ public static class PrefixStripLocator
     private const int PrefixTailBytes = 16 * 1024;   // 前缀校验：尾部样本
     private const long SmallPrefixFullRead = 1024 * 1024;
     private const long MaxNextHeaderCrcBytes = 64L * 1024 * 1024;
-
     private static readonly byte[] ZipLocalSig = { 0x50, 0x4B, 0x03, 0x04 };
     private static readonly byte[] ZipCentralSig = { 0x50, 0x4B, 0x01, 0x02 };
     private static readonly byte[] ZipEocdSig = { 0x50, 0x4B, 0x05, 0x06 };
@@ -49,12 +32,15 @@ public static class PrefixStripLocator
     private static readonly byte[] Rar5Sig = { 0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00 };
     private static readonly byte[] PngSig = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
     private static readonly byte[] PngIend = { 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82 };
-
-    // [v4.2.4] Inspect 在到底模式单个文件会被调用多次（Expand / ProcessFile / Processor / Sniff），
-    // 缓存按 (路径, 长度, 修改时间) 校验，文件变化后自动失效。
-    private static readonly ConcurrentDictionary<string, (long Len, long Ticks, PrefixStripResult Res)> Cache =
+    private sealed class CacheEntry
+    {
+        public long Len;
+        public long Ticks;
+        public int Fingerprint;       // 头 64B + 尾 16B 的 CRC32，0 表示无法采样
+        public PrefixStripResult Res = null!;
+    }
+    private static readonly ConcurrentDictionary<string, CacheEntry> Cache =
         new(StringComparer.OrdinalIgnoreCase);
-
     public static PrefixStripResult Inspect(string path)
     {
         try
@@ -74,24 +60,47 @@ public static class PrefixStripLocator
                 fileLen = 0;
                 ticks = 0;
             }
-            if (fileLen > 0 && Cache.TryGetValue(path, out var cached)
-                && cached.Len == fileLen && cached.Ticks == ticks)
-                return cached.Res;
-
-            var res = InspectCore(path, fileLen);
             if (fileLen > 0)
             {
+                int fingerprint = ComputeFingerprint(path, fileLen);
+                if (Cache.TryGetValue(path, out var cached)
+                    && cached.Len == fileLen && cached.Ticks == ticks && cached.Fingerprint == fingerprint)
+                    return cached.Res;
+                var res = InspectCore(path, fileLen);
                 if (Cache.Count > 512) Cache.Clear();
-                Cache[path] = (fileLen, ticks, res);
+                Cache[path] = new CacheEntry { Len = fileLen, Ticks = ticks, Fingerprint = fingerprint, Res = res };
+                return res;
             }
-            return res;
+            return InspectCore(path, fileLen);
         }
         catch (Exception ex)
         {
             return PrefixStripResult.NoMatch("定位异常：" + ex.Message);
         }
     }
-
+    private static int ComputeFingerprint(string path, long fileLen)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var hasher = new Crc32Hasher();
+            int headLen = (int)Math.Min(64, fileLen);
+            var head = new byte[headLen];
+            if (headLen > 0 && ReadAt(fs, 0, head))
+                hasher.Append(head.AsSpan());
+            if (fileLen > 64)
+            {
+                var tail = new byte[16];
+                if (ReadAt(fs, fileLen - 16, tail))
+                    hasher.Append(tail.AsSpan());
+            }
+            return unchecked((int)hasher.Finish());
+        }
+        catch (Exception)
+        {
+            return 0;
+        }
+    }
     private static PrefixStripResult InspectCore(string path, long fileLen)
     {
         if (fileLen == 0)
@@ -107,7 +116,6 @@ public static class PrefixStripLocator
             }
         }
         if (fileLen < 22) return PrefixStripResult.NoMatch("文件过短");
-
         var candidates = new List<PrefixStripResult>();
         try
         {
@@ -127,7 +135,6 @@ public static class PrefixStripLocator
             if (rar.Matched) candidates.Add(rar);
         }
         catch (Exception) { }
-        // [v4.2.4] 7z/RAR 签名不在头 64KB（视频前缀很大）时：按媒体容器边界推算压缩包起点，再严格校验
         if (candidates.Count == 0)
         {
             try
@@ -137,15 +144,12 @@ public static class PrefixStripLocator
             }
             catch (Exception) { }
         }
-
         if (candidates.Count == 0) return PrefixStripResult.NoMatch("未找到通过校验的 ZIP / 7z / RAR 结构");
         return candidates
             .OrderBy(c => c.Offset)
             .ThenByDescending(c => c.Confidence)
             .First();
     }
-
-    /// <summary>把 source 的 [offset:] 流式复制到 dest（1MB 缓冲，大文件不整读入内存）；原文件只读。</summary>
     public static bool WriteBody(string source, long offset, string dest, Func<bool>? abort, out string error)
     {
         error = "";
@@ -178,9 +182,6 @@ public static class PrefixStripLocator
             return false;
         }
     }
-
-    // ==================== ZIP ====================
-
     private static PrefixStripResult TryZip(string path, long fileLen)
     {
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
@@ -188,7 +189,6 @@ public static class PrefixStripLocator
         long tailStart = fileLen - tailLen;
         var tail = new byte[tailLen];
         if (!ReadAt(fs, tailStart, tail)) return PrefixStripResult.NoMatch("读取 ZIP 尾部失败");
-
         for (int idx = tailLen - 22; idx >= 0; idx--)
         {
             if (tail[idx] != ZipEocdSig[0] || tail[idx + 1] != ZipEocdSig[1]
@@ -206,12 +206,10 @@ public static class PrefixStripLocator
             if (diskNo != 0 || cdDisk != 0 || entriesDisk != totalEntries) continue;
             if (totalEntries == 0 || cdSize == 0) continue;
             if (totalEntries == 0xFFFF || cdSize == 0xFFFFFFFF || cdOff == 0xFFFFFFFF) continue; // ZIP64 不在此处理
-
             long cdStart = eocdPos - cdSize;
             if (cdStart < 0) continue;
             long L = cdStart - cdOff;
             if (L < 0 || L > MaxPrefixBytes) continue;
-
             var sig = new byte[4];
             if (!ReadAt(fs, cdStart, sig) || !sig.AsSpan().SequenceEqual(ZipCentralSig)) continue;
             var cd = new byte[46];
@@ -221,7 +219,6 @@ public static class PrefixStripLocator
             int commentLenCd = BinaryPrimitives.ReadUInt16LittleEndian(cd.AsSpan(32, 2));
             uint localOff = BinaryPrimitives.ReadUInt32LittleEndian(cd.AsSpan(42, 4));
             if (cdStart + 46L + nameLen + extraLen + commentLenCd > eocdPos) continue;
-
             long actualLocal = L + localOff;
             if (!ReadAt(fs, actualLocal, sig) || !sig.AsSpan().SequenceEqual(ZipLocalSig)) continue;
             bool encrypted = false;
@@ -234,7 +231,6 @@ public static class PrefixStripLocator
                     encrypted = (flags2[0] & 0x01) != 0;
             }
             catch (Exception) { }
-
             string prefixKind = "";
             if (L > 0 && !ValidatePrefix(fs, L, out prefixKind)) continue;
             string prefixNote = L > 0 ? $"前缀=完整 {prefixKind}；" : "无前缀；";
@@ -252,16 +248,12 @@ public static class PrefixStripLocator
         }
         return PrefixStripResult.NoMatch("ZIP 结构校验失败");
     }
-
-    // ==================== 7z ====================
-
     private static PrefixStripResult Try7z(string path, long fileLen)
     {
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         int headLen = (int)Math.Min(fileLen, HeadScanBytes);
         var head = new byte[headLen];
         if (!ReadAt(fs, 0, head)) return PrefixStripResult.NoMatch("读取 7z 头部失败");
-
         for (int pos = 0; pos + SevenZipSig.Length <= headLen; pos++)
         {
             if (!head.AsSpan(pos, SevenZipSig.Length).SequenceEqual(SevenZipSig)) continue;
@@ -269,7 +261,6 @@ public static class PrefixStripLocator
         }
         return PrefixStripResult.NoMatch("7z 结构校验失败");
     }
-
     private static bool TryBuild7z(FileStream fs, string path, long fileLen, long L, out PrefixStripResult result)
     {
         result = null!;
@@ -283,9 +274,7 @@ public static class PrefixStripLocator
         uint nextCrc = BinaryPrimitives.ReadUInt32LittleEndian(sh.AsSpan(28, 4));
         bool isVolume = VolumeDetect.SplitVolumeInfo(path) != null;
         if (nextSize == 0) return false;
-        // 分卷首卷的 NextHeader 在后续卷里，偏移可以大于本卷长度；单文件必须落在本文件内
         if (!isVolume && nextOff > (ulong)fileLen) return false;
-
         long nextStart;
         bool nextInFile;
         try
@@ -294,7 +283,6 @@ public static class PrefixStripLocator
             nextInFile = nextStart >= 0 && nextStart <= fileLen && nextSize <= (ulong)(fileLen - nextStart);
         }
         catch (Exception) { return false; }
-
         double confidence;
         string nextNote;
         if (nextInFile)
@@ -309,12 +297,10 @@ public static class PrefixStripLocator
         }
         else if (isVolume)
         {
-            // 分卷首卷：NextHeader 可能落在后续卷里，本卷只校验 StartHeader CRC
             nextNote = "分卷首卷（NextHeader 在后续卷）";
             confidence = L == 0 ? 0.95 : 0.88;
         }
         else return false;
-
         string prefixKind = "";
         if (L > 0 && !ValidatePrefix(fs, L, out prefixKind)) return false;
         string prefixNote = L > 0 ? $"前缀=完整 {prefixKind}；" : "无前缀；";
@@ -330,17 +316,12 @@ public static class PrefixStripLocator
         };
         return true;
     }
-
-    // ==================== RAR ====================
-
     private static PrefixStripResult TryRar(string path, long fileLen)
     {
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         int headLen = (int)Math.Min(fileLen, HeadScanBytes);
         var head = new byte[headLen];
         if (!ReadAt(fs, 0, head)) return PrefixStripResult.NoMatch("读取 RAR 头部失败");
-
-        // 收集所有 RAR4 / RAR5 签名位置，按偏移从小到大验证
         var spots = new List<(int pos, bool rar5)>();
         for (int pos = 0; pos < headLen; pos++)
         {
@@ -358,7 +339,6 @@ public static class PrefixStripLocator
         }
         return PrefixStripResult.NoMatch("RAR 结构校验失败");
     }
-
     private static bool TryBuildRar(FileStream fs, long fileLen, long L, bool rar5, out PrefixStripResult result)
     {
         result = null!;
@@ -380,7 +360,6 @@ public static class PrefixStripLocator
         };
         return true;
     }
-
     private static bool ValidateRar4(FileStream fs, long L, long fileLen, out string note)
     {
         note = "";
@@ -399,7 +378,6 @@ public static class PrefixStripLocator
         note = "主头类型+头部 CRC16 通过";
         return true;
     }
-
     private static bool ValidateRar5(FileStream fs, long L, long fileLen, out string note)
     {
         note = "";
@@ -414,11 +392,8 @@ public static class PrefixStripLocator
         long dataStart = sizeFieldStart + sizeFieldLen;
         long end = dataStart + (long)headSize;
         if (end > fileLen) return false;
-        // Header type 紧跟 Header size
         if (!TryReadVint(fs, dataStart, fileLen, out ulong headType, out _)) return false;
         if (headType != 1) return false; // 1 = 主归档头
-
-        // CRC32 覆盖范围按规范从 Header size 字段起，但不同实现/版本对 size 是否含自身有差异，两种都试
         bool crcOk = false;
         if (headSize <= 1024 * 1024)
         {
@@ -440,7 +415,6 @@ public static class PrefixStripLocator
         note = "主归档头类型+头部 CRC32 通过";
         return true;
     }
-
     private static bool TryReadVint(FileStream fs, long offset, long fileLen, out ulong value, out int length)
     {
         value = 0;
@@ -457,19 +431,11 @@ public static class PrefixStripLocator
         }
         return false;
     }
-
-    // ==================== [v4.2.4] 媒体容器边界推算（7z/RAR 拼接在视频尾部） ====================
-
-    /// <summary>
-    /// 逐盒/逐块推算常见媒体容器的自然结尾，若结尾之后紧跟着合法的 7z / RAR 容器则返回定位结果。
-    /// 只做 O(盒数) 次小读取，不随文件体积线性扫描，避免对普通大视频造成读盘负担。
-    /// </summary>
     private static PrefixStripResult? TryContainerEndArchive(string path, long fileLen)
     {
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         var head = new byte[(int)Math.Min(fileLen, 64)];
         if (!ReadAt(fs, 0, head)) return null;
-
         long end = -1;
         try
         {
@@ -488,7 +454,6 @@ public static class PrefixStripLocator
         }
         catch (Exception) { end = -1; }
         if (end <= 0 || end >= fileLen) return null;
-
         var sig = new byte[8];
         if (!ReadAt(fs, end, sig)) return null;
         bool rar5 = sig.AsSpan(0, Rar5Sig.Length).SequenceEqual(Rar5Sig);
@@ -503,18 +468,14 @@ public static class PrefixStripLocator
         }
         return null;
     }
-
     private static bool LooksLikeMp4(byte[] head) =>
         head.Length >= 12 && head[4] == (byte)'f' && head[5] == (byte)'t' &&
         head[6] == (byte)'y' && head[7] == (byte)'p';
-
     private static bool LooksLikeRiff(byte[] head) =>
         head.Length >= 12 && head[0] == (byte)'R' && head[1] == (byte)'I' &&
         head[2] == (byte)'F' && head[3] == (byte)'F' &&
         ((head[8] == (byte)'A' && head[9] == (byte)'V' && head[10] == (byte)'I' && head[11] == (byte)' ')
          || (head[8] == (byte)'W' && head[9] == (byte)'A' && head[10] == (byte)'V' && head[11] == (byte)'E'));
-
-    /// <summary>MP4/MOV：从 0 顺序遍历顶层 box，最后一个合法 box 的结尾即视频文件末尾。</summary>
     private static long WalkMp4Boxes(FileStream fs, long fileLen)
     {
         long pos = 0;
@@ -541,18 +502,14 @@ public static class PrefixStripLocator
         }
         return pos;
     }
-
-    /// <summary>MKV/WebM：读 EBML 头 + Segment 长度，Segment 结束处即边界（长度未知时返回 -1）。</summary>
     private static long WalkMkv(FileStream fs, long fileLen)
     {
         long pos = 0;
         var buf = new byte[16];
-        // EBML 头元素
         if (!ReadAt(fs, pos, buf.AsSpan(0, 12))) return -1;
         if (!(buf[0] == 0x1A && buf[1] == 0x45 && buf[2] == 0xDF && buf[3] == 0xA3)) return -1;
         if (!TryParseEbmlSize(buf, 4, out ulong ebmlSize, out int ebmlLen, out bool ebmlUnknown) || ebmlUnknown) return -1;
         pos = 4 + ebmlLen + (long)ebmlSize;
-        // Segment 元素
         if (pos + 12 > fileLen) return -1;
         if (!ReadAt(fs, pos, buf.AsSpan(0, 12))) return -1;
         if (!(buf[0] == 0x18 && buf[1] == 0x53 && buf[2] == 0x80 && buf[3] == 0x67)) return -1;
@@ -561,7 +518,6 @@ public static class PrefixStripLocator
         long end = pos + 4 + segLen + (long)segSize;
         return end <= fileLen ? end : -1;
     }
-
     private static bool TryParseEbmlSize(byte[] buf, int off, out ulong value, out int length, out bool unknown)
     {
         value = 0;
@@ -586,7 +542,6 @@ public static class PrefixStripLocator
         value = v;
         return true;
     }
-
     private static long WalkRiff(FileStream fs)
     {
         var hdr = new byte[8];
@@ -594,7 +549,6 @@ public static class PrefixStripLocator
         long riffSize = BinaryPrimitives.ReadUInt32LittleEndian(hdr.AsSpan(4, 4));
         return riffSize + 8;
     }
-
     private static long WalkFlv(FileStream fs, long fileLen)
     {
         var hdr = new byte[13];
@@ -614,7 +568,6 @@ public static class PrefixStripLocator
         }
         return pos < fileLen ? pos : -1;
     }
-
     private static long WalkPng(FileStream fs, long fileLen)
     {
         long pos = 8;
@@ -631,13 +584,6 @@ public static class PrefixStripLocator
         }
         return pos < fileLen ? pos : -1;
     }
-
-    // ==================== 前缀合理性校验 ====================
-
-    /// <summary>
-    /// [v4.2.4] 前缀完整性校验：不再整段读入内存，只读头部 64KB + 尾部 16KB 样本
-    /// （MP4 在 1MB 内的小前缀仍全文找 moov，大前缀以 ftyp 盒为准，避免对大视频全量读）。
-    /// </summary>
     private static bool ValidatePrefix(FileStream fs, long L, out string prefixKind)
     {
         prefixKind = "";
@@ -649,8 +595,6 @@ public static class PrefixStripLocator
         int tailLen = (int)Math.Min(L, PrefixTailBytes);
         var tail = new byte[tailLen];
         if (!ReadAt(fs, L - tailLen, tail)) return false;
-
-        // JPEG：SOI 开头 + EOI 收尾（部分封面文件 EOI 后还有少量尾随字节，允许最后 4KB 内出现 FFD9）
         if (headLen >= 4 && head[0] == 0xFF && head[1] == 0xD8)
         {
             bool eoi = tail[^2] == 0xFF && tail[^1] == 0xD9;
@@ -662,7 +606,6 @@ public static class PrefixStripLocator
             }
             if (eoi) { prefixKind = "jpg"; return true; }
         }
-        // PNG：签名 + IEND 收尾
         if (headLen >= PngSig.Length && tailLen >= PngIend.Length
             && head.AsSpan(0, PngSig.Length).SequenceEqual(PngSig)
             && tail.AsSpan(tail.Length - PngIend.Length).SequenceEqual(PngIend))
@@ -670,13 +613,11 @@ public static class PrefixStripLocator
             prefixKind = "png";
             return true;
         }
-        // PDF：%PDF- 开头 + 尾部含 %%EOF
         if (StartsWithAscii(head, "%PDF-") && ContainsAscii(tail, "%%EOF", Math.Max(0, tail.Length - 4096)))
         {
             prefixKind = "pdf";
             return true;
         }
-        // MP4 / MOV：ftyp 盒开头；1MB 内小前缀仍要求前缀内出现 moov 盒，大视频前缀以 ftyp 盒为准
         if (Mp4HeadKind(head, out var ftypKind))
         {
             bool hasMoov = ContainsAscii(head, "moov", 0) || ContainsAscii(tail, "moov", 0);
@@ -692,72 +633,61 @@ public static class PrefixStripLocator
                 return true;
             }
         }
-        // GIF：GIF87a/GIF89a 开头 + 0x3B 收尾
         if (headLen >= 7 && (StartsWithAscii(head, "GIF87a") || StartsWithAscii(head, "GIF89a"))
             && tail[^1] == 0x3B)
         {
             prefixKind = "gif";
             return true;
         }
-        // WEBP：RIFF....WEBP 且 RIFF 长度 + 8 == L
         if (headLen >= 12 && StartsWithAscii(head, "RIFF") && AsciiAt(head, 8, "WEBP")
             && BinaryPrimitives.ReadUInt32LittleEndian(head.AsSpan(4, 4)) + 8L == L)
         {
             prefixKind = "webp";
             return true;
         }
-        // BMP：BM 开头且文件头声明大小 == L
         if (headLen >= 6 && head[0] == (byte)'B' && head[1] == (byte)'M'
             && BinaryPrimitives.ReadUInt32LittleEndian(head.AsSpan(2, 4)) == L)
         {
             prefixKind = "bmp";
             return true;
         }
-        // AVI / WAV：RIFF 长度 + 8 == L
         if (headLen >= 12 && StartsWithAscii(head, "RIFF")
             && BinaryPrimitives.ReadUInt32LittleEndian(head.AsSpan(4, 4)) + 8L == L)
         {
             if (AsciiAt(head, 8, "AVI ")) { prefixKind = "avi"; return true; }
             if (AsciiAt(head, 8, "WAVE")) { prefixKind = "wav"; return true; }
         }
-        // MKV / WebM：EBML 头
         if (headLen >= 4 && head[0] == 0x1A && head[1] == 0x45 && head[2] == 0xDF && head[3] == 0xA3)
         {
             prefixKind = ContainsAscii(head, "webm", 0) ? "webm" : "mkv";
             return true;
         }
-        // FLV
         if (headLen >= 4 && head[0] == (byte)'F' && head[1] == (byte)'L' && head[2] == (byte)'V' && head[3] == 0x01)
         {
             prefixKind = "flv";
             return true;
         }
-        // ASF / WMV
         if (headLen >= 8 && head[0] == 0x30 && head[1] == 0x26 && head[2] == 0xB2 && head[3] == 0x75
             && head[4] == 0x8E && head[5] == 0x66 && head[6] == 0xCF && head[7] == 0x11)
         {
             prefixKind = "wmv";
             return true;
         }
-        // MPEG-TS：连续 3 个 188 字节同步字节 0x47
         if (headLen >= 188 * 3 && head[0] == 0x47 && head[188] == 0x47 && head[376] == 0x47)
         {
             prefixKind = "ts";
             return true;
         }
-        // MPEG-PS
         if (headLen >= 4 && head[0] == 0x00 && head[1] == 0x00 && head[2] == 0x01 && head[3] == 0xBA)
         {
             prefixKind = "mpg";
             return true;
         }
-        // RealMedia
         if (headLen >= 4 && StartsWithAscii(head, ".RMF"))
         {
             prefixKind = "rm";
             return true;
         }
-        // 音频：FLAC / OGG / MP3
         if (headLen >= 4 && StartsWithAscii(head, "fLaC")) { prefixKind = "flac"; return true; }
         if (headLen >= 4 && StartsWithAscii(head, "OggS")) { prefixKind = "ogg"; return true; }
         if (headLen >= 3 && (StartsWithAscii(head, "ID3") || (head[0] == 0xFF && (head[1] & 0xE0) == 0xE0)))
@@ -767,7 +697,6 @@ public static class PrefixStripLocator
         }
         return false;
     }
-
     private static bool Mp4HeadKind(byte[] head, out string kind)
     {
         kind = "";
@@ -777,7 +706,6 @@ public static class PrefixStripLocator
         kind = head[8] == (byte)'q' && head[9] == (byte)'t' ? "mov" : "mp4";
         return true;
     }
-
     private static bool StartsWithAscii(byte[] data, string ascii)
     {
         if (data.Length < ascii.Length) return false;
@@ -785,7 +713,6 @@ public static class PrefixStripLocator
             if (data[i] != (byte)ascii[i]) return false;
         return true;
     }
-
     private static bool AsciiAt(byte[] data, int offset, string ascii)
     {
         if (offset < 0 || offset + ascii.Length > data.Length) return false;
@@ -793,7 +720,6 @@ public static class PrefixStripLocator
             if (data[offset + i] != (byte)ascii[i]) return false;
         return true;
     }
-
     private static bool ContainsAscii(byte[] data, string ascii, int start)
     {
         if (ascii.Length == 0) return true;
@@ -807,12 +733,8 @@ public static class PrefixStripLocator
         }
         return false;
     }
-
-    // ==================== 底层读取 ====================
-
     private static bool ReadAt(FileStream fs, long offset, byte[] buffer) =>
         ReadAt(fs, offset, buffer.AsSpan());
-
     private static bool ReadAt(FileStream fs, long offset, Span<byte> buffer)
     {
         try
@@ -830,7 +752,6 @@ public static class PrefixStripLocator
         }
         catch (Exception) { return false; }
     }
-
     private static uint Crc32File(FileStream fs, long offset, long count)
     {
         var hasher = new Crc32Hasher();

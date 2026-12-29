@@ -1,30 +1,18 @@
 using System.Diagnostics;
 using System.IO;
-
 namespace AutoUnzip;
-
-/// <summary>
-/// [v3.1.0+] bil 插件页「手机缓存」按钮支撑（三-三 待补齐 ⑤）。
-/// 移植 Python 版三段式：设备管理器预检 → 盘符形态按层找缓存目录 → MTP 形态递归找并打开。
-/// PowerShell 脚本与 Python 版逐字一致（已实测过的方案），仅在 C# 侧换壳执行。
-/// </summary>
 internal static class PhoneBil
 {
-    // B 站缓存目录（国内 / 国际 bilibili），rel 用于盘符形态，packages 用于 MTP 形态
     private static readonly (string rel, string[] packages)[] Variants =
     {
         (@"Android/data/tv.danmaku.bili/download", new[] { "tv.danmaku.bili" }),
         (@"Android/data/com.bilbil.app.in/download", new[] { "com.bilbil.app.in", "com.bilibili.app.in" }),
     };
-
-    // 手机被电脑识别时常套一层存储名（xx手机/内部存储/Android/data/...）
     private static readonly string[] StorageLayers =
     {
         "", "内部存储", "内部存储空间", "手机存储", "Internal storage",
         "Internal shared storage", "Phone storage", "sdcard",
     };
-
-    // 设备管理器预检：确实有手机 / 便携设备 / 可移动盘才继续（系统自带 PowerShell，无第三方依赖）
     private const string ListDevicesScript = @"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'SilentlyContinue'
@@ -40,8 +28,6 @@ try {
     }
 } catch {}
 ";
-
-    // MTP 形态：Shell COM 递归找选定包名下的 download 目录并打开资源管理器窗口
     private const string FindMtpCacheScript = @"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ErrorActionPreference = 'SilentlyContinue'
@@ -77,7 +63,6 @@ if ($null -ne $thisPc) {
 }
 Write-Output 'NOTFOUND'
 ";
-
     private static string RunPs(string script, int timeoutMs)
     {
         try
@@ -106,8 +91,6 @@ Write-Output 'NOTFOUND'
             return "";
         }
     }
-
-    /// <summary>设备预检：返回检测到的手机 / 便携设备 / 可移动盘描述（空列表 = 没插设备）。</summary>
     public static List<string> DevicesPresent()
     {
         var lines = RunPs(ListDevicesScript, 15_000).Split('\n');
@@ -122,8 +105,6 @@ Write-Output 'NOTFOUND'
         }
         return result;
     }
-
-    /// <summary>盘符形态：每个盘符 × 存储层 × B 站版本找缓存目录，找到返回路径。</summary>
     public static string? FindDriveCachePath()
     {
         foreach (var letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
@@ -145,8 +126,6 @@ Write-Output 'NOTFOUND'
         }
         return null;
     }
-
-    /// <summary>MTP 形态：递归找缓存目录并打开资源管理器窗口，返回显示名；失败返回 null。</summary>
     public static string? OpenMtpCache()
     {
         var output = RunPs(FindMtpCacheScript, 45_000);

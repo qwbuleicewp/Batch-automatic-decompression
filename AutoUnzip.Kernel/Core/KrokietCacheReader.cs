@@ -3,37 +3,19 @@ using System.IO;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
-
 namespace AutoUnzip.Kernel;
-
-/// <summary>[v3.7.0+] Krokiet / Czkawka 重复文件缓存单条（全哈希缓存，非 prehash）。</summary>
 public sealed class KrokietCacheEntry
 {
     public string Path { get; set; } = "";
     public long ModifiedDate { get; set; }
     public long Size { get; set; }
-    /// <summary>Blake3 64 位小写十六进制。</summary>
     public string Hash { get; set; } = "";
 }
-
-/// <summary>
-/// [v3.7.0+] Krokiet / Czkawka 缓存读取器：<c>cache_duplicates_Blake3_120.bin</c>（优先）与
-/// <c>cache_duplicates_Blake3_120.json</c>（回退）。不读取 prehash 缓存（<c>*prehash*</c>）。
-/// <para>
-/// .bin 格式（bincode varint，本机 12049 条实测逐字节吻合）：
-/// <c>Vec&lt;DuplicateEntry&gt;</c> 长度 varint → 每条 = <c>path</c>(varint 字节数 + UTF-8) +
-/// <c>modified_date</c>(varint Unix 秒) + <c>size</c>(varint) + <c>hash</c>(varint 长度 + ASCII 64 位 hex)；
-/// 整个列表按 path 字符串升序（BTreeMap 顺序）。
-/// varint：首字节 &lt;251 直接用；251 + u16 小端；252 + u32 小端；253 + u64 小端。
-/// </para>
-/// </summary>
 public static class KrokietCacheReader
 {
     public const string CacheDirEnv = "CZKAWKA_CACHE_PATH";
     public const string DuplicatePrefix = "cache_duplicates_Blake3_";
     public const int CurrentDuplicateVersion = 120;
-
-    /// <summary>Krokiet/Czkawka 默认缓存目录（%LOCALAPPDATA%\Qarmin\Czkawka\cache，可用环境变量覆盖）。</summary>
     public static string DefaultCacheDir()
     {
         var env = Environment.GetEnvironmentVariable(CacheDirEnv);
@@ -41,11 +23,6 @@ public static class KrokietCacheReader
         var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         return System.IO.Path.Combine(local, "Qarmin", "Czkawka", "cache");
     }
-
-    /// <summary>
-    /// 查找全哈希重复缓存文件（不含 prehash）。优先 <c>cache_duplicates_Blake3_120.bin</c>，
-    /// 其次 <c>_120.json</c>，再次其它版本 .bin / .json（版本号大的优先）。
-    /// </summary>
     public static string? FindFullHashCache(string? dir = null)
     {
         dir ??= DefaultCacheDir();
@@ -65,7 +42,6 @@ public static class KrokietCacheReader
                     : "";
                 int version = 0;
                 if (!int.TryParse(suffix, out version)) version = suffix.Length > 0 ? 0 : -1;
-                // 120 版本优先；同版本 .bin 优先（Krokiet 本身也是先读 .bin 再回退 .json）
                 int rank = version == CurrentDuplicateVersion ? 0 : 1;
                 int kindRank = ext == ".bin" ? 0 : 1;
                 candidates.Add((rank == 0 ? -1000 + kindRank : -version * 2 + kindRank, 0, file));
@@ -78,7 +54,6 @@ public static class KrokietCacheReader
         if (candidates.Count == 0) return null;
         return candidates.OrderBy(c => c.version).ThenBy(c => c.path, StringComparer.OrdinalIgnoreCase).First().path;
     }
-
     public static List<KrokietCacheEntry> Read(string file)
     {
         try
@@ -98,9 +73,6 @@ public static class KrokietCacheReader
             return new List<KrokietCacheEntry>();
         }
     }
-
-    // ---- .bin 读取 ----
-
     public static List<KrokietCacheEntry> ParseBin(byte[] data)
     {
         var list = new List<KrokietCacheEntry>();
@@ -124,7 +96,6 @@ public static class KrokietCacheReader
         }
         return list;
     }
-
     private static ulong ReadVarInt(byte[] data, ref int pos)
     {
         if (pos >= data.Length) throw new InvalidDataException("Krokiet 缓存数据提前结束");
@@ -153,12 +124,8 @@ public static class KrokietCacheReader
         }
         throw new InvalidDataException("Krokiet 缓存 varint 标记非法");
     }
-
-    // ---- .bin 写出（与 Krokiet 兼容，供解压记录 .bin 使用） ----
-
     public static byte[] WriteBin(IEnumerable<KrokietCacheEntry> entries)
     {
-        // Krokiet 用 BTreeMap<String, _> 序列化 → 按路径 UTF-8 字节序升序
         var sorted = entries.OrderBy(e => e.Path ?? "", Utf8PathComparer.Instance).ToList();
         using var ms = new MemoryStream();
         WriteVarInt(ms, (ulong)sorted.Count);
@@ -175,7 +142,6 @@ public static class KrokietCacheReader
         }
         return ms.ToArray();
     }
-
     private static void WriteVarInt(Stream stream, ulong value)
     {
         if (value < 251)
@@ -204,7 +170,6 @@ public static class KrokietCacheReader
             stream.Write(buf);
         }
     }
-
     private sealed class Utf8PathComparer : IComparer<string>
     {
         public static readonly Utf8PathComparer Instance = new();
@@ -218,9 +183,6 @@ public static class KrokietCacheReader
             return a.AsSpan().SequenceCompareTo(b);
         }
     }
-
-    // ---- .json 读取 / 写出 ----
-
     public static List<KrokietCacheEntry> ParseJson(string json)
     {
         var list = new List<KrokietCacheEntry>();
@@ -236,7 +198,6 @@ public static class KrokietCacheReader
                 array = entries;
             else
                 return list;
-
             foreach (var el in array.EnumerateArray())
             {
                 if (el.ValueKind != JsonValueKind.Object) continue;
@@ -253,11 +214,9 @@ public static class KrokietCacheReader
         }
         catch (Exception)
         {
-            // 损坏的 JSON 返回空列表，由调用方回退
         }
         return list;
     }
-
     private static string? GetString(JsonElement obj, string name)
     {
         foreach (var prop in obj.EnumerateObject())
@@ -268,7 +227,6 @@ public static class KrokietCacheReader
         }
         return null;
     }
-
     private static long GetLong(JsonElement obj, string name, string alt)
     {
         foreach (var prop in obj.EnumerateObject())
@@ -280,14 +238,11 @@ public static class KrokietCacheReader
         }
         return 0;
     }
-
     public static readonly JsonSerializerOptions JsonWriteOptions = new()
     {
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
         WriteIndented = false,
     };
-
-    /// <summary>按 Krokiet 字段写 JSON 数组（path / modified_date / size / hash）。</summary>
     public static string BuildJson(IEnumerable<KrokietCacheEntry> entries)
     {
         var list = entries.OrderBy(e => e.Path ?? "", Utf8PathComparer.Instance)

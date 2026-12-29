@@ -1,8 +1,5 @@
 using System.Runtime.InteropServices;
-
 namespace AutoUnzip.Kernel;
-
-/// <summary>Shell 互操作：回收站删除、文件属性、刷新资源管理器、打开文件。</summary>
 public static class ShellInterop
 {
     private const int FO_DELETE = 3;
@@ -10,7 +7,6 @@ public static class ShellInterop
     private const ushort FOF_NOCONFIRMATION = 0x0010;
     private const ushort FOF_SILENT = 0x0004;
     private const ushort FOF_NOERRORUI = 0x0400;
-
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct SHFILEOPSTRUCT
     {
@@ -23,11 +19,8 @@ public static class ShellInterop
         public IntPtr hNameMappings;
         [MarshalAs(UnmanagedType.LPWStr)] public string? lpszProgressTitle;
     }
-
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern int SHFileOperationW(ref SHFILEOPSTRUCT lpFileOp);
-
-    /// <summary>删除到回收站。成功返回 null，失败返回错误描述。</summary>
     public static string? RecyclePaths(IEnumerable<string> paths)
     {
         var list = paths.ToList();
@@ -48,8 +41,6 @@ public static class ShellInterop
         if (op.fAnyOperationsAborted != 0) return "删除被中止";
         return null;
     }
-
-    /// <summary>删除单个文件，返回错误描述（成功为空字符串）。</summary>
     public static string DeleteFile(string path, bool recycle)
     {
         try
@@ -70,12 +61,9 @@ public static class ShellInterop
         }
         catch (Exception ex) { return ex.Message; }
     }
-
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr ShellExecuteW(IntPtr hwnd, string lpOperation, string lpFile,
         string? lpParameters, string? lpDirectory, int nShowCmd);
-
-    /// <summary>显示文件属性对话框。</summary>
     public static bool ShowProperties(string path)
     {
         if (!File.Exists(path) && !Directory.Exists(path)) return false;
@@ -86,8 +74,6 @@ public static class ShellInterop
         }
         catch (Exception) { return false; }
     }
-
-    /// <summary>[v3.7.2+] 在资源管理器中定位并选中文件（explorer /select,）；失败退回打开所在文件夹。</summary>
     public static bool SelectInFolder(string path)
     {
         try
@@ -112,8 +98,6 @@ public static class ShellInterop
         catch (Exception) { }
         return false;
     }
-
-    /// <summary>用系统默认方式打开文件或文件夹。</summary>
     public static bool OpenPath(string path)
     {
         try
@@ -124,16 +108,12 @@ public static class ShellInterop
         }
         catch (Exception) { return false; }
     }
-
     private const long SHCNE_ASSOCCHANGED = 0x08000000;
     private const long SHCNE_UPDATEDIR = 0x00001000;
     private const uint SHCNF_IDLIST = 0x0000;
     private const uint SHCNF_PATHW = 0x0005;
-
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern void SHChangeNotify(long wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
-
-    /// <summary>通知 Windows Shell 刷新资源管理器窗口。</summary>
     public static bool RefreshExplorer(string? folder = null)
     {
         try

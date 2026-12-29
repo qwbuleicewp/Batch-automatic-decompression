@@ -1,26 +1,15 @@
 using System.IO;
 using System.Text;
-
 namespace AutoUnzip.Kernel;
-
-/// <summary>
-/// [v3.4.5+] apate 伪装文件识别（只读，算法与 mod/apate_reveal/adapter.py 的 _inspect 保持一致）。
-/// 伪装结构：[面具数据 M 字节][原始文件头逆序 L 字节][int32 小端 M]，L = min(M, 原始文件长度)。
-/// 需要同时满足：尾部长度标记合理、开头是已知面具文件头、逆序还原出的原始文件头可识别。
-/// </summary>
 public static class ApateSniff
 {
-    /// <summary>与上游 apate 的 maximumMaskLength 一致（2147483647 / 7 ≈ 292.6MB）。</summary>
     public const int MaxMaskLength = int.MaxValue / 7;
-
     private const int HeadSample = 560;   // tar 需要 262 字节
     private const int MaskSample = 64;
-
     private static readonly HashSet<string> ArchiveKinds = new(StringComparer.Ordinal)
     {
         "zip", "rar", "7z", "gz", "bz2", "xz", "zstd", "cab", "tar",
     };
-
     private static readonly (byte[] Magic, string Kind)[] Signatures =
     {
         (new byte[] { 0x50, 0x4B, 0x03, 0x04 }, "zip"),
@@ -53,7 +42,6 @@ public static class ApateSniff
         (new byte[] { 0x4D, 0x5A }, "exe"),
         (new byte[] { 0x7F, 0x45, 0x4C, 0x46 }, "elf"),
     };
-
     public sealed class Info
     {
         public bool Matched { get; init; }
@@ -64,27 +52,16 @@ public static class ApateSniff
         public string Reason { get; init; } = "";
         public bool OriginalIsArchive => Matched && ArchiveKinds.Contains(OriginalKind);
     }
-
-    /// <summary>是否为 apate 伪装文件（只读检测，不修改文件）。</summary>
     public static bool IsApateFile(string path) => Inspect(path).Matched;
-
-    // [v4.1.3] 「压缩包扩展名 + 媒体/图片后缀」双重后缀（如 xxx.7z.mp4、xxx.zip.mp4）：
-    // 这类命名 85%+ 是 apate 伪装，即使结构识别失败也应优先尝试 apate 解除伪装。
     private static readonly HashSet<string> ChainArchiveExts = new(StringComparer.OrdinalIgnoreCase)
     {
         ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".cab",
     };
-
     private static readonly HashSet<string> ChainOuterExts = new(StringComparer.OrdinalIgnoreCase)
     {
         ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".m4v", ".ts", ".mpg", ".mpeg", ".webm",
         ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".pdf", ".mp3", ".wav", ".flac",
     };
-
-    /// <summary>
-    /// [v4.1.3] 文件名是否为「压缩包后缀 + 媒体/图片后缀」的双重后缀（如 a.7z.mp4）：大概率是 apate 伪装。
-    /// 仅做命名判断，不读文件内容。
-    /// </summary>
     public static bool IsArchiveChainDisguise(string path)
     {
         try
@@ -103,13 +80,6 @@ public static class ApateSniff
         }
         catch (Exception) { return false; }
     }
-
-    /// <summary>
-    /// [v4.1.3/4.1.4] 到底模式下应优先尝试 apate 的命名特征：
-    ///   ① 压缩包后缀 + 媒体/图片后缀（如 a.7z.mp4、a.zip.mp4）；
-    ///   ② 重复媒体/图片后缀链（如 a.mp4.mp4、a.mp4.mp4.mp4，apate 多次伪装常见命名）。
-    /// 仅用于到底模式自动判定；插件页不受影响，仍对任意文件通用。
-    /// </summary>
     public static bool IsApateSuspectedName(string path)
     {
         try
@@ -132,11 +102,6 @@ public static class ApateSniff
         }
         catch (Exception) { return false; }
     }
-
-    /// <summary>
-    /// [v4.1.5] 去掉文件名末尾连续的媒体/图片/PDF 伪装后缀（如 a.mp4.mp4.mp4 → a、a.jpg.jpg → a）。
-    /// 仅用于 apate 还原后的命名主干推导，不改原文件；至少保留一个非空字符。
-    /// </summary>
     public static string StripTrailingDisguiseSuffixes(string name)
     {
         var cur = name ?? "";
@@ -152,8 +117,6 @@ public static class ApateSniff
         }
         return cur;
     }
-
-    /// <summary>按 apate 伪装结构校验文件；失败时 Reason 说明原因。</summary>
     public static Info Inspect(string path)
     {
         try
@@ -170,11 +133,7 @@ public static class ApateSniff
             long origLen = size - 4 - maskLen;
             if (origLen < 1) return Fail("尾部长度标记不合理");
             long headLen = Math.Min(maskLen, origLen);
-            // 逆序原始头所在区间 [base, base + headLen)：
-            //   maskLen <= origLen：[面具 M][剩余原文件][逆序原始头 M][M]  → base = size-4-M
-            //   maskLen >  origLen：[面具 M][逆序原始头 origLen][M]        → base = M
             long basePos = maskLen <= origLen ? size - 4 - maskLen : maskLen;
-            // 原始头开头在逆序区间末尾：只读末尾 take 字节再反转
             int take = (int)Math.Min(HeadSample, headLen);
             fs.Seek(basePos + headLen - take, SeekOrigin.Begin);
             var tail = new byte[take];
@@ -183,7 +142,6 @@ public static class ApateSniff
             fs.Seek(0, SeekOrigin.Begin);
             var maskHead = new byte[Math.Min(MaskSample, maskLen)];
             if (ReadFull(fs, maskHead) != maskHead.Length) return Fail("文件内容不完整");
-
             string maskKind = HeadKind(maskHead);
             if (maskKind.Length == 0) return Fail("开头不是已知面具文件头");
             string origKind = HeadKind(tail);
@@ -203,8 +161,6 @@ public static class ApateSniff
             return Fail("读取失败：" + ex.Message);
         }
     }
-
-    /// <summary>按还原文件的内容猜一个常见扩展名（仅当目标名没有扩展名时用）。</summary>
     public static string GuessExtension(string restoredPath)
     {
         try
@@ -220,7 +176,6 @@ public static class ApateSniff
             return "";
         }
     }
-
     public static string ExtByKind(string kind) => kind switch
     {
         "txt" => ".txt", "jpg" => ".jpg", "png" => ".png", "gif" => ".gif", "bmp" => ".bmp",
@@ -232,9 +187,7 @@ public static class ApateSniff
         "xz" => ".xz", "zstd" => ".zst", "cab" => ".cab", "tar" => ".tar",
         _ => "",
     };
-
     private static Info Fail(string reason) => new() { Matched = false, Reason = reason };
-
     private static int ReadFull(Stream s, byte[] buf)
     {
         int total = 0;
@@ -246,8 +199,6 @@ public static class ApateSniff
         }
         return total;
     }
-
-    /// <summary>识别文件头类型：已知魔数 / 常见容器 / 文本；都不像则返回空字符串。</summary>
     public static string HeadKind(byte[] sample)
     {
         if (sample == null || sample.Length == 0) return "";
@@ -270,7 +221,6 @@ public static class ApateSniff
             if (sample[8] == (byte)'A' && sample[9] == (byte)'V' && sample[10] == (byte)'I' && sample[11] == (byte)' ') return "avi";
             if (sample[8] == (byte)'W' && sample[9] == (byte)'A' && sample[10] == (byte)'V' && sample[11] == (byte)'E') return "wav";
         }
-        // 原始头很短（简易伪装只藏几字节）时，允许是某个已知魔数的前缀
         if (sample.Length >= 2)
         {
             foreach (var (magic, kind) in Signatures)
@@ -285,7 +235,6 @@ public static class ApateSniff
         if (LooksText(sample)) return "txt";
         return "";
     }
-
     private static bool LooksText(byte[] sample)
     {
         if (sample.Length == 0) return false;
@@ -296,7 +245,6 @@ public static class ApateSniff
             if (b == 0) return false;
             if (b < 0x09 || (b >= 0x0E && b < 0x20) || b == 0x7F) return false;
         }
-        // UTF-8（采样末尾可能是被截断的多字节字符，最多回退 3 字节）
         var utf8 = new UTF8Encoding(false, true);
         for (int cut = 0; cut <= 3; cut++)
         {
@@ -310,7 +258,6 @@ public static class ApateSniff
                 if (!char.IsControl(ch) || ch == '\r' || ch == '\n' || ch == '\t') printable++;
             return text.Length > 0 && printable * 10 >= text.Length * 9;
         }
-        // 非 UTF-8：按 GBK 结构校验（末字节可能是被截断的汉字）
         for (int i = 0; i < sample.Length;)
         {
             byte b = sample[i];
@@ -323,7 +270,6 @@ public static class ApateSniff
         }
         return true;
     }
-
     private static bool StartsWith(byte[] data, byte[] magic)
     {
         if (data.Length < magic.Length) return false;

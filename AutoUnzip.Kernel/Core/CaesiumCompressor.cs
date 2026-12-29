@@ -3,13 +3,7 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.Json;
-
 namespace AutoUnzip.Kernel;
-
-/// <summary>
-/// CaesiumCLT 压缩选项（设置 → 压缩图片，对应 settings.json 的 caesium_* 键）。
-/// 默认值与 Caesium 原版选项窗口一致；可由 <see cref="FromSettings"/> 容错读取。
-/// </summary>
 public sealed class CaesiumOptions
 {
     public bool Enabled = false;
@@ -33,8 +27,6 @@ public sealed class CaesiumOptions
     public string OutputDir = "";
     public string MoveOriginal = "delete";
     public int Threads = 0;
-
-    /// <summary>从 settings.Data 容错读取全部 caesium_* 键（bool/int/long/double/string 均可解析，非法值回落默认）。</summary>
     public static CaesiumOptions FromSettings(SettingsStore settings)
     {
         var data = settings?.Data ?? new Dictionary<string, object?>();
@@ -51,7 +43,6 @@ public sealed class CaesiumOptions
             KeepMetadata = ReadBool(data, "caesium_keep_metadata", false),
             ResizeMode = NormalizeResizeMode(ReadString(data, "caesium_resize_mode", "keep")),
             ResizeValue = Math.Clamp(ReadInt(data, "caesium_resize_value", 1920), 0, 100000),
-            // 修改/访问时间任一勾选即整体保留（CLI 的 --keep-dates 同时保留两者）
             KeepDates = ReadBool(data, "caesium_keep_time_modified", true) || ReadBool(data, "caesium_keep_time_accessed", true),
             KeepCreatedTime = ReadBool(data, "caesium_keep_time_created", true),
             Format = NormalizeFormat(ReadString(data, "caesium_format", "original")),
@@ -64,33 +55,27 @@ public sealed class CaesiumOptions
             Threads = Math.Clamp(ReadInt(data, "caesium_threads", 0), 0, 256),
         };
     }
-
     internal static string NormalizeChroma(string? raw)
     {
         var v = (raw ?? "").Trim().ToLowerInvariant();
         return v is "auto" or "4:4:4" or "4:2:2" or "4:2:0" or "4:1:1" ? v : "auto";
     }
-
     private static string NormalizeResizeMode(string? raw)
     {
         var v = (raw ?? "").Trim().ToLowerInvariant();
         return v is "keep" or "width" or "height" or "long" or "short" ? v : "keep";
     }
-
     private static string NormalizeFormat(string? raw)
     {
         var v = (raw ?? "").Trim().ToLowerInvariant();
         return v is "original" or "jpeg" or "png" or "webp" ? v : "original";
     }
-
-    // 手动模式「移动原始文件」：delete / recycle；空串 = 不移动原文件（UI 取消勾选时写入空串）
     private static string NormalizeMove(string? raw)
     {
         var v = (raw ?? "").Trim().ToLowerInvariant();
         if (v.Length == 0) return "";
         return v == "recycle" ? "recycle" : "delete";
     }
-
     private static bool ReadBool(Dictionary<string, object?> data, string key, bool def)
     {
         if (!data.TryGetValue(key, out var v) || v == null) return def;
@@ -110,7 +95,6 @@ public sealed class CaesiumOptions
             default: return ParseBoolText(v.ToString(), def);
         }
     }
-
     private static bool ParseBoolText(string? text, bool def)
     {
         var s = (text ?? "").Trim();
@@ -118,7 +102,6 @@ public sealed class CaesiumOptions
         if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n)) return n != 0;
         return def;
     }
-
     private static int ReadInt(Dictionary<string, object?> data, string key, int def)
     {
         if (!data.TryGetValue(key, out var v) || v == null) return def;
@@ -142,7 +125,6 @@ public sealed class CaesiumOptions
             default: return ParseIntText(v.ToString(), def);
         }
     }
-
     private static int ParseIntText(string? text, int def)
     {
         var s = (text ?? "").Trim();
@@ -151,7 +133,6 @@ public sealed class CaesiumOptions
             return (int)Math.Round(d);
         return def;
     }
-
     private static string ReadString(Dictionary<string, object?> data, string key, string def)
     {
         if (!data.TryGetValue(key, out var v) || v == null) return def;
@@ -167,48 +148,28 @@ public sealed class CaesiumOptions
         }
     }
 }
-
-/// <summary>图片文件内容分类结果（用于排除非图片与简单伪装图片）。</summary>
 public enum CaesiumImageKind
 {
-    /// <summary>扩展名受支持、文件头与扩展名一致且不是伪装文件，可以交给 caesiumclt 压缩。</summary>
     Compressible,
-    /// <summary>扩展名不在支持范围内（非 JPG/JPEG/PNG/WebP/GIF）。</summary>
     Unsupported,
-    /// <summary>扩展名像图片，但内容不是有效的对应格式图片（空文件 / 文本 / 压缩包改名 / 扩展名与内容不符）。</summary>
     NonImage,
-    /// <summary>
-    /// 简单伪装图片：图片头有效，但文件里追加/内嵌了完整 ZIP（如 imgzip「封面 + zip」伪装文件）。
-    /// 交给 caesiumclt 压缩会丢掉内嵌 ZIP，必须原样跳过。
-    /// </summary>
     Disguised,
 }
-
-/// <summary>一次 Caesium 压缩（自动流水线 / 手动压缩）的汇总结果。</summary>
 public sealed class CaesiumCompressResult
 {
     public bool Aborted;
     public string Message = "";
-    /// <summary>候选图片数（内容有效的支持图片；已排除非图片与伪装图片；手动模式为选择的文件数）。</summary>
     public int Files;
-    /// <summary>成功压缩并写回/写出。</summary>
     public int Compressed;
-    /// <summary>保留原图（不够小 / min-savings / 不支持）。</summary>
     public int Skipped;
-    /// <summary>CLI 报错或异常。</summary>
     public int Failed;
-    /// <summary>排除的简单伪装图片数（图片头 + 内嵌 ZIP，如 imgzip 封面伪装文件）。</summary>
     public int Disguised;
-    /// <summary>排除的非图片数（扩展名像图片但内容不是有效图片）。</summary>
     public int NotImage;
-    /// <summary>自动流水线最终输出文件夹（指定输出文件夹时的目标文件夹，例如 D:\B\123）；未指定时为空。</summary>
     public string OutputDir = "";
     public long BytesBefore;
     public long BytesAfter;
     public string? ExePath;
 }
-
-/// <summary>caesiumclt 进程执行结果（可由 ProcessRunnerOverride 替身返回）。</summary>
 public sealed class CaesiumProcessResult
 {
     public int ExitCode;
@@ -216,29 +177,15 @@ public sealed class CaesiumProcessResult
     public string StdErr = "";
     public bool Cancelled;
 }
-
-/// <summary>
-/// CaesiumCLT（caesiumclt.exe v1.5.0）C# 侧封装：
-///   - 自动流水线：<see cref="CompressStage"/> 在临时解压目录 stage 内原位压缩图片（写 HDD 前减小字节数）；
-///   - imgzip 封面预压缩：<see cref="CompressCoverImage"/>；
-///   - 手动压缩：<see cref="CompressFiles"/>（按输出页设置写出）。
-/// 仅接受「输出文件存在且比原图小」的结果替换/写出，任何失败都保留原图，不抛异常。
-/// </summary>
 public static class CaesiumCompressor
 {
     public const string ExeName = "caesiumclt.exe";
     public const string MissingExeMessage = "未找到 caesiumclt.exe（应放在 mod/caesiumclt/caesiumclt.exe）";
-
     private const int MaxBatchFiles = 100;
     private const long MaxBatchBytes = 128L * 1024 * 1024;
     private const int DefaultTimeoutMs = 30 * 60 * 1000;
     private const int GifQuality = 80;
-
-    /// <summary>测试缝：非 null 时用替身代替真实 caesiumclt 进程（参数：exePath, args, timeoutMs, abort）。</summary>
     public static Func<string, IReadOnlyList<string>, int, Func<bool>, CaesiumProcessResult>? ProcessRunnerOverride { get; set; }
-
-    // ---- 扩展名 / 分组 ----
-
     private static string GroupOf(string path) => Path.GetExtension(path).ToLowerInvariant() switch
     {
         ".jpg" or ".jpeg" => "jpg",
@@ -247,9 +194,7 @@ public static class CaesiumCompressor
         ".gif" => "gif",
         _ => "",
     };
-
     private static bool IsSupportedExt(string path) => GroupOf(path).Length > 0;
-
     private static string OutputExt(string source, string format) => format switch
     {
         "jpeg" => ".jpg",
@@ -257,7 +202,6 @@ public static class CaesiumCompressor
         "webp" => ".webp",
         _ => Path.GetExtension(source),
     };
-
     private static int QualityFor(CaesiumOptions opt, string group) => group switch
     {
         "jpg" => opt.JpegQuality,
@@ -266,20 +210,11 @@ public static class CaesiumCompressor
         "gif" => GifQuality,
         _ => opt.JpegQuality,
     };
-
     private static int ResolveThreads(CaesiumOptions opt)
     {
         if (opt.Threads > 0) return opt.Threads;
         return Math.Min(4, Math.Max(1, Environment.ProcessorCount / 2));
     }
-
-    // ---- 图片内容识别（排除非图片 / 简单伪装图片） ----
-
-    /// <summary>
-    /// 识别图片文件真实内容：① 扩展名是否受支持；② 文件头魔数是否与扩展名一致（排除改名/空文件）；
-    /// ③ 是否在图片后追加了完整 ZIP（imgzip「封面 + zip」等简单伪装）——这类文件压缩会破坏内嵌压缩包，
-    /// 必须整文件跳过。只读文件头与尾部，不解码整图，不抛异常。
-    /// </summary>
     public static CaesiumImageKind ClassifyImage(string? path)
     {
         if (string.IsNullOrWhiteSpace(path)) return CaesiumImageKind.Unsupported;
@@ -301,7 +236,6 @@ public static class CaesiumCompressor
             return CaesiumImageKind.NonImage;
         }
     }
-
     private static int MinImageHeaderLen(string group) => group switch
     {
         "jpg" => 3,
@@ -309,7 +243,6 @@ public static class CaesiumCompressor
         "png" => 8,
         _ => 12, // webp: RIFF....WEBP
     };
-
     private static bool HeaderMatches(string group, byte[] h)
     {
         switch (group)
@@ -334,12 +267,6 @@ public static class CaesiumCompressor
                 return false;
         }
     }
-
-    /// <summary>
-    /// 判断文件是否是「前面是图片、后面追加了完整 ZIP」的简单伪装（imgzip 输出的封面 + zip 即此结构）。
-    /// 从文件尾向前找 ZIP EOCD 记录，校验中央目录 / zip 起点都落在文件内且 zip 起点之前还有数据（图片前缀），
-    /// 防止把普通图片里的偶然字节误判为伪装。
-    /// </summary>
     private static bool HasAppendedZip(string path, long fileLen)
     {
         const int eocdSize = 22;
@@ -349,36 +276,27 @@ public static class CaesiumCompressor
         long tailStart = fileLen - tailLen;
         byte[] tail = ReadAt(path, tailStart, tailLen);
         if (tail.Length < eocdSize) return false;
-
         for (int i = tail.Length - eocdSize; i >= 0; i--)
         {
             if (tail[i] != 0x50 || tail[i + 1] != 0x4B || tail[i + 2] != 0x05 || tail[i + 3] != 0x06) continue;
             long eocdAbs = tailStart + i;
             int commentLen = tail[i + 20] | (tail[i + 21] << 8);
-            // 简单伪装 = 完整 zip 紧贴文件尾：EOCD 注释结束位置必须正好是文件尾
             if (eocdAbs + eocdSize + commentLen != fileLen) continue;
-
             if (!TryGetZipLayout(path, tail, i, eocdAbs, out long zipStart, out ulong entries)) continue;
-            // zipStart <= 0 表示这是普通 zip 或 zip 从文件头开始，不算「图片伪装」
             if (zipStart <= 0 || zipStart >= fileLen) continue;
-
             if (entries > 0)
             {
-                // zip 起点必须是本地文件头 PK\x03\x04
                 var sig = ReadAt(path, zipStart, 4);
                 if (sig.Length < 4 || sig[0] != 0x50 || sig[1] != 0x4B || sig[2] != 0x03 || sig[3] != 0x04) continue;
             }
             else
             {
-                // 空 zip（仅 22 字节 EOCD）：zipStart 就是 eocdAbs，且该处是 EOCD
                 if (zipStart != eocdAbs) continue;
             }
             return true;
         }
         return false;
     }
-
-    /// <summary>根据 EOCD（及 zip64 记录）推算 zip 起点与条目数；结构不自洽返回 false。</summary>
     private static bool TryGetZipLayout(string path, byte[] tail, int eocdIdx, long eocdAbs,
         out long zipStart, out ulong entries)
     {
@@ -389,15 +307,12 @@ public static class CaesiumCompressor
         ulong cdSize = ReadU32(tail, eocdIdx + 12);
         ulong cdOffset = ReadU32(tail, eocdIdx + 16);
         long cdEnd = eocdAbs; // 普通 zip：中央目录紧贴 EOCD 结束
-
         if (entries == 0xFFFF || cdSize == 0xFFFFFFFF || cdOffset == 0xFFFFFFFF)
         {
-            // zip64：EOCD 前 20 字节是 locator（PK\x06\x07），其前是 zip64 EOCD（PK\x06\x06）
             long locAbs = eocdAbs - 20;
             if (locAbs < 0) return false;
             var loc = ReadAt(path, locAbs, 20);
             if (loc.Length < 20 || loc[0] != 0x50 || loc[1] != 0x4B || loc[2] != 0x06 || loc[3] != 0x07) return false;
-
             long recAbs = -1;
             long searchStart = Math.Max(0, locAbs - 65536);
             int searchLen = (int)(locAbs - searchStart);
@@ -421,7 +336,6 @@ public static class CaesiumCompressor
             cdOffset = ReadU64(rec, 48);
             cdEnd = recAbs;
         }
-
         if (cdSize > (ulong)cdEnd) return false;
         long cdAbs = cdEnd - (long)cdSize;
         if (cdAbs < 0) return false;
@@ -434,7 +348,6 @@ public static class CaesiumCompressor
         zipStart = cdAbs - (long)cdOffset;
         return true;
     }
-
     private static byte[] ReadAt(string path, long offset, int count)
     {
         if (offset < 0 || count <= 0) return Array.Empty<byte>();
@@ -459,22 +372,12 @@ public static class CaesiumCompressor
             return Array.Empty<byte>();
         }
     }
-
     private static ushort ReadU16(byte[] b, int o) => (ushort)(b[o] | (b[o + 1] << 8));
-
     private static uint ReadU32(byte[] b, int o) =>
         (uint)(b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24));
-
     private static ulong ReadU64(byte[] b, int o) =>
         (ulong)b[o] | ((ulong)b[o + 1] << 8) | ((ulong)b[o + 2] << 16) | ((ulong)b[o + 3] << 24)
         | ((ulong)b[o + 4] << 32) | ((ulong)b[o + 5] << 40) | ((ulong)b[o + 6] << 48) | ((ulong)b[o + 7] << 56);
-
-    // ---- 可执行文件定位 ----
-
-    /// <summary>
-    /// 定位 caesiumclt.exe：1) settings.Data["caesium_exe"]；2) 环境变量 AUTOUNZIP_CAESIUM_EXE；
-    /// 3) 数据目录；4) 程序目录 mod/caesiumclt；5) 程序目录 tools/caesiumclt。找不到返回 null。
-    /// </summary>
     public static string? LocateExe(SettingsStore? settings = null)
     {
         if (settings != null && settings.Data.TryGetValue("caesium_exe", out var raw) && raw != null)
@@ -486,14 +389,12 @@ public static class CaesiumCompressor
                 catch (Exception) { }
             }
         }
-
         var env = (Environment.GetEnvironmentVariable("AUTOUNZIP_CAESIUM_EXE") ?? "").Trim().Trim('"');
         if (env.Length > 0)
         {
             try { if (File.Exists(env)) return Path.GetFullPath(env); }
             catch (Exception) { }
         }
-
         var candidates = new List<string>();
         try { candidates.Add(Path.Combine(AppPaths.PickDataDir(), ExeName)); } catch (Exception) { }
         try { candidates.Add(Path.Combine(AppPaths.PickDataDir(), "mod", "caesiumclt", ExeName)); } catch (Exception) { }
@@ -506,25 +407,11 @@ public static class CaesiumCompressor
         }
         return null;
     }
-
-    // =====================================================================
-    // 1) 自动流水线：stage 内原位压缩
-    // =====================================================================
-
-    /// <summary>
-    /// 自动流水线：在临时解压目录 stage 内原位压缩图片（是否启用由调用方判断 settings.CaesiumEnable）。
-    /// 不支持的格式（tif/bmp 等）忽略；扩展名像图片但不是有效图片的「非图片」、以及图片头后追加了 ZIP 的
-    /// 「简单伪装图片」（imgzip 封面伪装文件等）会被排除、原样保留。没有可压缩图片时 Files=0 且不调用引擎。
-    /// outputDir：本次解压的最终输出文件夹（如指定输出文件夹时的 指定文件夹\包名\），仅用于回填
-    /// <see cref="CaesiumCompressResult.OutputDir"/> 供调用方记录/展示「输出到指定文件夹」；压缩结果仍随
-    /// 解压产物一起落点到该文件夹。
-    /// </summary>
     public static CaesiumCompressResult CompressStage(string stageDir, SettingsStore settings, Action<string>? log = null,
         Func<bool>? abort = null, string? outputDir = null)
     {
         var result = new CaesiumCompressResult { OutputDir = outputDir ?? "" };
         if (string.IsNullOrWhiteSpace(stageDir) || !Directory.Exists(stageDir)) return result;
-
         List<string> files;
         try
         {
@@ -538,8 +425,6 @@ public static class CaesiumCompressor
             return result;
         }
         if (files.Count == 0) return result;
-
-        // 内容识别：排除「扩展名像图片但内容不是图片」与「图片头 + 追加 ZIP」的简单伪装图片
         var candidates = new List<string>(files.Count);
         foreach (var f in files)
         {
@@ -565,7 +450,6 @@ public static class CaesiumCompressor
             result.Message = BuildSummary(result, null);
             return result;
         }
-
         var opt = CaesiumOptions.FromSettings(settings);
         var exe = LocateExe(settings);
         if (exe == null)
@@ -574,7 +458,6 @@ public static class CaesiumCompressor
             return result;
         }
         result.ExePath = exe;
-
         string fullStage;
         try
         {
@@ -595,7 +478,6 @@ public static class CaesiumCompressor
             result.Message = "无法创建临时目录：" + ex.Message;
             return result;
         }
-
         var jobs = new List<Job>(candidates.Count);
         foreach (var f in candidates)
         {
@@ -604,7 +486,6 @@ public static class CaesiumCompressor
             var dir = Path.GetDirectoryName(full) ?? fullStage;
             jobs.Add(new Job { Source = full, SourceDir = dir, TargetDir = dir, Group = GroupOf(full) });
         }
-
         try
         {
             RunJobs(exe, jobs, opt, tmpRoot, DestMode.Stage, abort, log, result, out var firstError);
@@ -616,15 +497,6 @@ public static class CaesiumCompressor
         }
         return result;
     }
-
-    // =====================================================================
-    // 2) imgzip 封面预压缩
-    // =====================================================================
-
-    /// <summary>
-    /// 把 coverImagePath 压缩到 workDir 下的独立临时目录；成功且比原图小则返回压缩后的文件路径
-    /// （workDir/cover_compressed_&lt;guid&gt;&lt;原扩展名&gt;），否则返回 null（调用方用原图）。不检查 Enabled，不抛异常。
-    /// </summary>
     public static string? CompressCoverImage(string coverImagePath, SettingsStore settings, string workDir, Action<string>? log = null)
     {
         string? tmpDir = null;
@@ -632,22 +504,18 @@ public static class CaesiumCompressor
         {
             if (string.IsNullOrWhiteSpace(coverImagePath) || string.IsNullOrWhiteSpace(workDir)) return null;
             if (!File.Exists(coverImagePath)) return null;
-            // 非有效图片 / 简单伪装图片（图片内嵌压缩包）不压缩，直接沿用原封面
             if (ClassifyImage(coverImagePath) != CaesiumImageKind.Compressible) return null;
             var exe = LocateExe(settings);
             if (exe == null) return null;
-
             var src = Path.GetFullPath(coverImagePath);
             var origExt = Path.GetExtension(src);
             long origLen = TryLen(src);
             if (origLen <= 0) return null;
-
             var opt = CaesiumOptions.FromSettings(settings);
             Directory.CreateDirectory(workDir);
             tmpDir = Path.Combine(workDir, "cover_caesium_" + Guid.NewGuid().ToString("N"));
             var outDir = Path.Combine(tmpDir, "out");
             Directory.CreateDirectory(outDir);
-
             var group = GroupOf(src);
             var args = BuildArgs(opt, group, outDir, new[] { src }, ResolveThreads(opt), includeOutputOptions: false);
             CaesiumProcessResult pr;
@@ -664,7 +532,6 @@ public static class CaesiumCompressor
                 return null;
             }
             if (pr.Cancelled) return null;
-
             string? outPath = null;
             var map = ParseJsonFiles(pr.StdOut);
             if (map != null && map.TryGetValue(NormKey(src), out var entry))
@@ -680,15 +547,12 @@ public static class CaesiumCompressor
             }
             else if (map == null && pr.ExitCode == 0)
             {
-                // JSON 解析失败但退出码为 0：按命名规则推算输出路径
                 var guess = Path.Combine(outDir, Path.GetFileNameWithoutExtension(src) + origExt);
                 if (File.Exists(guess)) outPath = guess;
             }
             if (outPath == null || !File.Exists(outPath)) return null;
-
             long outLen = TryLen(outPath);
             if (outLen <= 0 || outLen >= origLen) return null;
-
             var kept = Path.Combine(workDir, "cover_compressed_" + Guid.NewGuid().ToString("N") + origExt.ToLowerInvariant());
             File.Move(outPath, kept, overwrite: true);
             log?.Invoke($"  · 封面预压缩：{ArchiveSniff.HumanSize(origLen)} → {ArchiveSniff.HumanSize(outLen)}");
@@ -703,21 +567,11 @@ public static class CaesiumCompressor
             if (tmpDir != null) TryDeleteDir(tmpDir);
         }
     }
-
-    // =====================================================================
-    // 3) 手动压缩
-    // =====================================================================
-
-    /// <summary>
-    /// 手动压缩（设置页「选择图片压缩…」）：按输出页设置（同目录/输出目录、保留目录结构、后缀、格式、跳过更大、
-    /// 移动原始文件）写结果；仅当输出更小才写出/替换。
-    /// </summary>
     public static CaesiumCompressResult CompressFiles(IReadOnlyList<string> files, SettingsStore settings, Action<string>? log = null, Func<bool>? abort = null)
     {
         var result = new CaesiumCompressResult();
         if (files == null || files.Count == 0) return result;
         var opt = CaesiumOptions.FromSettings(settings);
-
         var supported = new List<string>();
         foreach (var raw in files)
         {
@@ -738,7 +592,6 @@ public static class CaesiumCompressor
                 log?.Invoke($"  · 跳过不支持的格式（仅 JPG/PNG/WebP/GIF）：{Path.GetFileName(full)}");
                 continue;
             }
-            // 内容识别：排除非图片（改扩展名/空文件/格式不符）与简单伪装图片（图片头 + 内嵌 ZIP，如 imgzip）
             var kind = ClassifyImage(full);
             if (kind == CaesiumImageKind.Disguised)
             {
@@ -758,7 +611,6 @@ public static class CaesiumCompressor
         }
         if (supported.Count == 0) return result;
         if (SafeAbort(abort)) { result.Aborted = true; return result; }
-
         var exe = LocateExe(settings);
         if (exe == null)
         {
@@ -766,8 +618,6 @@ public static class CaesiumCompressor
             return result;
         }
         result.ExePath = exe;
-
-        // 输出目录模式：要求非空且为绝对路径
         string outRoot = "";
         if (!opt.SameFolder)
         {
@@ -798,15 +648,12 @@ public static class CaesiumCompressor
                 return result;
             }
         }
-
-        // 保留目录结构：多文件时取所在目录的公共根，只选一个文件时直接放输出文件夹
         string? commonRoot = null;
         if (!opt.SameFolder && opt.KeepStructure && supported.Count > 1)
         {
             var dirs = supported.Select(f => Path.GetDirectoryName(f) ?? "").Where(d => d.Length > 0).ToList();
             commonRoot = CommonRootDir(dirs);
         }
-
         var jobs = new List<Job>(supported.Count);
         foreach (var f in supported)
         {
@@ -821,8 +668,6 @@ public static class CaesiumCompressor
             else targetDir = outRoot;
             jobs.Add(new Job { Source = f, SourceDir = srcDir, TargetDir = targetDir, Group = GroupOf(f) });
         }
-
-        // 临时输出目录：优先与目标同盘（根目录下的隐藏临时目录，结束后清理）；失败退系统临时目录
         var tempBase = opt.SameFolder ? (jobs[0].SourceDir.Length > 0 ? jobs[0].SourceDir : outRoot) : outRoot;
         var tmpRoot = Path.Combine(tempBase, "caesium_tmp_" + Guid.NewGuid().ToString("N"));
         try
@@ -842,7 +687,6 @@ public static class CaesiumCompressor
                 return result;
             }
         }
-
         var mode = opt.SameFolder ? DestMode.ManualSameFolder : DestMode.ManualOutputDir;
         try
         {
@@ -855,7 +699,6 @@ public static class CaesiumCompressor
         }
         return result;
     }
-
     private static string? CommonRootDir(IReadOnlyList<string> dirs)
     {
         if (dirs.Count == 0) return null;
@@ -877,28 +720,18 @@ public static class CaesiumCompressor
         }
         return common;
     }
-
     private static bool IsSameOrUnder(string path, string root)
     {
         if (string.Equals(path, root, StringComparison.OrdinalIgnoreCase)) return true;
         var r = root.EndsWith(Path.DirectorySeparatorChar) ? root : root + Path.DirectorySeparatorChar;
         return path.StartsWith(r, StringComparison.OrdinalIgnoreCase);
     }
-
-    // =====================================================================
-    // 内部：任务模型与批处理
-    // =====================================================================
-
     private enum DestMode
     {
-        /// <summary>自动流水线：stage 内原位替换；改名输出时删除原图。</summary>
         Stage,
-        /// <summary>手动 · 输出到原文件夹：原位替换或另存新名（保留原图）。</summary>
         ManualSameFolder,
-        /// <summary>手动 · 输出到输出文件夹：写到目标目录；成功后按 MoveOriginal 决定是否移动/删除原图。</summary>
         ManualOutputDir,
     }
-
     private sealed class Job
     {
         public string Source = "";
@@ -906,22 +739,18 @@ public static class CaesiumCompressor
         public string TargetDir = "";
         public string Group = "";
     }
-
     private sealed class JsonFileEntry
     {
         public string? OutputPath;
         public string? Status;
         public string? Message;
     }
-
     private static void RunJobs(string exe, List<Job> jobs, CaesiumOptions opt, string tmpRoot, DestMode mode,
         Func<bool>? abort, Action<string>? log, CaesiumCompressResult result, out string? firstError)
     {
         firstError = null;
         int outIndex = 0;
         int threads = ResolveThreads(opt);
-
-        // 按 (格式组, 源目录) 分组：同组同质量，同目录保证临时输出不重名
         var groups = new List<(string Group, List<Job> Jobs)>();
         var groupIndex = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var j in jobs)
@@ -935,10 +764,8 @@ public static class CaesiumCompressor
             }
             groups[gi].Jobs.Add(j);
         }
-
         foreach (var g in groups)
         {
-            // 每组按「最多 100 个文件或累计 128MiB」切批
             var batches = new List<List<Job>>();
             var batch = new List<Job>();
             long batchBytes = 0;
@@ -955,11 +782,9 @@ public static class CaesiumCompressor
                 batchBytes += Math.Max(0, len);
             }
             if (batch.Count > 0) batches.Add(batch);
-
             foreach (var chunk in batches)
             {
                 if (SafeAbort(abort)) { result.Aborted = true; return; }
-
                 var outDir = Path.Combine(tmpRoot, "out_" + outIndex.ToString(CultureInfo.InvariantCulture));
                 outIndex++;
                 try
@@ -972,7 +797,6 @@ public static class CaesiumCompressor
                     firstError ??= ex.Message;
                     continue;
                 }
-
                 var inputs = chunk.Select(j => j.Source).ToList();
                 var args = BuildArgs(opt, g.Group, outDir, inputs, threads, includeOutputOptions: true);
                 CaesiumProcessResult pr;
@@ -995,7 +819,6 @@ public static class CaesiumCompressor
                     result.Aborted = true;
                     return;
                 }
-
                 var map = ParseJsonFiles(pr.StdOut);
                 int failedBefore = result.Failed;
                 foreach (var job in chunk)
@@ -1005,12 +828,10 @@ public static class CaesiumCompressor
                         result.Aborted = true;
                         return;
                     }
-
                     long origLen = TryLen(job.Source);
                     string? outPath = null;
                     bool isError = false;
                     string errMsg = "";
-
                     if (map != null)
                     {
                         if (map.TryGetValue(NormKey(job.Source), out var entry))
@@ -1023,7 +844,6 @@ public static class CaesiumCompressor
                             }
                             else if (status == "skipped")
                             {
-                                // 保留原图
                             }
                             else
                             {
@@ -1032,7 +852,6 @@ public static class CaesiumCompressor
                         }
                         else
                         {
-                            // JSON 中没有该文件：按命名规则碰运气；退出码非 0 视为失败
                             var guess = GuessOutput(outDir, job.Source, opt);
                             if (File.Exists(guess)) outPath = guess;
                             else if (pr.ExitCode != 0)
@@ -1049,19 +868,15 @@ public static class CaesiumCompressor
                     }
                     else
                     {
-                        // stdout 不是 JSON 但退出码为 0：按命名规则推算输出路径
                         var guess = GuessOutput(outDir, job.Source, opt);
                         if (File.Exists(guess)) outPath = guess;
                     }
-
                     if (isError)
                     {
                         result.Failed++;
                         if (firstError == null && errMsg.Length > 0) firstError = errMsg;
                         continue;
                     }
-
-                    // 仅当输出文件存在、大小 > 0 且严格小于原图时才接受（不管 SkipBigger 与否）
                     if (outPath == null || !File.Exists(outPath))
                     {
                         result.Skipped++;
@@ -1073,7 +888,6 @@ public static class CaesiumCompressor
                         result.Skipped++;
                         continue;
                     }
-
                     try
                     {
                         ApplyOutput(job, outPath, opt, mode);
@@ -1087,28 +901,22 @@ public static class CaesiumCompressor
                         firstError ??= ex.Message;
                     }
                 }
-
                 int newlyFailed = result.Failed - failedBefore;
                 if (newlyFailed > 0)
                     log?.Invoke($"  · 图片压缩：部分失败（{newlyFailed} 张）…");
             }
         }
     }
-
     private static List<string> BuildArgs(CaesiumOptions opt, string group, string outDir,
         IReadOnlyList<string> files, int threads, bool includeOutputOptions)
     {
         var args = new List<string> { "--json", "-q", QualityFor(opt, group).ToString(CultureInfo.InvariantCulture) };
-
-        // 无损：gif 不支持无损，只有 jpg/png/webp 追加；gif 仍按 -q 80 有损压缩
         if (opt.Lossless && group != "gif") args.Add("--lossless");
-
         if (group == "jpg")
         {
             var chroma = CaesiumOptions.NormalizeChroma(opt.JpegChroma);
             args.Add("--jpeg-chroma-subsampling");
             args.Add(chroma);
-            // CLI 默认渐进式；取消勾选「渐进式」才传 --jpeg-baseline
             if (!opt.JpegProgressive) args.Add("--jpeg-baseline");
         }
         else if (group == "png")
@@ -1116,15 +924,12 @@ public static class CaesiumCompressor
             args.Add("--png-opt-level");
             args.Add(Math.Clamp(opt.PngOptLevel, 0, 6).ToString(CultureInfo.InvariantCulture));
         }
-
         if (opt.KeepMetadata)
         {
             args.Add("-e");
             args.Add("--keep-orientation");
         }
         if (opt.KeepDates) args.Add("--keep-dates");
-
-        // 缩放：仅非 keep 且值 > 0 时生效，总带 --no-upscale 防止放大
         if (opt.ResizeMode != "keep" && opt.ResizeValue > 0)
         {
             string? flag = opt.ResizeMode switch
@@ -1142,7 +947,6 @@ public static class CaesiumCompressor
                 args.Add("--no-upscale");
             }
         }
-
         if (includeOutputOptions)
         {
             if (opt.Format != "original")
@@ -1161,7 +965,6 @@ public static class CaesiumCompressor
             args.Add("--min-savings");
             args.Add("10%");
         }
-
         args.Add("--threads");
         args.Add(threads.ToString(CultureInfo.InvariantCulture));
         args.Add("-o");
@@ -1169,16 +972,12 @@ public static class CaesiumCompressor
         args.AddRange(files);
         return args;
     }
-
-    // ---- 输出路径解析与替换 ----
-
     private static string GuessOutput(string outDir, string source, CaesiumOptions opt)
     {
         var stem = Path.GetFileNameWithoutExtension(source);
         var ext = OutputExt(source, opt.Format);
         return Path.Combine(outDir, stem + opt.Suffix + ext);
     }
-
     private static string? ResolveOutputPath(string? raw, string outDir, string source, CaesiumOptions opt)
     {
         if (!string.IsNullOrWhiteSpace(raw))
@@ -1196,26 +995,20 @@ public static class CaesiumCompressor
         }
         return GuessOutput(outDir, source, opt);
     }
-
-    /// <summary>把已确认更小的输出文件替换/写出到目标位置，并按开关回写文件时间。</summary>
     private static void ApplyOutput(Job job, string outPath, CaesiumOptions opt, DestMode mode)
     {
         var src = job.Source;
         var stem = Path.GetFileNameWithoutExtension(src);
         var ext = OutputExt(src, opt.Format);
         var name = stem + opt.Suffix + ext;
-
         var targetDir = mode == DestMode.ManualOutputDir
             ? job.TargetDir
             : (Path.GetDirectoryName(src) ?? job.TargetDir);
         if (targetDir.Length == 0) throw new IOException("无法确定目标目录");
         if (string.IsNullOrEmpty(outPath)) throw new IOException("输出文件路径为空");
-
         Directory.CreateDirectory(targetDir);
         var target = Path.Combine(targetDir, name);
         var inPlace = PathsEqual(target, src);
-
-        // 替换前记录原图时间（仅需要保留时）
         bool wantTimes = opt.KeepCreatedTime || opt.KeepDates;
         bool haveTimes = false;
         DateTime created = default, write = default, access = default;
@@ -1237,10 +1030,8 @@ public static class CaesiumCompressor
                 haveTimes = false;
             }
         }
-
         if (!inPlace)
         {
-            // 目标已存在且不是原文件：自动加 (2) 等序号避免覆盖
             if (File.Exists(target) || Directory.Exists(target)) target = FileOps.UniqueTarget(targetDir, name);
             if (PathsEqual(target, src))
             {
@@ -1251,15 +1042,12 @@ public static class CaesiumCompressor
                 MoveFileSafe(outPath, target);
                 if (mode == DestMode.Stage)
                 {
-                    // 自动流水线：转换成新名字后原图不再需要
                     File.Delete(src);
                 }
                 else if (mode == DestMode.ManualOutputDir)
                 {
-                    // 手动输出到其它目录：按「移动原始文件」处理（空串 = 不移动）
                     if (opt.MoveOriginal == "recycle")
                     {
-                        // 回收站失败时保留原文件，不做永久删除兜底
                         ShellInterop.RecyclePaths(new[] { src });
                     }
                     else if (opt.MoveOriginal == "delete")
@@ -1271,14 +1059,10 @@ public static class CaesiumCompressor
         }
         if (inPlace)
         {
-            // 原位替换：原图被压缩结果覆盖
             MoveFileSafe(outPath, src);
         }
-
         if (haveTimes) RestoreTimes(target, created, write, access, opt);
     }
-
-    /// <summary>移动文件（覆盖目标）；跨盘时 File.Move 会失败，退回复制后删除，兼容手动压缩多盘选图。</summary>
     private static void MoveFileSafe(string source, string target)
     {
         try
@@ -1291,7 +1075,6 @@ public static class CaesiumCompressor
             File.Delete(source);
         }
     }
-
     private static void RestoreTimes(string target, DateTime created, DateTime write, DateTime access, CaesiumOptions opt)
     {
         if (opt.KeepCreatedTime)
@@ -1304,7 +1087,6 @@ public static class CaesiumCompressor
             try { File.SetLastAccessTimeUtc(target, access); } catch (Exception) { }
         }
     }
-
     private static bool PathsEqual(string a, string b)
     {
         try
@@ -1316,9 +1098,6 @@ public static class CaesiumCompressor
             return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
         }
     }
-
-    // ---- JSON 解析 ----
-
     private static string NormKey(string path)
     {
         try
@@ -1331,7 +1110,6 @@ public static class CaesiumCompressor
             return path.Trim();
         }
     }
-
     private static Dictionary<string, JsonFileEntry>? ParseJsonFiles(string stdout)
     {
         if (string.IsNullOrWhiteSpace(stdout)) return null;
@@ -1368,7 +1146,6 @@ public static class CaesiumCompressor
             return null;
         }
     }
-
     private static string? GetStrProp(JsonElement obj, string name)
     {
         if (!obj.TryGetProperty(name, out var v)) return null;
@@ -1379,7 +1156,6 @@ public static class CaesiumCompressor
             _ => v.ToString(),
         };
     }
-
     private static string ExtractErrorText(string stderr, string stdout)
     {
         var text = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;
@@ -1388,13 +1164,6 @@ public static class CaesiumCompressor
         if (line.Length == 0) return "";
         return line.Length > 90 ? line[..90] + "…" : line;
     }
-
-    // ---- 进程执行 ----
-
-    /// <summary>
-    /// 执行 caesiumclt：隐藏窗口、关闭 stdin、BelowNormal 优先级、30 分钟超时；取消时 Kill 整棵进程树。
-    /// 非取消的启动失败/超时返回负退出码（由上层按批失败处理）。
-    /// </summary>
     private static CaesiumProcessResult RunProcess(string exe, IReadOnlyList<string> args, int timeoutMs, Func<bool> abort)
     {
         var psi = new ProcessStartInfo
@@ -1409,7 +1178,6 @@ public static class CaesiumCompressor
             StandardErrorEncoding = new UTF8Encoding(false),
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
-
         using var proc = new Process { StartInfo = psi };
         try
         {
@@ -1420,13 +1188,10 @@ public static class CaesiumCompressor
         {
             return new CaesiumProcessResult { ExitCode = -1, StdErr = ex.Message };
         }
-
         try { proc.StandardInput.Close(); } catch (Exception) { }
         try { proc.PriorityClass = ProcessPriorityClass.BelowNormal; } catch (Exception) { }
-
         var outTask = proc.StandardOutput.ReadToEndAsync();
         var errTask = proc.StandardError.ReadToEndAsync();
-
         long deadline = Environment.TickCount64 + Math.Max(1000, timeoutMs);
         bool cancelled = false;
         bool timedOut = false;
@@ -1436,7 +1201,6 @@ public static class CaesiumCompressor
             if (SafeAbort(abort)) { cancelled = true; break; }
             if (Environment.TickCount64 > deadline) { timedOut = true; break; }
         }
-
         if (cancelled || timedOut)
         {
             try { proc.Kill(entireProcessTree: true); } catch (Exception) { }
@@ -1445,7 +1209,6 @@ public static class CaesiumCompressor
                 return new CaesiumProcessResult { ExitCode = -1, StdErr = "已取消", Cancelled = true };
             return new CaesiumProcessResult { ExitCode = -1, StdErr = "caesiumclt 压缩超时（30 分钟），已终止" };
         }
-
         string stdOut = "", stdErr = "";
         try
         {
@@ -1454,14 +1217,10 @@ public static class CaesiumCompressor
             if (errTask.IsCompleted) stdErr = errTask.Result ?? "";
         }
         catch (Exception) { }
-
         int exitCode;
         try { exitCode = proc.ExitCode; } catch (Exception) { exitCode = -1; }
         return new CaesiumProcessResult { ExitCode = exitCode, StdOut = stdOut, StdErr = stdErr };
     }
-
-    // ---- 结果汇总与清理 ----
-
     private static string BuildSummary(CaesiumCompressResult r, string? firstError)
     {
         var parts = new List<string>();
@@ -1477,14 +1236,12 @@ public static class CaesiumCompressor
         if (r.NotImage > 0) parts.Add($"排除非图片 {r.NotImage} 个");
         return parts.Count == 0 ? "" : string.Join("，", parts);
     }
-
     private static bool SafeAbort(Func<bool>? abort)
     {
         if (abort == null) return false;
         try { return abort(); }
         catch (Exception) { return false; }
     }
-
     private static long TryLen(string path)
     {
         try
@@ -1497,7 +1254,6 @@ public static class CaesiumCompressor
             return 0;
         }
     }
-
     private static void TryDeleteDir(string dir)
     {
         for (int attempt = 0; attempt < 3; attempt++)
