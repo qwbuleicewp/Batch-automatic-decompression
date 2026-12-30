@@ -12,7 +12,10 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using AutoUnzip.Kernel;
 using Microsoft.Win32;
+
 namespace AutoUnzip;
+
+/// <summary>队列行（DataGrid 绑定模型）。</summary>
 public sealed class QueueRow : INotifyPropertyChanged
 {
     public string Iid { get; init; } = "";
@@ -22,6 +25,7 @@ public sealed class QueueRow : INotifyPropertyChanged
     public string Status { get => _status; set { _status = value; OnChanged(); } }
     private string _detail = "";
     public string Detail { get => _detail; set { _detail = value; OnChanged(); } }
+    // [v3.7.1+] 队列「查重」列（最终解压文件名字 + 哈希值匹配解压记录的结果）与悬停详情
     private string _dupCheck = "";
     public string DupCheck { get => _dupCheck; set { _dupCheck = value; OnChanged(); } }
     private string _dupTip = "";
@@ -32,10 +36,13 @@ public sealed class QueueRow : INotifyPropertyChanged
     public string Password { get => _password; set { _password = value; OnChanged(); } }
     public string? Src { get; set; }
     public string? Output { get; set; }
+
     public event PropertyChangedEventHandler? PropertyChanged;
     private void OnChanged([CallerMemberName] string? name = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
+
+/// <summary>[v3.7.2+] 内置查重页结果条目：一条完整路径（重复组内逐条列出）。</summary>
 public sealed class DupResultItem : INotifyPropertyChanged
 {
     public string GroupKey { get; init; } = "";
@@ -51,30 +58,51 @@ public sealed class DupResultItem : INotifyPropertyChanged
     private void OnChanged([CallerMemberName] string? name = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
+
 public partial class MainWindow : Window
 {
     public AppController Controller { get; }
+
     private readonly ObservableCollection<QueueRow> _queueRows = new();
     private readonly Dictionary<string, QueueRow> _rowMap = new(StringComparer.Ordinal);
     private readonly DispatcherTimer _uiPump;
     private readonly DispatcherTimer _pluginRefresh;
+    // [v4.2.0] 右键菜单/单实例命令：spool 轮询 + 短去抖合并（多选会启动多个进程，需合并成一批）
     private DispatcherTimer? _launchQueueTimer;
     private DispatcherTimer? _externalLaunchDebounce;
     private readonly List<string> _pendingExternalMain = new();
     private readonly Dictionary<string, List<string>> _pendingExternalPlugins = new(StringComparer.OrdinalIgnoreCase);
+    // [v3.2.2+] 标题栏变色闪动计时器（新批次开始前先停掉旧计时器，避免颜色串扰）
     private DispatcherTimer? _flashTimer;
+
     private bool _settingsVisible;
     private bool _ballMode;
     private BallWindow? _ballWindow;
+    // [v3.0.8+] 系统托盘图标（悬浮球保险）：悬浮球模式下主窗口 Hide()，托盘提供可操作入口
+    // [v4.3.0] 兼作「开启系统托盘」后台模式入口：关闭仅隐藏前台、低功耗驻留、解压完成托盘闪烁
     private readonly TrayIcon _trayIcon;
+    // [v4.3.0] 系统托盘后台模式状态
+    private bool _trayHidden;        // 当前处于托盘后台（主窗口 Hide()，仅托盘 + 轻量定时器/后台线程）
+    private bool _forceExit;         // 用户明确退出（托盘菜单「退出程序」），OnClosing 直接真关闭
+    private bool _systemShutdown;    // Windows 关机/注销流程中：不弹确认、直接终止解压并退出
     private bool _pluginSideVisible;
+    // [v3.0.4+] 插件独立窗口（替代原占半页的分屏面板）
     private PluginWindow? _pluginWindow;
+    // [v3.0.3+] 日志默认隐藏（新需求 6）：初值改 false，构造末尾应用隐藏态
     private bool _logVisible = false;
+    // [v3.7.7+] 后台展开拖入项的轻量提示计数（与 Busy 解耦）
     private const string DefaultDropHintText = "⬇  把压缩包 / 文件夹拖到本窗口任意位置（可一次拖多个）  ⬇";
     private int _expandingCount;
+
+    // 设置面板：左侧列菜单 → 右侧内容（键 = 页面名，值 = 内容控件）
     private readonly Dictionary<string, object> _settingsPages = new();
+    // [v3.6.4+] 过滤页拖放记录：窗口级 Preview 拦截，只要「设置 → 过滤」页可见且鼠标在设置面板上，
+    // 拖入的文件/文件夹一律记录哈希（不落入主窗口的入队逻辑）。
     private Action<string[]>? _filterPageDrop;
     private Action<string>? _filterPageHint;
+
+    // [v3.5.0+] 设置页里手动保存型编辑区（密码组 / 优先规则）的未保存状态追踪：
+    // 收起设置面板时统一检查一次，提示是否保存，并刷新设置页与主界面插件下拉。
     private sealed class SettingsDirtyEditor
     {
         public Func<bool> IsDirty { get; init; } = () => false;
@@ -82,14 +110,22 @@ public partial class MainWindow : Window
         public Action Reload { get; init; } = () => { };
     }
     private readonly List<SettingsDirtyEditor> _dirtyEditors = new();
+
+    // 插件面板状态
     private readonly Dictionary<string, PluginPageState> _pluginPages = new();
     private string _currentPluginPage = "默认";
+    // [v3.7.0+] 软件内置的查重插件页（内部键名；下拉显示名见 BuiltinDupDisplayName）
     private const string BuiltinDupPluginName = "查重（内置）";
+    // [v3.7.4] 主窗口插件下拉里显示的名字（不带「（内置）」后缀）
     private const string BuiltinDupDisplayName = "查重";
+
     private readonly List<string> _args;
+
+    // [v3.0.8+] 队列拖出状态机（对应 Python 的 _queue_drag_state / _ext_drag）
     private QueueDragState? _queueDragState;
     private ExternalDragTip? _externalDragTip;
     private Dictionary<IntPtr, string?>? _dragDirCache;
+
     private sealed class QueueDragState
     {
         public double StartX;
@@ -98,6 +134,8 @@ public partial class MainWindow : Window
         public List<string> Iids = new();
         public List<string> Paths = new();
     }
+
+    /// <summary>拖影提示小窗口（对应 Python 的 _ensure_external_drag 顶置提示）。</summary>
     private sealed class ExternalDragTip
     {
         public Window Tip = new()
@@ -105,6 +143,8 @@ public partial class MainWindow : Window
             WindowStyle = WindowStyle.None,
             AllowsTransparency = true,
             Background = System.Windows.Media.Brushes.Transparent,
+            // [v3.2.2+] 旧实现没设 SizeToContent，WPF 默认给无边框 Window 约 860x475 的尺寸，
+            // Label 背景被拉伸铺满整窗，拖动时一大块浅色板挡住整个视野。收缩到文字实际大小。
             SizeToContent = SizeToContent.WidthAndHeight,
             ResizeMode = ResizeMode.NoResize,
             Topmost = true,
@@ -122,6 +162,7 @@ public partial class MainWindow : Window
         };
         public List<string> Paths = new();
         public string? Target;
+
         public ExternalDragTip()
         {
             var border = new Border
@@ -133,31 +174,47 @@ public partial class MainWindow : Window
             Tip.Content = border;
         }
     }
+
     public MainWindow(List<string>? args = null)
     {
         InitializeComponent();
         DropHint.Text = DefaultDropHintText;
+        // [v3.7.4] 设置面板滚轮修复：页面内容统一由外层 SettingsScroller 滚动，
+        // 鼠标停在内部列表/下拉框/多行框上时，若它们自己还能滚就交给它们，否则一律滚动设置页。
         SettingsScroller.PreviewMouseWheel += OnSettingsScrollerPreviewWheel;
+        // [v3.6.4+] 窗口级 Preview 拖放：过滤页显示时优先接管文件拖放（记录哈希），避免被输入框/列表吞掉或误入队列
         AddHandler(PreviewDragOverEvent, new DragEventHandler(OnWindowPreviewDragOver), true);
         AddHandler(PreviewDropEvent, new DragEventHandler(OnWindowPreviewDrop), true);
+        // [v3.2.3+] 标题里的版本号改为跟随 AppInfo，避免 XAML 写死后每次升级都显示旧版本
         Title = $"{AppInfo.WindowTitle} v{AppInfo.AppVersion}";
         _args = args ?? new List<string>();
+
         Controller = new AppController();
+        // [第四节 新想法 3] 恢复「输出位置」勾选状态与自定义目录（settings.json）
         InitOutputDirUi();
         _trayIcon = new TrayIcon(this);
+
         QueueGrid.ItemsSource = _queueRows;
         BuildSettingsPanel();
         BuildPluginPanel();
+        // [v3.0.2+] 插件选择下拉框：填充选项 + 按插件启用状态决定显隐（仅识别，暂不切换插件页）
         RefreshQueuePluginChoices();
         RefreshTopmostButton();
         RefreshStrongButton();
         RefreshBottomButton();
+        // [v3.7.3] 主界面查重按钮 / 队列查重列 随「设置 → 保存」哈希记录总开关显隐
         RefreshDupFeatureUi();
+
+        // 恢复自动刷新下拉选中（auto_refresh 值 → 下拉 index：0=每成功(1) 1=从不(0) 2=队列结束(2)）
         int refreshValue = Controller.Settings.Data.TryGetValue("auto_refresh", out var ar) && int.TryParse(ar?.ToString(), out var arv) ? arv : 1;
         CmbRefresh.SelectedIndex = refreshValue switch { 0 => 1, 2 => 2, _ => 0 };
+
+        // 恢复设置
         var geo = Controller.Settings.Data.TryGetValue("window_geometry", out var g) ? g?.ToString() ?? "" : "";
         if (!string.IsNullOrEmpty(geo)) ApplyGeometry(geo);
         Topmost = Controller.Settings.Data.TryGetValue("always_on_top", out var top) && top is true;
+
+        // 日志头
         Log($"批量自动解压 v{AppInfo.AppVersion}");
         Log("拖拽已就绪：把压缩包 / 文件夹直接拖进窗口即可。");
         var engineName = Controller.Engine.Name;
@@ -165,27 +222,44 @@ public partial class MainWindow : Window
         if (engineName is not ("Bandizip" or "7-Zip"))
             Log("警告：未检测到 Bandizip(bz.exe)，已退回内置引擎；RAR / 加密 7z / 分卷可能无法解压。");
         Log($"运行日志：{Controller.Logger.ModeText}");
+
         Controller.BatchFinished += OnBatchFinished;
+
         _uiPump = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
-        _uiPump.Tick += (_, _) => PumpUi();
+        _uiPump.Tick += (_, _) => { PumpUi(); MaybePauseUiPumpForTray(); };
         _uiPump.Start();
+
         _pluginRefresh = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(800) };
         _pluginRefresh.Tick += (_, _) => PollPluginStatus();
         _pluginRefresh.Start();
+
+        // [v3.0.3+] 应用日志默认隐藏态（新需求 6）：隐藏日志、队列显示「密码」列
         ApplyLogVisibility(_logVisible);
+
         Controller.Start();
+
+        // [v4.2.0] 同步资源管理器右键菜单（Q 主队列 / W 插件队列，受设置 → 常规开关控制）
         try
         {
             var ctxErr = ContextMenuManager.Sync(Controller.Settings);
             if (ctxErr.Length > 0) Log("右键菜单同步失败：" + ctxErr);
         }
         catch (Exception ex) { Log("右键菜单同步失败：" + ex.Message); }
+
+        // [v4.2.0] 单实例命令 spool 轮询 + 去抖合并
         _launchQueueTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
         _launchQueueTimer.Tick += (_, _) => ConsumeLaunchQueue();
         _launchQueueTimer.Start();
         _externalLaunchDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
         _externalLaunchDebounce.Tick += (_, _) => FlushExternalCommands();
+
+        // [v4.3.0] 托盘后台时 UI 泵可能休眠：新任务入队事件负责唤醒；设置已开启系统托盘则启动即显示托盘图标
+        Controller.WorkStarted += OnControllerWorkStarted;
+        if (TrayEnabled && !_trayIcon.Ensure())
+            Log("系统托盘：托盘图标创建失败（关闭窗口将按普通退出处理）");
     }
+
+    // ---------------- 几何 / DPI ----------------
     private void ApplyGeometry(string geo)
     {
         try
@@ -207,6 +281,8 @@ public partial class MainWindow : Window
         }
         catch (Exception) { }
     }
+
+    // ---------------- UI 泵 ----------------
     private void PumpUi()
     {
         while (Controller.UiQueue.TryDequeue(out var msg))
@@ -223,14 +299,17 @@ public partial class MainWindow : Window
                     Controller.OnDone(done.Iid, done.Report);
                     if (_rowMap.TryGetValue(done.Iid, out var r3))
                     {
+                        // [v3.4.0+] 分卷预检失败等场景可用 StatusLabel 直接显示「分卷不完整」
                         r3.Status = done.Report.StatusLabel ?? done.Report.StatusText;
                         r3.Detail = Truncate(done.Report.Detail, 120);
                         r3.Password = done.Report.MatchedPassword;
+                        // [v3.6.0+] 同步成功项最终落点：双击可直接打开产物（此前主队列行 Output 从未赋值）
                         r3.Output = done.Report.OutputPath;
                         r3.Tag = done.Report.Status switch
                         {
                             "success" => "ok", "skipped" => "skip", "failed" => "bad", _ => "",
                         };
+                        // [v3.7.1+] 查重列：成功且有落点时由后台线程填「查重中…」→结果；失败/跳过/取消标未查重
                         if (done.Report.Status == "success" && !string.IsNullOrEmpty(done.Report.OutputPath))
                         {
                             if (r3.DupCheck is "待查重" or "未开启查重")
@@ -255,9 +334,13 @@ public partial class MainWindow : Window
                 case UiMessage.Busy b:
                     Controller.OnBusy(b.Value);   // false 且队列清空时走 FinishBatch → OnBatchFinished → 球落结果态
                     Progress.Visibility = b.Value ? Visibility.Visible : Visibility.Collapsed;
+                    // [v3.2.4+] 旧实现只更新进度条，从未把 busy 态传给悬浮球 —— 转圈动画因此永远不出现。
+                    // 这里在 worker 开始处理（Busy(true)）时驱动球进入转圈；Busy(false) 不手动停，
+                    // 交由上面的 OnBusy→OnBatchFinished→SetState(result) 落最终结果图标（StartSpin 有重入保护）。
                     if (b.Value && _ballMode && _ballWindow != null) _ballWindow.SetState("busy");
                     break;
                 case UiMessage.QueueSrc qs:
+                    // [v3.4.0+] 分卷预检补全后，占位行改用实际首卷路径与文件名
                     if (_rowMap.TryGetValue(qs.Iid, out var qr))
                     {
                         qr.Src = qs.Path;
@@ -265,6 +348,7 @@ public partial class MainWindow : Window
                     }
                     break;
                 case UiMessage.QueuePathUpdated qu:
+                    // [v3.6.0+] 文件夹名去掉括号重命名后，同步队列行的 Src / Output 路径
                     if (_rowMap.TryGetValue(qu.Iid, out var qr2))
                     {
                         if (qu.Src != null) { qr2.Src = qu.Src; qr2.Name = System.IO.Path.GetFileName(qu.Src); }
@@ -272,10 +356,12 @@ public partial class MainWindow : Window
                     }
                     break;
                 case UiMessage.QueueHint qh:
+                    // [v3.7.0+] 解压记录后台线程查明确重复：追加到队列行「说明」列（行已被清掉则忽略）
                     if (_rowMap.TryGetValue(qh.Iid, out var qhRow))
                         qhRow.Detail = Truncate(string.IsNullOrEmpty(qhRow.Detail) ? qh.Text : qhRow.Detail + "；" + qh.Text, 240);
                     break;
                 case UiMessage.QueueDupResult qd:
+                    // [v3.7.1+] 查重线程结果：写入队列「查重」列与悬停详情
                     if (_rowMap.TryGetValue(qd.Iid, out var qdRow))
                     {
                         qdRow.DupCheck = qd.Text;
@@ -283,13 +369,17 @@ public partial class MainWindow : Window
                     }
                     break;
                 case UiMessage.Expanding ex:
+                    // [v3.7.7+] 后台展开中：仅改拖拽提示文字，不动 Busy/Progress，避免 Busy 不配对
                     _expandingCount = Math.Max(0, _expandingCount + (ex.Value ? 1 : -1));
                     DropHint.Text = _expandingCount > 0
                         ? "正在展开拖入项…（枚举与识别在后台进行）"
                         : DefaultDropHintText;
                     break;
                 case UiMessage.QueueAdded qa:
+                    // [v3.0.0+] 建队列行：旧版 AddPaths 只写 Controller.RowInfo，
+                    // UI 的 _queueRows 没有任何新增点，队列永远空白。
                     {
+                        // 拖入新文件时先清掉已完成的行（auto_clear_on_drop），保留排队中/处理中行
                         if (Controller.Settings.Data.TryGetValue("auto_clear_on_drop", out var ac) && ac is true)
                         {
                             var doneRows = _queueRows.Where(r => r.Status is "成功" or "跳过" or "失败" or "已取消").ToList();
@@ -332,6 +422,7 @@ public partial class MainWindow : Window
                     UpdatePluginRowOutput(pro.Name, pro.Iid, pro.Path);
                     break;
                 case UiMessage.PluginActiveRow par:
+                    // [v3.2.0+] 当前处理行：状态列标「处理中…」，过程说明写进该行（替代插件日志区）
                     if (_pluginPages.TryGetValue(par.Name, out var ps))
                     {
                         ps.ActiveIid = par.Iid;
@@ -348,14 +439,19 @@ public partial class MainWindow : Window
             }
         }
     }
+
     private static string Truncate(string s, int n) => s.Length <= n ? s : s[..n];
+
+    // ---------------- 日志 ----------------
     private int _logAppendCount;
+
     public void Log(string text)
     {
         Controller.Logger.Write(text);
         var stamp = DateTime.Now.ToString("HH:mm:ss");
         foreach (var line in (text ?? "").Split('\n'))
             LogBox.AppendText($"[{stamp}] {line}\r\n");
+        // [v3.7.6+] 隐藏时不滚动；并限制日志框历史行数，避免长期运行（尤其日志保存=不保存时）无限增长
         if (_logVisible) LogBox.ScrollToEnd();
         if (++_logAppendCount >= 200)
         {
@@ -365,14 +461,19 @@ public partial class MainWindow : Window
                 LogBox.Text = LogBox.Text[LogBox.GetCharacterIndexFromLineIndex(excess)..];
         }
     }
+
+    // ---------------- 统计 / 按钮状态 ----------------
     private void RefreshStats()
     {
         var s = Controller.Stats;
         LblStats.Text = $"成功 {s["success"]} ｜ 跳过 {s["skipped"]} ｜ 失败 {s["failed"]}";
     }
+
     private void RefreshTopmostButton()
     {
         bool on = Controller.Settings.Data.TryGetValue("always_on_top", out var v) && v is true;
+        // [v3.1.0+] 置顶按钮与插件窗口统一（三-〇-2 第 0 节第 2 条）：
+        // 开 = 绿底 + 白字 + 垂直向下图钉；关 = 灰底 + 黑字 + 斜 45° 图钉（原生 📌）
         BtnTopmost.Background = on ? Brushes.Green : Brushes.LightGray;
         BtnTopmost.Foreground = on ? Brushes.White : Brushes.Black;
         if (on)
@@ -389,6 +490,7 @@ public partial class MainWindow : Window
             BtnTopmost.Content = "📌 置顶：已关闭";
         }
     }
+
     internal void RefreshStrongButton()
     {
         bool on = Controller.Settings.StrongMode;
@@ -396,6 +498,8 @@ public partial class MainWindow : Window
         BtnStrong.Background = on ? Brushes.Green : Brushes.LightGray;
         BtnStrong.Foreground = on ? Brushes.White : Brushes.Black;
     }
+
+    // [v3.6.0+] 直接解压到底模式按钮状态
     internal void RefreshBottomButton()
     {
         bool on = Controller.Settings.BottomMode;
@@ -403,6 +507,8 @@ public partial class MainWindow : Window
         BtnBottom.Background = on ? Brushes.Green : Brushes.LightGray;
         BtnBottom.Foreground = on ? Brushes.White : Brushes.Black;
     }
+
+    // [v3.7.1+] 主界面「查重」开关按钮状态（开=绿底白字；状态持久化在 settings.json 的 queue_dup_check_enable）
     private void RefreshDupCheckButton()
     {
         bool on = Controller.Settings.QueueDupCheckEnabled;
@@ -413,6 +519,9 @@ public partial class MainWindow : Window
             ? "解压成功后在后台线程用最终解压文件的名字+哈希值匹配是否解压过：已开启（点击关闭）"
             : "解压成功后在后台线程用最终解压文件的名字+哈希值匹配是否解压过：已关闭（点击开启）";
     }
+
+    // [v3.7.3] 「设置 → 保存」哈希记录总开关（hash_record_enable）为关时：
+    // 主界面「查重」按钮不显示、队列「查重」列不显示；开启时恢复显示。
     private void RefreshDupFeatureUi()
     {
         bool on = Controller.Settings.HashRecordEnabled;
@@ -420,6 +529,8 @@ public partial class MainWindow : Window
         DupCheckColumn.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
         RefreshDupCheckButton();
     }
+
+    // [v3.7.3] 查重开关变化时同步尚未处理的队列行的「查重」列占位文字
     private void SyncPendingRowDupCheck(bool on)
     {
         foreach (var row in _queueRows)
@@ -428,6 +539,7 @@ public partial class MainWindow : Window
                 row.DupCheck = on ? "待查重" : "未开启查重";
         }
     }
+
     private void OnToggleDupCheck(object sender, RoutedEventArgs e)
     {
         bool on = !Controller.Settings.QueueDupCheckEnabled;
@@ -437,6 +549,9 @@ public partial class MainWindow : Window
         if (on) RecheckCompletedRowsForDup();
         Log($"查重：已{(on ? "开启" : "关闭")}（解压成功后在后台线程用最终解压文件的名字+哈希值匹配是否解压过）");
     }
+
+    // [v3.7.4] 主页面开启查重后：队列里已经解压成功的产物自动补送去匹配双表（blake3/sha256），
+    // 结果写回「查重」列；尚未处理的队列行仍由解压成功后的后台线程自动匹配。
     private void RecheckCompletedRowsForDup()
     {
         if (!Controller.Settings.QueueDupCheckEnabled) return;
@@ -453,6 +568,7 @@ public partial class MainWindow : Window
         }
         if (count > 0) Log($"查重：已把 {count} 个已解压文件送去匹配哈希双表");
     }
+
     private void RefreshPauseButton()
     {
         var paused = Controller.Paused;
@@ -461,8 +577,12 @@ public partial class MainWindow : Window
             ? "继续：重新处理暂停时退回队列的当前项，随后继续队列"
             : "暂停：立即中断当前项并退回队列，继续时重新处理（保留队列与原包）";
     }
+
+    // ---------------- 顶部按钮 ----------------
     private void OnToggleSettings(object sender, RoutedEventArgs e) => ToggleSettingsPanel();
+
     private void OnToggleBall(object sender, RoutedEventArgs e) => ToggleBallMode();
+
     private void OnToggleTopmost(object sender, RoutedEventArgs e)
     {
         bool on = !(Controller.Settings.Data.TryGetValue("always_on_top", out var v) && v is true);
@@ -472,6 +592,7 @@ public partial class MainWindow : Window
         RefreshTopmostButton();
         Log($"窗口置顶已{(on ? "开启" : "关闭")}");
     }
+
     private void OnToggleStrong(object sender, RoutedEventArgs e)
     {
         Controller.Settings.Data["strong_mode"] = !Controller.Settings.StrongMode;
@@ -479,25 +600,33 @@ public partial class MainWindow : Window
         RefreshStrongButton();
         Log($"强转模式已{(Controller.Settings.StrongMode ? "开启" : "关闭")}");
     }
+
+    // [v3.6.0+] 直接解压到底模式：开启后自动静默使用 at(apate)/re(restoreab) 插件解除伪装并逐层解压到底
     private void OnToggleBottom(object sender, RoutedEventArgs e)
     {
         Controller.Settings.Data["bottom_mode"] = !Controller.Settings.BottomMode;
         Controller.Settings.Save();
         RefreshBottomButton();
+        // [v3.6.7+] 同步悬浮球待机表情（开：有干劲的笑脸 / 关：原笑脸）
         RefreshBallFace();
         Log($"到底模式已{(Controller.Settings.BottomMode ? "开启" : "关闭")}");
     }
+
+    // ---------------- 暂停 / 终止 ----------------
     private void OnTogglePause(object sender, RoutedEventArgs e)
     {
         Controller.TogglePause();
         RefreshPauseButton();
     }
+
     private void OnStopAll(object sender, RoutedEventArgs e) => Controller.StopAll();
+
     private void OnClearList(object sender, RoutedEventArgs e)
     {
         if (Controller.Busy) { MessageBox.Show("正在解压，请等当前文件处理完再清空。", "提示", MessageBoxButton.OK, MessageBoxImage.Information); return; }
         ClearListInternal();
     }
+
     private void ClearListInternal()
     {
         _queueRows.Clear();
@@ -509,6 +638,8 @@ public partial class MainWindow : Window
         Controller.Stats["cancelled"] = 0;
         RefreshStats();
     }
+
+    // ---------------- [第四节 新想法 3] 输出位置（原文件夹 / 自定义文件夹） ----------------
     private bool _outputUiReady;
     private void InitOutputDirUi()
     {
@@ -516,6 +647,7 @@ public partial class MainWindow : Window
         TxtCustomOutput.Text = Controller.Settings.OutputCustomDir;
         TxtCustomOutput.TextChanged += (_, _) =>
         {
+            // 实时同步到内存设置：用户填完立即拖入也能生效；失焦时落盘
             Controller.Settings.Data["output_custom_dir"] = TxtCustomOutput.Text.Trim();
             UpdateOutputDirHint();
         };
@@ -523,18 +655,21 @@ public partial class MainWindow : Window
         UpdateOutputDirUi();
         _outputUiReady = true;
     }
+
     private void SaveOutputCustomDir()
     {
         Controller.Settings.Data["output_custom_dir"] = TxtCustomOutput.Text.Trim();
         Controller.Settings.Save();
         UpdateOutputDirHint();
     }
+
     private void UpdateOutputDirUi()
     {
         bool original = ChkOriginalOutput.IsChecked == true;
         CustomOutputRow.Visibility = original ? Visibility.Collapsed : Visibility.Visible;
         UpdateOutputDirHint();
     }
+
     private void UpdateOutputDirHint()
     {
         if (ChkOriginalOutput.IsChecked == true)
@@ -548,6 +683,7 @@ public partial class MainWindow : Window
         TxtOutputHint.Text = note;
         TxtOutputHint.Visibility = string.IsNullOrEmpty(note) ? Visibility.Collapsed : Visibility.Visible;
     }
+
     private void OnOriginalOutputChanged(object sender, RoutedEventArgs e)
     {
         if (!_outputUiReady) return; // 恢复设置时不重复写盘/写日志
@@ -557,6 +693,7 @@ public partial class MainWindow : Window
         UpdateOutputDirUi();
         Log(original ? "输出位置：原文件夹输出。" : "输出位置：自定义输出文件夹。");
     }
+
     private void OnPickCustomOutput(object sender, RoutedEventArgs e)
     {
         var dlg = new OpenFolderDialog { Title = "选择输出文件夹", InitialDirectory = AppPaths.AppRoot() };
@@ -566,6 +703,7 @@ public partial class MainWindow : Window
             SaveOutputCustomDir();
         }
     }
+
     private void OnOpenCustomOutput(object sender, RoutedEventArgs e)
     {
         var dir = TxtCustomOutput.Text.Trim();
@@ -576,11 +714,13 @@ public partial class MainWindow : Window
         }
         ShellInterop.OpenPath(dir);
     }
+
     private void OnCustomOutputDragOver(object sender, DragEventArgs e)
     {
         e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
         e.Handled = true;
     }
+
     private void OnCustomOutputDrop(object sender, DragEventArgs e)
     {
         e.Handled = true;
@@ -598,17 +738,21 @@ public partial class MainWindow : Window
             }
         }
     }
+
     private void OnPickFiles(object sender, RoutedEventArgs e)
     {
         var dlg = new OpenFileDialog { Multiselect = true, Title = "选择压缩包" };
         if (dlg.ShowDialog(this) == true)
             Controller.AddPathsAsync(dlg.FileNames);
     }
+
+    // ---------------- 拖放 ----------------
     private void OnWindowDragOver(object sender, DragEventArgs e)
     {
         e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
         e.Handled = true;
     }
+
     private void OnWindowDrop(object sender, DragEventArgs e)
     {
         if (e.Data.GetDataPresent(DataFormats.FileDrop))
@@ -617,6 +761,8 @@ public partial class MainWindow : Window
             HandleDrop(files.ToList());
         }
     }
+
+    // [v3.6.4+] 过滤页拖放：判断事件位置是否落在「设置 → 过滤」页
     private bool IsOverFilterPage(DragEventArgs e)
     {
         if (!_settingsVisible || _filterPageDrop == null) return false;
@@ -625,6 +771,7 @@ public partial class MainWindow : Window
         var pos = e.GetPosition(SettingsPanel);
         return pos.X >= 0 && pos.Y >= 0 && pos.X <= SettingsPanel.ActualWidth && pos.Y <= SettingsPanel.ActualHeight;
     }
+
     private void OnWindowPreviewDragOver(object sender, DragEventArgs e)
     {
         if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
@@ -633,6 +780,7 @@ public partial class MainWindow : Window
         e.Handled = true;
         _filterPageHint?.Invoke("松开鼠标即可记录哈希（不会加入解压队列）");
     }
+
     private void OnWindowPreviewDrop(object sender, DragEventArgs e)
     {
         if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
@@ -643,23 +791,30 @@ public partial class MainWindow : Window
             _filterPageDrop?.Invoke(files);
         }
     }
+
     private void HandleDrop(List<string> paths)
     {
         if (paths.Count == 0) return;
+        // 若落在插件面板且已启用，则进插件队列
         if (_pluginSideVisible && IsOverPluginPanel())
         {
             AddPluginQueue(paths);
             return;
         }
+        // [v3.7.7+] 目录枚举 / 头尾 sniff / 分卷分组全部移出 UI 线程，完成后一次性回 UI 入队
         Controller.AddPathsAsync(paths);
     }
+
     private bool IsOverPluginPanel()
     {
+        // 用 WPF 原生方式取鼠标屏幕坐标，判断是否落在右侧插件面板
         var p = PointToScreen(Mouse.GetPosition(this));
         var topLeft = PointToScreen(new Point(0, 0));
         var pluginLeft = topLeft.X + ActualWidth - PluginPanel.ActualWidth;
         return p.X >= pluginLeft && p.X <= topLeft.X + ActualWidth && p.Y >= topLeft.Y && p.Y <= topLeft.Y + ActualHeight;
     }
+
+    // ---------------- 队列双击 / 右键 ----------------
     private void OnQueueDoubleClick(object sender, MouseButtonEventArgs e)
     {
         if (QueueGrid.SelectedItem is not QueueRow row) return;
@@ -672,6 +827,7 @@ public partial class MainWindow : Window
         if (target != null && ShellInterop.OpenPath(target)) return;
         MessageBox.Show($"找不到可打开的项目：\n{row.Name}", "无法打开", MessageBoxButton.OK, MessageBoxImage.Information);
     }
+
     private (string? file, string? folder) RowPaths(QueueRow row)
     {
         if (row.Tag == "ok" && row.Output != null)
@@ -686,6 +842,7 @@ public partial class MainWindow : Window
         }
         return (null, null);
     }
+
     private void OnQueueRightClick(object sender, MouseButtonEventArgs e)
     {
         var menu = new ContextMenu();
@@ -711,22 +868,33 @@ public partial class MainWindow : Window
         menu.IsOpen = true;
         e.Handled = true;
     }
+
+    // ==================== 队列拖出到资源管理器（v3.0.8） ====================
+    // 对应 Python 的 _on_queue_button1 / _on_queue_motion / _on_queue_button_release 及
+    // _ensure_external_drag / _finish_external_drag / transfer_paths / drag_done 同步。
+    // 规则：同盘移动、跨盘复制；落点解析按顶层 HWND 缓存；排队中/处理中行不参与拖动；
+    // 移动后不删行，只把 src/output 同步到新落点。
+
     private void OnQueueMouseDown(object sender, MouseButtonEventArgs e)
     {
         QueueGrid.Focus();
+        // 让 DataGrid 原生完成选中（单选/多选），这里只记录拖动起点
         var p = e.GetPosition(null);
         _queueDragState = new QueueDragState { StartX = p.X, StartY = p.Y, Started = false };
     }
+
     private void OnQueueMouseMove(object sender, MouseEventArgs e)
     {
         var state = _queueDragState;
         if (state == null) return;
         if (e.LeftButton != MouseButtonState.Pressed) { StopExternalDrag(); _queueDragState = null; return; }
+
         var p = e.GetPosition(null);
         if (!state.Started)
         {
             if (Math.Abs(p.X - state.StartX) + Math.Abs(p.Y - state.StartY) < 8) return;
             state.Started = true;
+            // 收集选中行：跳过「排队中/处理中」行（已投递给 worker，拖动会造成行与磁盘不同步）
             state.Iids.Clear();
             state.Paths.Clear();
             foreach (QueueRow row in QueueGrid.SelectedItems)
@@ -740,8 +908,10 @@ public partial class MainWindow : Window
                 }
             }
         }
+
         var paths = state.Paths;
         if (paths.Count == 0) { StopExternalDrag(); return; }
+
         var (top, _) = Win32.DropHit((int)p.X, (int)p.Y);
         var own = new WindowInteropHelper(this).Handle;
         if (top != IntPtr.Zero && top != own)
@@ -753,6 +923,7 @@ public partial class MainWindow : Window
             StopExternalDrag();
         }
     }
+
     private void OnQueueMouseUp(object sender, MouseButtonEventArgs e)
     {
         var state = _queueDragState;
@@ -766,6 +937,8 @@ public partial class MainWindow : Window
         _queueDragState = null;
         _dragDirCache = null;
     }
+
+    /// <summary>取一行当前可操作的文件/文件夹路径（优先 output，其次 src）。</summary>
     private string? OperationPathForRow(QueueRow row)
     {
         if (row.Tag == "ok" && row.Output != null && (File.Exists(row.Output) || Directory.Exists(row.Output)))
@@ -774,6 +947,8 @@ public partial class MainWindow : Window
             return row.Src;
         return null;
     }
+
+    /// <summary>显示/更新拖影提示（对应 _ensure_external_drag）。</summary>
     private void EnsureExternalDrag(List<string> paths, int x, int y)
     {
         if (_externalDragTip == null)
@@ -783,13 +958,16 @@ public partial class MainWindow : Window
         }
         var ext = _externalDragTip;
         ext.Paths = new List<string>(paths);
+
         var (top, cls) = Win32.DropHit(x, y);
         string? folder = Win32.DropTargetDirAt(x, y, _dragDirCache!);
+
         string hint;
         if (cls is "Progman" or "WorkerW") hint = "桌面";
         else if (cls is "CabinetWClass" or "ExploreWClass")
             hint = folder != null ? System.IO.Path.GetFileName(folder.TrimEnd('\\', '/')) : "资源管理器窗口";
         else hint = "目标文件夹";
+
         string action;
         if (folder != null)
         {
@@ -798,13 +976,16 @@ public partial class MainWindow : Window
             action = same ? "移动" : "复制";
         }
         else action = "移动/复制";
+
         ext.Target = folder;
         ext.Label.Text = $"{action} {paths.Count} 个项目 → {hint}";
+        // [v3.2.2+] 夹在屏幕工作区内，避免贴边时提示条出屏或压住鼠标落点
         var wa = SystemParameters.WorkArea;
         ext.Tip.Left = Math.Max(wa.Left + 4, Math.Min(x + 16, wa.Right - 220));
         ext.Tip.Top = Math.Max(wa.Top + 4, Math.Min(y + 16, wa.Bottom - 44));
         if (!ext.Tip.IsVisible) ext.Tip.Show();
     }
+
     private void StopExternalDrag()
     {
         if (_externalDragTip != null)
@@ -814,6 +995,8 @@ public partial class MainWindow : Window
         }
         _dragDirCache = null;
     }
+
+    /// <summary>松开在软件外：解析落点后按盘符规则执行，后台线程搬运不卡界面（对应 _finish_external_drag）。</summary>
     private void FinishExternalDrag(int x, int y, ExternalDragTip ext, List<string> paths)
     {
         string? target = ext.Target;
@@ -831,22 +1014,30 @@ public partial class MainWindow : Window
         var dest = target;
         var list = new List<string>(paths);
         Log($"拖出中：{list.Count} 个项目 → {dest}（同盘移动 / 跨盘复制）");
+
         ThreadPool.QueueUserWorkItem(_ =>
         {
             var (results, errors) = Controller.TransferPaths(list, dest);
             Controller.UiQueue.Enqueue(new UiMessage.DragDone(dest, results, errors));
         });
     }
+
+    /// <summary>拖出完成：同步队列行落点（对应 Python 的 drag_done 分支）。</summary>
     private void HandleDragDone(string dest, List<(string src, string dst, string action)> results, List<string> errors)
     {
         int moves = results.Count(r => r.action == "移动");
         int copies = results.Count - moves;
         Log($"拖出完成：移动 {moves} 项、复制 {copies} 项 → {dest}");
         foreach (var err in errors) Log($"拖放失败：{err}");
+
+        // 移动后不删行，把行的 src/output 同步到新落点（双击仍能打开）
         var updates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (src, dst, action) in results)
             if (action == "移动") updates[src] = dst;
+
         int changed = Controller.SyncRowsAfterDrag(results);
+
+        // 同步 UI 行显示名与 Src/Output
         foreach (var row in _queueRows)
         {
             bool touched = false;
@@ -865,6 +1056,7 @@ public partial class MainWindow : Window
         }
         if (changed > 0) Log($"队列已同步到新落点：{changed} 行");
     }
+
     private void OpenSelected(string kind)
     {
         if (QueueGrid.SelectedItem is not QueueRow row) return;
@@ -872,6 +1064,7 @@ public partial class MainWindow : Window
         var target = kind == "file" ? file : folder;
         if (target != null) ShellInterop.OpenPath(target);
     }
+
     private void CopySelected(bool cut)
     {
         var paths = SelectedTargetPaths();
@@ -879,6 +1072,7 @@ public partial class MainWindow : Window
             Log($"已{(cut ? "剪切" : "复制")} {paths.Count} 个项目到剪贴板");
         else Log("没有可复制的项目");
     }
+
     private void DeleteSelected()
     {
         var paths = SelectedTargetPaths();
@@ -891,10 +1085,12 @@ public partial class MainWindow : Window
         }
         Log($"已删除 {ok} 个项目，失败 {fail} 个");
     }
+
     private void PropertiesSelected()
     {
         foreach (var p in SelectedTargetPaths().Take(10)) ShellInterop.ShowProperties(p);
     }
+
     private List<string> SelectedTargetPaths()
     {
         var result = new List<string>();
@@ -907,6 +1103,8 @@ public partial class MainWindow : Window
         }
         return result;
     }
+
+    // ---------------- 清除日志 ----------------
     private void OnClearSuccessLogs(object sender, RoutedEventArgs e)
     {
         if (Controller.Busy) { MessageBox.Show("正在解压，请稍后再清理。", "提示", MessageBoxButton.OK, MessageBoxImage.Information); return; }
@@ -916,6 +1114,7 @@ public partial class MainWindow : Window
         RefreshStats();
         Log($"已清除 {toRemove.Count} 个成功记录");
     }
+
     private void OnClearAllLogs(object sender, RoutedEventArgs e)
     {
         if (Controller.Busy) { MessageBox.Show("正在解压，请稍后再清理。", "提示", MessageBoxButton.OK, MessageBoxImage.Information); return; }
@@ -924,15 +1123,21 @@ public partial class MainWindow : Window
         Controller.Logger.Clear();
         Log("已清空全部日志与队列");
     }
+
     private void OnAutoRefreshChanged(object sender, SelectionChangedEventArgs e)
     {
         if (CmbRefresh.SelectedIndex < 0) return;
+        // 下拉顺序：0=每成功一个后(1)  1=从不(0)  2=队列结束后(2) → 映射回 auto_refresh 值
         int value = CmbRefresh.SelectedIndex switch { 1 => 0, 2 => 2, _ => 1 };
         Controller.Settings.Data["auto_refresh"] = value;
         Controller.Settings.Save();
         Controller.Logger.Write($"自动刷新已设为：{(value switch { 0 => "从不", 2 => "队列结束后", _ => "每成功一个后" })}");
     }
+
+    // [v3.0.3+] 记住显示态的日志高度，隐藏→显示时还原，避免被最小化
     private GridLength _shownLogHeight = new(1, GridUnitType.Star);
+
+    /// <summary>应用日志显示/隐藏态：隐藏时收起日志框、队列补「密码」列；显示时还原高度。</summary>
     private void ApplyLogVisibility(bool show)
     {
         _logVisible = show;
@@ -945,6 +1150,7 @@ public partial class MainWindow : Window
         }
         else
         {
+            // 隐藏前记下当前显示高度（GridSplitter 拖过后的实际值）
             if (LogRow.Height.GridUnitType == GridUnitType.Star && LogRow.Height.Value > 0)
                 _shownLogHeight = LogRow.Height;
             LogBox.Visibility = Visibility.Collapsed;
@@ -953,7 +1159,10 @@ public partial class MainWindow : Window
             BtnToggleLog.Content = "显示日志";
         }
     }
+
     private void OnToggleLog(object sender, RoutedEventArgs e) => ApplyLogVisibility(!_logVisible);
+
+    // ---------------- 批次结束 ----------------
     private void OnBatchFinished(string result)
     {
         if (_ballMode && _ballWindow != null)
@@ -961,13 +1170,23 @@ public partial class MainWindow : Window
             _ballWindow.SetState(result);
             return;
         }
+        // [v4.3.0] 系统托盘后台（没有前台窗口）：仅托盘图标闪烁，不闪任务栏/标题栏
+        if (_trayHidden)
+        {
+            _trayIcon.Flash(result);
+            Log("系统托盘：后台批次结束，已在托盘闪烁提示图标（双击 exe 或托盘图标可恢复前台）");
+            Win32.TrimWorkingSet();
+            return;
+        }
         var color = result switch { "success" => "#86e39a", "failed" => "#f4a1a1", _ => "#f7dc84" };
         FlashTitlebar(color);
     }
+
     private void FlashTitlebar(string color)
     {
         var hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd == IntPtr.Zero) return;
+        // [v3.2.2+] 先停掉上一批未结束的闪动，避免两个 timer 交替写标题栏颜色
         _flashTimer?.Stop();
         Win32.SetTitlebarColor(hwnd, color);   // 立即上色，保证首帧就是结果色
         Win32.FlashTaskbar(hwnd, 3);           // 只闪任务栏按钮，不再用 FLASHW_CAPTION 覆盖标题栏
@@ -984,33 +1203,78 @@ public partial class MainWindow : Window
         _flashTimer = timer;
         timer.Start();
     }
+
+    // ---------------- 窗口事件 ----------------
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+        // [v4.3.0] 挂钩窗口消息：Windows 关机/注销时立即终止解压并退出，避免「应用阻止关机」
+        try
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            HwndSource.FromHwnd(hwnd)?.AddHook(WndProc);
+        }
+        catch (Exception) { }
+    }
+
+    private const int WM_QUERYENDSESSION = 0x0011;
+    private const int WM_ENDSESSION = 0x0016;
+
+    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WM_QUERYENDSESSION)
+        {
+            // 先立即终止解压并停掉后台计时器/托盘（不阻塞），返回 TRUE 同意系统结束会话
+            PrepareForSystemShutdown();
+            return new IntPtr(1);
+        }
+        if (msg == WM_ENDSESSION)
+        {
+            if (wParam != IntPtr.Zero)
+            {
+                // 会话确实结束：立即退出进程，绝不让系统等待（避免出现「某某应用阻止关机」）
+                PrepareForSystemShutdown();
+                try { Environment.Exit(0); } catch (Exception) { }
+            }
+            return IntPtr.Zero;
+        }
+        return IntPtr.Zero;
+    }
+
     private void OnClosing(object? sender, CancelEventArgs e)
     {
-        if (Controller.Busy)
+        // [v4.3.0] 开启系统托盘：点关闭仅关闭前台（隐藏主窗口），后台低功耗驻留；悬浮球模式不拦截
+        if (!_systemShutdown && !_forceExit && TrayEnabled && TryHideToTray(e))
+            return;
+
+        // 关机/注销流程不弹确认框（直接终止解压），普通退出才询问
+        if (!_systemShutdown && Controller.Busy)
         {
             var r = MessageBox.Show("正在解压，确定要中断并退出吗？", "确认退出", MessageBoxButton.YesNo, MessageBoxImage.Question);
             if (r != MessageBoxResult.Yes) { e.Cancel = true; return; }
         }
-        if (!_ballMode)
-        {
-            var geo = $"{Width:F0}x{Height:F0}+{Left:F0}+{Top:F0}";
-            Controller.Settings.Data["window_geometry"] = geo;
-        }
+        // 保存几何
+        if (!_ballMode) SaveWindowGeometry();
         StopDupCheckService();
         Controller.Shutdown();
         Controller.Settings.Save();
         _trayIcon.Dispose();
     }
+
+    // ==================== 设置面板 ====================
     public void ToggleSettingsPanel()
     {
         if (!_settingsVisible)
         {
+            // [v3.5.0+] 打开前重建设置页：读取最新磁盘状态（外部新增的插件、外部改过的密码/规则等）
             BuildSettingsPanel();
             _settingsVisible = true;
             SettingsPanel.Visibility = Visibility.Visible;
             BtnSettings.Content = "⚙ 设置（收起）";
             return;
         }
+
+        // [v3.5.0+] 收起前检查未保存的编辑（密码组 / 优先规则）：只提示一次
         var dirty = _dirtyEditors.Where(e => e.IsDirty()).ToList();
         if (dirty.Count > 0)
         {
@@ -1026,27 +1290,38 @@ public partial class MainWindow : Window
                 foreach (var e in dirty) e.Reload();
             }
         }
+
         _settingsVisible = false;
         SettingsPanel.Visibility = Visibility.Collapsed;
         BtnSettings.Content = "⚙ 设置";
+
+        // [v3.5.0+] 收起后刷新一次：重建设置页回显已保存/最新状态，并刷新主界面插件下拉
+        // （修复外部新加插件后主页面下拉不显示、必须开关一次「启用插件」才刷新的问题）
         BuildSettingsPanel();
         RefreshQueuePluginChoices();
+        // [v4.2.0] 插件增删后刷新右键菜单 W 子菜单
         try { ContextMenuManager.Sync(Controller.Settings); } catch (Exception) { }
     }
+
     private void BuildSettingsPanel()
     {
+        // 重建前记住当前选中的栏目，刷新后切回同一栏
         var selectedName = SettingsNav.SelectedItem as string;
-        var builders = new (string name, Func<TabItem> build)[]
+        // 左侧列 + 右侧内容（参考 Bandizip 设置页）：常规/保存/密码/过滤/规则/插件/关于；
+        // [v4.3.3] 「压缩图片」页由插件触发显示：仅当 mod/caesiumclt 存在（或已配置可用 caesium 引擎）时才加入导航，
+        // 未安装该插件的 over 发布包不会再显示该页。
+        var builders = new List<(string name, Func<TabItem> build)>
         {
             ("常规", BuildGeneralTab),
             ("保存", BuildRecordsTab),
-            ("压缩图片", BuildCaesiumTab),
             ("密码", BuildPasswordTab),
             ("过滤", BuildFilterTab),
             ("规则", BuildRulesTab),
             ("插件", BuildPluginTab),
             ("关于", BuildAboutTab),
         };
+        if (CaesiumPluginPresent())
+            builders.Insert(2, ("压缩图片", BuildCaesiumTab));
         _settingsPages.Clear();
         _dirtyEditors.Clear();
         _filterPageDrop = null;
@@ -1059,16 +1334,20 @@ public partial class MainWindow : Window
         }
         int selected = selectedName != null ? SettingsNav.Items.IndexOf(selectedName) : -1;
         SettingsNav.SelectedIndex = selected >= 0 ? selected : 0;
+        // [v3.7.3] 保存页记录总开关变化后同步主界面「查重」按钮 / 队列查重列显隐与按钮状态
         RefreshDupFeatureUi();
     }
+
     private void OnSettingsNavChanged(object sender, SelectionChangedEventArgs e)
     {
         if (SettingsNav.SelectedItem is string name && _settingsPages.TryGetValue(name, out var content))
             SettingsContent.Content = content;
     }
+
     private TabItem BuildGeneralTab()
     {
         var panel = new StackPanel { Margin = new Thickness(8) };
+        // [v3.7.0+] 原「运行日志保存」独立到「设置 → 保存」页（v3.7.1 起标签名为「保存」，原「记录」），常规页不再放
         void AddCheck(string text, string key, bool def = false)
         {
             var cb = new CheckBox { Content = text, Margin = new Thickness(0, 4, 0, 0), IsChecked = Controller.Settings.Data.TryGetValue(key, out var v) && v is true };
@@ -1076,6 +1355,8 @@ public partial class MainWindow : Window
             cb.Unchecked += (_, _) => { Controller.Settings.Data[key] = false; Controller.Settings.Save(); };
             panel.Children.Add(cb);
         }
+
+        // [v3.0.0+] 常规项按需求 5 校正：overwrite 改名；移除 bad_report 整项；其余默认值已在 AppInfo 对齐
         AddCheck("删除压缩包时放进回收站（取消 = 彻底删除）", "recycle_bin");
         AddCheck("解压时同名文件时覆盖（取消 = 跳过同名）", "overwrite");
         AddCheck("工具报警告时保留压缩包（更安全）", "keep_on_warning");
@@ -1086,9 +1367,27 @@ public partial class MainWindow : Window
         AddCheck("从文件名/文件夹名的 () （）里提取密码优先尝试（含开头/结尾 6 种括号情形）", "name_password");
         AddCheck("成功后自动加入密码组", "name_password_add");
         AddCheck("允许同时打开多个窗口", "allow_multi_instance");
+
+        // [v4.3.0] 系统托盘：关闭仅隐藏前台、后台低功耗驻留；再次双击 exe 恢复前台（同一进程，队列保留）
+        var trayCb = new CheckBox
+        {
+            Content = "开启系统托盘（关闭主窗口仅关闭前台，后台低功耗驻留；解压完成托盘图标闪烁，再次双击 exe 恢复前台）",
+            Margin = new Thickness(0, 4, 0, 0),
+            IsChecked = TrayEnabled,
+            ToolTip = "开启后：点关闭按钮只隐藏主窗口，进程在系统托盘后台运行（低功耗、低内存）；" +
+                      "右键 Q 仍可正常入队并静默解压，完成时若前台未打开则仅在托盘闪烁图标；" +
+                      "再次双击 exe（或托盘图标）恢复前台，同一进程、队列不刷新；" +
+                      "托盘右键「退出程序」可随时退出；Windows 关机/注销时自动终止解压并退出，不会阻止关机",
+        };
+        trayCb.Checked += (_, _) => ApplyTraySetting(true);
+        trayCb.Unchecked += (_, _) => ApplyTraySetting(false);
+        panel.Children.Add(trayCb);
+
+        // [v4.2.0] 加速 / 并行 / 右键菜单开关（具体并发与内存门槛仍由自适应算法识别）
         AddCheck("开启运行内存加速（内置解码 + 环形缓冲，自动按可用内存判定）", "mem_accel_enable");
         AddCheck("开启多线程并行碰撞密码（自动按 CPU / 内存限流）", "password_parallel_enable");
         AddCheck("开启不同盘并发解压（同盘严格串行，下次启动生效）", "extract_parallel_enable");
+
         var ctxCb = new CheckBox
         {
             Content = "在资源管理器右键菜单添加「自动解压队列(Q) / 插件队列(W)」",
@@ -1110,11 +1409,40 @@ public partial class MainWindow : Window
         ctxCb.Checked += (_, _) => ApplyContextMenuSetting(true);
         ctxCb.Unchecked += (_, _) => ApplyContextMenuSetting(false);
         panel.Children.Add(ctxCb);
+
         return new TabItem { Header = "常规", Content = panel };
     }
+
+    // [v4.3.0] 设置-常规「开启系统托盘」开关：即时生效（建/销毁托盘图标、写 settings.json）
+    private void ApplyTraySetting(bool on)
+    {
+        Controller.Settings.Data["tray_enable"] = on;
+        Controller.Settings.Save();
+        if (on)
+        {
+            var ok = _trayIcon.Ensure();
+            _trayIcon.SetTrayTip(_trayHidden);
+            Log(ok
+                ? "系统托盘：已开启（关闭主窗口将仅隐藏前台，后台低功耗驻留；再次双击 exe 可恢复前台）"
+                : "系统托盘：已开启，但托盘图标创建失败（关闭主窗口仍按普通退出处理）");
+        }
+        else
+        {
+            _trayHidden = false;
+            if (_ballMode) _trayIcon.SetTrayTip(false);
+            else _trayIcon.Dispose();
+            Log("系统托盘：已关闭（关闭主窗口将直接退出程序）");
+        }
+    }
+
+    // [v3.7.0+] 设置 → 保存（原「记录」）：运行日志保存独立页 + 解压哈希记录（Blake3+SHA256 双表）+ 排查文件夹
+    // [v3.7.3] 去掉无实际效果的「双表独立保存」开关（3.7.2 起双表已是唯一格式）并精简重复说明；
+    // 总开关关闭时下方依赖项全部灰显禁用，主界面查重按钮与队列查重列同时隐藏。
     private TabItem BuildRecordsTab()
     {
         var panel = new StackPanel { Margin = new Thickness(8) };
+
+        // [v4.2.2] 实验功能标识
         panel.Children.Add(new TextBlock
         {
             Text = "实验功能（未完善）：本页功能可能不稳定或有数据风险，请谨慎使用",
@@ -1123,6 +1451,8 @@ public partial class MainWindow : Window
             Margin = new Thickness(0, 0, 0, 8),
             TextWrapping = TextWrapping.Wrap,
         });
+
+        // 1) 运行日志保存（从「常规」页独立出来）
         var logLine = new DockPanel();
         logLine.Children.Add(new TextBlock { Text = "运行日志保存：", VerticalAlignment = VerticalAlignment.Center });
         var cmbLog = new ComboBox { Width = 120, Margin = new Thickness(6, 0, 0, 0) };
@@ -1138,6 +1468,8 @@ public partial class MainWindow : Window
         };
         logLine.Children.Add(cmbLog);
         panel.Children.Add(logLine);
+
+        // 2) 解压哈希记录总开关（关闭时下方依赖项灰显禁用；主界面查重按钮与队列查重列随之隐藏）
         var chkEnable = new CheckBox
         {
             Content = "解压成功后记录哈希（Blake3 + SHA256）并做查重提醒",
@@ -1146,6 +1478,8 @@ public partial class MainWindow : Window
             FontWeight = FontWeights.SemiBold,
         };
         panel.Children.Add(chkEnable);
+
+        // 依赖区：控件 IsEnabled=false 自动灰显，TextBlock 标签/提示手动切灰
         var dependent = new StackPanel();
         panel.Children.Add(dependent);
         var enabledBrush = new SolidColorBrush(Color.FromRgb(0x22, 0x22, 0x22));
@@ -1158,6 +1492,10 @@ public partial class MainWindow : Window
             dependent.Children.Add(tb);
             return tb;
         }
+
+        // [v3.7.3] 原「双表独立保存」勾选已删除（3.7.2 起 blake3_records.json + sha256_records.json 双表恒开，
+        // 勾选无效果，属多余设计）；hash_record_dual_format 键仅保留兼容旧 settings.json。
+        // [v3.7.1+] 有记录重复时在本次解压文件夹生成 重复.bat（双击跳转到重复文件所在文件夹）
         var chkBat = new CheckBox
         {
             Content = "查明确重复时在解压文件夹生成「重复.bat」（双击跳转到重复文件夹；单文件结果跳过）",
@@ -1167,8 +1505,11 @@ public partial class MainWindow : Window
         chkBat.Checked += (_, _) => { Controller.Settings.Data["dup_jump_bat_enable"] = true; Controller.Settings.Save(); };
         chkBat.Unchecked += (_, _) => { Controller.Settings.Data["dup_jump_bat_enable"] = false; Controller.Settings.Save(); };
         dependent.Children.Add(chkBat);
+
         var recordInfo = MutedHint("当前：" + Controller.HashRecordSummary());
         dependent.Children.Add(recordInfo);
+
+        // 3) 记录目录
         AddLabel("记录目录（留空 = 程序目录）：", 8);
         var dirLine = new DockPanel();
         var btnOpenDir = new Button { Content = "打开", Padding = new Thickness(8, 1, 8, 1) };
@@ -1211,6 +1552,8 @@ public partial class MainWindow : Window
         dirLine.Children.Add(btnBrowseDir);
         dirLine.Children.Add(dirBox);
         dependent.Children.Add(dirLine);
+
+        // 4) 名字配对阈值
         AddLabel("解压完成提醒阈值（文件夹名匹配且内部文件名命中 ≥）：", 10);
         var thrLine = new DockPanel();
         var cmbThr = new ComboBox { Width = 70 };
@@ -1228,6 +1571,8 @@ public partial class MainWindow : Window
         };
         thrLine.Children.Add(cmbThr);
         dependent.Children.Add(thrLine);
+
+        // 5) 排查文件夹（仅名字配对）
         AddLabel("排查文件夹（内置查重页扫描其中「缓存里没有的新文件」，仅按文件名配对）：", 10);
         var folderList = new ListBox { Height = 90 };
         void RefreshFolders()
@@ -1266,6 +1611,10 @@ public partial class MainWindow : Window
         folderBtns.Children.Add(btnAddFolder);
         folderBtns.Children.Add(btnDelFolder);
         dependent.Children.Add(folderBtns);
+
+        // [v3.7.2+] 原「恢复内置查重插件页」按钮已移除：该页内置且不可删除，
+        // 仅由「开启哈希记录」开关控制其在主窗口插件下拉中的显示。
+
         void ApplyDependentState()
         {
             bool on = chkEnable.IsChecked == true;
@@ -1290,14 +1639,34 @@ public partial class MainWindow : Window
         chkEnable.Checked += (_, _) => ApplyMaster(true);
         chkEnable.Unchecked += (_, _) => ApplyMaster(false);
         ApplyDependentState();
+
+        // 7) 说明（精简：去掉与上方开关/按钮重复的描述）
         panel.Children.Add(MutedHint(
             "记录以两张独立表保存：blake3_records.json 与 sha256_records.json（字段 path / modified_date / size / hash），按路径一一对应；" +
             "只有 Blake3 与 SHA256 两表都一致才算「确认重复」，CRC32 不参与判重。旧版 unzip_records.json/.bin 首次启动自动迁移。\n" +
             "Krokiet 缓存读取 %LOCALAPPDATA%\\Qarmin\\Czkawka\\cache 下的 cache_duplicates_Blake3_120.bin（优先）/ .json（回退），不读 prehash 缓存；其命中只列「疑似重复」。\n" +
             "Everything 直连：本机 Everything 在后台运行即可（官方 SDK 内置，无需 es.exe），扫描一遍校准在线状态；没有 Everything 时只按记录值配对。\n" +
             "内置「查重」插件页不可删除、设置-插件不显示；仅本页开启记录时出现在主窗口插件下拉，主界面「查重」按钮与队列「查重」列也只在本页开启时显示。"));
+
         return new TabItem { Header = "保存", Content = panel };
     }
+
+    /// <summary>[v4.3.3] 压缩图片功能由插件触发显示：程序目录或数据目录存在 mod/caesiumclt（或已配置可用 caesium 引擎）才显示设置页。</summary>
+    private bool CaesiumPluginPresent()
+    {
+        try
+        {
+            if (System.IO.Directory.Exists(System.IO.Path.Combine(AppPaths.AppRoot(), "mod", "caesiumclt"))) return true;
+            if (System.IO.Directory.Exists(System.IO.Path.Combine(AppPaths.PickDataDir(), "mod", "caesiumclt"))) return true;
+            return CaesiumCompressor.LocateExe(Controller.Settings) != null;
+        }
+        catch (Exception) { return false; }
+    }
+
+    // ==================== [v4.0.4+] 设置 → 压缩图片（CaesiumCLT，默认关闭） ====================
+    // 版式参考 Caesium 原版三页：压缩选项 / 图片尺寸 / 输出；总开关关闭时下方整页灰显。
+    // 自动流水线（解压）：Processor.FinishExtraction 在 stage 内原位压缩图片后再落点，只接受更小的结果；
+    // imgzip 伪装：ImgZipMaker 拼「封面 + zip」前先用同一套参数压缩封面。
     private TabItem BuildCaesiumTab()
     {
         var settings = Controller.Settings;
@@ -1323,7 +1692,10 @@ public partial class MainWindow : Window
             settings.Data[key] = val;
             settings.Save();
         }
+
         var root = new StackPanel { Margin = new Thickness(8) };
+
+        // [v4.2.2] 实验功能标识
         root.Children.Add(new TextBlock
         {
             Text = "实验功能（未完善）：本页功能可能不稳定或有数据风险，请谨慎使用",
@@ -1332,6 +1704,8 @@ public partial class MainWindow : Window
             Margin = new Thickness(0, 0, 0, 8),
             TextWrapping = TextWrapping.Wrap,
         });
+
+        // ---- 总开关 + 引擎状态 ----
         var chkMaster = new CheckBox
         {
             Content = "开启图片压缩（解压时压缩图片并随解压产物写入最终输出文件夹；imgzip 伪装前也先压缩封面；自动跳过非图片与伪装图片）",
@@ -1341,8 +1715,11 @@ public partial class MainWindow : Window
         root.Children.Add(chkMaster);
         var statusText = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 8) };
         root.Children.Add(statusText);
+
         var body = new StackPanel();
         root.Children.Add(body);
+
+        // ---- 原版三页（内嵌 TabControl：压缩选项 / 图片尺寸 / 输出） ----
         var tabs = new TabControl
         {
             Background = Brushes.White,
@@ -1351,12 +1728,15 @@ public partial class MainWindow : Window
             Padding = new Thickness(8, 6, 8, 8),
         };
         body.Children.Add(tabs);
+
         GroupBox Group(string header) => new()
         {
             Header = header,
             Margin = new Thickness(0, 0, 0, 8),
             Padding = new Thickness(8, 2, 8, 6),
         };
+
+        // 滑块 + 数字框联动行（改数字/拖滑块都立即写 settings.json）
         void AddSliderRow(StackPanel parent, string label, string key, int def, int min, int max, out Slider slider, out TextBox box)
         {
             var line = new Grid { Margin = new Thickness(0, 3, 0, 3) };
@@ -1425,6 +1805,8 @@ public partial class MainWindow : Window
             slider = sl;
             box = tb;
         }
+
+        // 标签 + 下拉框行
         ComboBox AddCombo(StackPanel parent, string label, string key, string def, (string Text, string Value)[] items)
         {
             var line = new Grid { Margin = new Thickness(0, 3, 0, 3) };
@@ -1452,6 +1834,7 @@ public partial class MainWindow : Window
             parent.Children.Add(line);
             return cmb;
         }
+
         CheckBox AddCheck(StackPanel parent, string text, string key, bool def, double top = 4)
         {
             var cb = new CheckBox
@@ -1465,8 +1848,12 @@ public partial class MainWindow : Window
             parent.Children.Add(cb);
             return cb;
         }
+
+        // ================= 页 1：压缩选项 =================
         var optPanel = new StackPanel();
         tabs.Items.Add(new TabItem { Header = "压缩选项", Content = optPanel });
+
+        // 模式：与原版一致的下拉（当前 CaesiumCLT 仅按质量/无损两档，无损压缩见底部勾选）
         var modeBox = Group("模式");
         var modePanel = new StackPanel();
         var cmbMode = new ComboBox { Margin = new Thickness(0, 0, 0, 2) };
@@ -1476,6 +1863,8 @@ public partial class MainWindow : Window
         modePanel.Children.Add(cmbMode);
         modeBox.Content = modePanel;
         optPanel.Children.Add(modeBox);
+
+        // JPEG
         var jpegBox = Group("JPEG");
         var jpegPanel = new StackPanel();
         AddSliderRow(jpegPanel, "图片质量", "caesium_jpeg_quality", 50, 0, 100, out _, out _);
@@ -1486,6 +1875,8 @@ public partial class MainWindow : Window
         AddCheck(jpegPanel, "渐进式（取消勾选 = 基线 JPEG / --jpeg-baseline）", "caesium_jpeg_progressive", true, 2);
         jpegBox.Content = jpegPanel;
         optPanel.Children.Add(jpegBox);
+
+        // PNG
         var pngBox = Group("PNG");
         var pngPanel = new StackPanel();
         AddSliderRow(pngPanel, "图片质量", "caesium_png_quality", 50, 0, 100, out var pngQualitySlider, out var pngQualityBox);
@@ -1501,11 +1892,15 @@ public partial class MainWindow : Window
         pngPanel.Children.Add(pngOptHint);
         pngBox.Content = pngPanel;
         optPanel.Children.Add(pngBox);
+
+        // WebP
         var webpBox = Group("WebP");
         var webpPanel = new StackPanel();
         AddSliderRow(webpPanel, "图片质量", "caesium_webp_quality", 50, 0, 100, out _, out _);
         webpBox.Content = webpPanel;
         optPanel.Children.Add(webpBox);
+
+        // TIFF（仅保留原版外观：CaesiumCLT 不支持 TIFF 压缩，实际跳过 TIFF 文件）
         var tiffBox = Group("TIFF（仅界面保留，实际跳过 TIFF）");
         var tiffPanel = new StackPanel();
         AddCombo(tiffPanel, "方法", "caesium_tiff_method", "Deflate", new[]
@@ -1522,8 +1917,11 @@ public partial class MainWindow : Window
         });
         tiffBox.Content = tiffPanel;
         optPanel.Children.Add(tiffBox);
+
+        // 底部：无损压缩 / 保留元数据
         var chkLossless = AddCheck(optPanel, "无损压缩（勾选后按无损模式压缩，PNG 图片质量与优化级别灰显）", "caesium_lossless", false, 2);
         AddCheck(optPanel, "保留元数据（-e --keep-orientation；默认去掉 EXIF 以减小体积）", "caesium_keep_metadata", false);
+
         void ApplyLossless()
         {
             bool lossless = chkLossless.IsChecked == true;
@@ -1536,6 +1934,8 @@ public partial class MainWindow : Window
         chkLossless.Checked += (_, _) => ApplyLossless();
         chkLossless.Unchecked += (_, _) => ApplyLossless();
         ApplyLossless();
+
+        // ================= 页 2：图片尺寸 =================
         var sizePanel = new StackPanel();
         tabs.Items.Add(new TabItem { Header = "图片尺寸", Content = sizePanel });
         var resizeMode = GetStr("caesium_resize_mode", "keep");
@@ -1599,8 +1999,11 @@ public partial class MainWindow : Window
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 6, 0, 0),
         });
+
+        // ================= 页 3：输出 =================
         var outPanel = new StackPanel();
         tabs.Items.Add(new TabItem { Header = "输出", Content = outPanel });
+
         outPanel.Children.Add(new TextBlock
         {
             Text = "输出文件夹（仅手动压缩用；自动解压时按解压的输出位置：指定了输出文件夹 → 压缩结果写入「指定文件夹\\包名\\」，否则随解压产物写回原文件夹）",
@@ -1631,9 +2034,12 @@ public partial class MainWindow : Window
         outDirLine.Children.Add(txtOutDir);
         outDirLine.Children.Add(btnOutDir);
         outPanel.Children.Add(outDirLine);
+
         var chkSameFolder = AddCheck(outPanel, "输出到原文件夹（勾选后输出写在每个图片所在目录）", "caesium_same_folder", true, 2);
         AddCheck(outPanel, "保留目录结构（手动压缩且未输出到原文件夹时，按原相对目录结构写出）", "caesium_keep_structure", true);
         AddCheck(outPanel, "如果输出文件大于源文件就跳过（--min-savings 10%，防止越压越大）", "caesium_skip_bigger", true);
+
+        // 移动原始文件：勾选 + 下拉（永久删除 / 回收站）；取消勾选写空串 = 不移动原文件
         var moveRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
         var moveItems = new[] { ("永久删除", "delete"), ("移到回收站", "recycle") };
         var curMove = GetStr("caesium_move_original", "delete");
@@ -1659,6 +2065,7 @@ public partial class MainWindow : Window
         moveRow.Children.Add(chkMove);
         moveRow.Children.Add(cmbMove);
         outPanel.Children.Add(moveRow);
+
         outPanel.Children.Add(new TextBlock { Text = "保留文件时间：", Margin = new Thickness(0, 8, 0, 0) });
         var timeRow = new WrapPanel { Margin = new Thickness(0, 2, 0, 0) };
         CheckBox TimeCheck(string text, string key, bool def)
@@ -1673,6 +2080,7 @@ public partial class MainWindow : Window
         TimeCheck("修改时间", "caesium_keep_time_modified", true);
         TimeCheck("访问时间", "caesium_keep_time_accessed", true);
         outPanel.Children.Add(timeRow);
+
         AddCombo(outPanel, "格式", "caesium_format", "original", new[]
         {
             ("和输入保持一致", "original"), ("JPEG", "jpeg"), ("PNG", "png"), ("WebP", "webp"),
@@ -1689,6 +2097,7 @@ public partial class MainWindow : Window
         txtSuffix.LostFocus += (_, _) => SaveKey("caesium_suffix", txtSuffix.Text.Trim());
         suffixPanel.Children.Add(txtSuffix);
         outPanel.Children.Add(suffixPanel);
+
         outPanel.Children.Add(new TextBlock
         {
             Text = "说明：解压自动压缩先在临时解压目录内原位压缩，再随解压产物落点（不改变解压目录结构）；" +
@@ -1701,6 +2110,8 @@ public partial class MainWindow : Window
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 8, 0, 0),
         });
+
+        // 输出到原文件夹勾选时禁用输出文件夹输入
         void ApplySameFolder()
         {
             bool same = chkSameFolder.IsChecked == true;
@@ -1710,6 +2121,8 @@ public partial class MainWindow : Window
         chkSameFolder.Checked += (_, _) => ApplySameFolder();
         chkSameFolder.Unchecked += (_, _) => ApplySameFolder();
         ApplySameFolder();
+
+        // ---- 底部：手动压缩按钮 + 说明 ----
         var manualRow = new WrapPanel { Margin = new Thickness(0, 2, 0, 6) };
         var btnManual = new Button { Content = "手动压缩所选图片…", Padding = new Thickness(10, 2, 10, 2) };
         btnManual.Click += OnCaesiumManualCompress;
@@ -1721,6 +2134,7 @@ public partial class MainWindow : Window
         btnCheck.Click += (_, _) => RefreshCaesiumStatus(statusText);
         manualRow.Children.Add(btnCheck);
         body.Children.Add(manualRow);
+
         body.Children.Add(new TextBlock
         {
             Text = "压缩引擎：CaesiumCLT v1.5.0（MIT 开源，caesiumclt.exe 放在程序目录 mod\\caesiumclt\\ 下）。" +
@@ -1730,6 +2144,7 @@ public partial class MainWindow : Window
             FontSize = 11,
             TextWrapping = TextWrapping.Wrap,
         });
+
         void ApplyMaster()
         {
             bool on = chkMaster.IsChecked == true;
@@ -1750,8 +2165,11 @@ public partial class MainWindow : Window
         };
         ApplyMaster();
         RefreshCaesiumStatus(statusText);
+
         return new TabItem { Header = "压缩图片", Content = root };
     }
+
+    /// <summary>[v4.0.4+] 压缩图片页：刷新引擎状态文字（找到 / 未找到 caesiumclt.exe）。</summary>
     private void RefreshCaesiumStatus(TextBlock statusText)
     {
         var exe = CaesiumCompressor.LocateExe(Controller.Settings);
@@ -1766,6 +2184,8 @@ public partial class MainWindow : Window
             statusText.Foreground = new SolidColorBrush(Color.FromRgb(0xa0, 0x50, 0x00));
         }
     }
+
+    /// <summary>[v4.0.4+] 压缩图片页：打开引擎所在目录（不存在则创建）。</summary>
     private void OnCaesiumOpenEngineDir()
     {
         try
@@ -1782,6 +2202,8 @@ public partial class MainWindow : Window
             MessageBox.Show(this, $"无法打开引擎目录：{ex.Message}", "压缩图片", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
+
+    /// <summary>[v4.0.4+] 压缩图片页：手动选择图片，按当前「输出」页设置压缩（后台线程，避免卡界面）。</summary>
     private async void OnCaesiumManualCompress(object sender, RoutedEventArgs e)
     {
         var dlg = new OpenFileDialog
@@ -1826,6 +2248,10 @@ public partial class MainWindow : Window
             if (sender is Button b2) b2.IsEnabled = true;
         }
     }
+
+    // [v3.7.4] 设置面板滚轮：外层 SettingsScroller 是唯一滚动宿主（各页不再套内层 ScrollViewer）。
+    // 鼠标在内部列表/多行文本框上时，若该控件自己还能朝滚轮方向滚动就让它滚；否则（下拉框、
+    // 已滚到底的列表、普通标签/按钮等）统一滚动设置页，避免滚轮被内部控件吞掉后页面纹丝不动。
     private void OnSettingsScrollerPreviewWheel(object sender, MouseWheelEventArgs e)
     {
         if (e.Handled || e.Delta == 0) return;
@@ -1842,6 +2268,7 @@ public partial class MainWindow : Window
         SettingsScroller.ScrollToVerticalOffset(target);
         e.Handled = true;
     }
+
     private static ScrollViewer? FindInnerScrollViewer(DependencyObject source, DependencyObject stopAt)
     {
         DependencyObject? cur = source;
@@ -1854,12 +2281,16 @@ public partial class MainWindow : Window
         }
         return null;
     }
+
     private static bool CanScrollVertically(ScrollViewer sv, int wheelDelta)
     {
         if (sv.VerticalScrollBarVisibility == ScrollBarVisibility.Disabled) return false;
         if (sv.ScrollableHeight <= 0.5) return false;
         return wheelDelta > 0 ? sv.VerticalOffset > 0.5 : sv.VerticalOffset < sv.ScrollableHeight - 0.5;
     }
+
+    // [v3.0.0+] 编辑区快捷键：Ctrl+S 保存、Ctrl+A 全选、Ctrl+C 复制、Ctrl+V 粘贴。
+    // TextBox 原生已支持 A/C/V，这里显式补上 Ctrl+S（复制到 save 委托，按钮与快捷键共用）。
     private static void WireEditorShortcuts(TextBox text, Action save)
     {
         text.KeyDown += (_, e) =>
@@ -1871,8 +2302,10 @@ public partial class MainWindow : Window
             }
         };
     }
+
     private TabItem BuildPasswordTab()
     {
+        // [v3.0.0+] 保存按钮移到右上角（提示行右侧），编辑区占满剩余空间（DockPanel 最后加入者填充）
         var panel = new DockPanel { Margin = new Thickness(8) };
         var top = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
         DockPanel.SetDock(top, Dock.Top);
@@ -1886,6 +2319,11 @@ public partial class MainWindow : Window
             Margin = new Thickness(0, 0, 8, 0),
         });
         panel.Children.Add(top);
+
+        // [v3.3.0+] 任务三：保存按钮行下方新增一行规则设置——优先尝试上一次解压的密码（默认关）。
+        // 勾选后，上一次成功密码插在「规则命中 → 无密码」之后、「密码组」之前。
+        // [v3.6.0+] 新增「密码使用次数优化」开关（默认开）：开启后固定为
+        // 规则 → 无密码 → 上次密码 → 其余密码按成功使用次数降序（次数相同按密码本顺序）。
         var usageCb = new CheckBox
         {
             Content = "记录密码成功使用次数并优化候选顺序（规则 → 无密码 → 上次密码 → 常用密码次数多优先，同次数按密码本顺序）",
@@ -1896,6 +2334,7 @@ public partial class MainWindow : Window
         usageCb.Unchecked += (_, _) => { Controller.Settings.Data["password_usage_count"] = false; Controller.Settings.Save(); };
         DockPanel.SetDock(usageCb, Dock.Top);
         panel.Children.Add(usageCb);
+
         var lastFirst = new CheckBox
         {
             Content = "优先尝试上一次解压的密码（仅在上面的次数优化关闭时生效；开启优化后上次密码固定排第三）",
@@ -1906,16 +2345,19 @@ public partial class MainWindow : Window
         lastFirst.Unchecked += (_, _) => { Controller.Settings.Data["last_password_first"] = false; Controller.Settings.Save(); };
         DockPanel.SetDock(lastFirst, Dock.Top);
         panel.Children.Add(lastFirst);
+
         var text = new TextBox { AcceptsReturn = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, FontFamily = new FontFamily("Consolas"), FontSize = 12 };
         try { text.Text = File.ReadAllText(Controller.Settings.PasswordFile, System.Text.Encoding.UTF8); } catch (Exception) { }
         panel.Children.Add(text);
         var savedText = text.Text;
+
         void Save()
         {
             try
             {
                 var dir = System.IO.Path.GetDirectoryName(Controller.Settings.PasswordFile);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                // [v3.0.7+] 保存时自动删除重复行（含重复注释），并把去重结果回显到编辑框
                 var clean = TextDedup.CleanText(text.Text);
                 if (clean != text.Text) text.Text = clean;
                 File.WriteAllText(Controller.Settings.PasswordFile, clean, new System.Text.UTF8Encoding(false));
@@ -1926,6 +2368,7 @@ public partial class MainWindow : Window
         }
         btn.Click += (_, _) => Save();
         WireEditorShortcuts(text, Save);
+        // [v3.5.0+] 登记未保存追踪：收起设置时提示保存，否则回读磁盘丢弃修改
         _dirtyEditors.Add(new SettingsDirtyEditor
         {
             IsDirty = () => text.Text != savedText,
@@ -1938,8 +2381,10 @@ public partial class MainWindow : Window
         });
         return new TabItem { Header = "密码", Content = panel };
     }
+
     private TabItem BuildFilterTab()
     {
+        // [v3.6.1+] 过滤页支持拖放记录：把文件/文件夹拖到此页任意位置 → 计算 SHA-256 写入 filter_hashes.txt
         var panel = new StackPanel { Margin = new Thickness(8), AllowDrop = true, Background = Brushes.Transparent };
         var dropStatus = new TextBlock
         {
@@ -1952,6 +2397,7 @@ public partial class MainWindow : Window
         enable.Checked += (_, _) => { Controller.Settings.Data["filter_delete"] = true; Controller.Settings.Save(); };
         enable.Unchecked += (_, _) => { Controller.Settings.Data["filter_delete"] = false; Controller.Settings.Save(); };
         panel.Children.Add(enable);
+
         var entryRow = new DockPanel { Margin = new Thickness(0, 6, 0, 4) };
         var entry = new TextBox { Width = 360, VerticalContentAlignment = VerticalAlignment.Center, AllowDrop = true };
         var addBtn = new Button { Content = "按路径添加", Width = 84 };
@@ -1960,6 +2406,7 @@ public partial class MainWindow : Window
         entryRow.Children.Add(pickBtn);
         entryRow.Children.Add(entry);
         panel.Children.Add(entryRow);
+
         var list = new ListBox { Height = 160, AllowDrop = true };
         RefreshHashList(list);
         addBtn.Click += (_, _) =>
@@ -1969,6 +2416,7 @@ public partial class MainWindow : Window
             int added = RecordHashes(new[] { target });
             if (added > 0) { RefreshHashList(list); entry.Clear(); }
         };
+        // [v3.6.4+] 兜底入口：不用拖放也能直接选文件记录哈希（多选）
         pickBtn.Click += (_, _) =>
         {
             var dlg = new OpenFileDialog { Multiselect = true, Title = "选择要记录到过滤的文件" };
@@ -1982,10 +2430,12 @@ public partial class MainWindow : Window
             }
         };
         panel.Children.Add(list);
+
         var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
         var delBtn = new Button { Content = "删除选中", Width = 80 };
         delBtn.Click += (_, _) =>
         {
+            // [v3.4.1+] 列表项 Tag 保存完整哈希，按完整哈希删除并同步外部文件（不再用 16 位前缀截断匹配）
             var victims = new List<string>();
             foreach (var item in list.SelectedItems)
                 if (item is ListBoxItem lbi && lbi.Tag is string h) victims.Add(h);
@@ -2008,6 +2458,7 @@ public partial class MainWindow : Window
             Margin = new Thickness(0, 6, 0, 0),
             TextWrapping = TextWrapping.Wrap,
         });
+
         void OnFilterDragOver(object sender, DragEventArgs e)
         {
             var ok = e.Data.GetDataPresent(DataFormats.FileDrop);
@@ -2028,6 +2479,8 @@ public partial class MainWindow : Window
                     : "拖入的文件未新增记录（可能已在列表中，或没有可读取的文件）";
             }
         }
+        // [v3.6.4+] 窗口级 PreviewDrop 拦截到过滤页拖放后调用（见 OnWindowPreviewDrop），
+        // 这样拖到输入框、列表、空白区、提示文字上都能记录哈希，不会漏到主窗口加入解压队列。
         _filterPageDrop = files =>
         {
             var added = RecordHashes(files);
@@ -2049,15 +2502,18 @@ public partial class MainWindow : Window
         entry.Drop += OnFilterDrop;
         return new TabItem { Header = "过滤", Content = panel };
     }
+
     private void RefreshHashList(ListBox list)
     {
         list.Items.Clear();
+        // [v3.4.1+] 直接读外部文件同步后的记录（含完整哈希），Tag 用于精确删除
         foreach (var (hash, name) in Controller.Settings.GetFilterEntries())
         {
             var display = $"{(hash.Length > 16 ? hash[..16] : hash)}…  {(string.IsNullOrEmpty(name) ? "(未命名)" : name)}";
             list.Items.Add(new ListBoxItem { Content = display, Tag = hash });
         }
     }
+
     private int RecordHashes(IEnumerable<string> paths)
     {
         int added = 0;
@@ -2078,14 +2534,17 @@ public partial class MainWindow : Window
         if (added > 0) Log($"过滤删除：已记录 {added} 个文件的哈希");
         return added;
     }
+
     private TabItem BuildRulesTab()
     {
+        // [v3.0.0+] 保存按钮移到右上角（提示行右侧），编辑区占满剩余空间
         var panel = new DockPanel { Margin = new Thickness(8) };
         var enable = new CheckBox { Content = "启用优先规则", IsChecked = Controller.Settings.Data.TryGetValue("priority_rules", out var v) && v is true };
         DockPanel.SetDock(enable, Dock.Top);
         enable.Checked += (_, _) => { Controller.Settings.Data["priority_rules"] = true; Controller.Settings.Save(); };
         enable.Unchecked += (_, _) => { Controller.Settings.Data["priority_rules"] = false; Controller.Settings.Save(); };
         panel.Children.Add(enable);
+
         var top = new DockPanel { Margin = new Thickness(0, 4, 0, 0) };
         DockPanel.SetDock(top, Dock.Top);
         var btn = new Button { Content = "保存", Width = 80, Padding = new Thickness(8, 2, 8, 2) };
@@ -2099,16 +2558,19 @@ public partial class MainWindow : Window
             TextWrapping = TextWrapping.Wrap,
         });
         panel.Children.Add(top);
+
         var text = new TextBox { AcceptsReturn = true, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, FontFamily = new FontFamily("Consolas"), FontSize = 12 };
         try { text.Text = File.ReadAllText(Controller.Settings.PriorityRulesFile, System.Text.Encoding.UTF8); } catch (Exception) { }
         panel.Children.Add(text);
         var savedText = text.Text;
+
         void Save()
         {
             try
             {
                 var dir = System.IO.Path.GetDirectoryName(Controller.Settings.PriorityRulesFile);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                // [v3.0.7+] 保存时自动删除重复规则/注释行，并回显去重结果
                 var clean = TextDedup.CleanText(text.Text);
                 if (clean != text.Text) text.Text = clean;
                 File.WriteAllText(Controller.Settings.PriorityRulesFile, clean, new System.Text.UTF8Encoding(false));
@@ -2119,6 +2581,7 @@ public partial class MainWindow : Window
         }
         btn.Click += (_, _) => Save();
         WireEditorShortcuts(text, Save);
+        // [v3.5.0+] 登记未保存追踪：收起设置时提示保存，否则回读磁盘丢弃修改
         _dirtyEditors.Add(new SettingsDirtyEditor
         {
             IsDirty = () => text.Text != savedText,
@@ -2131,6 +2594,7 @@ public partial class MainWindow : Window
         });
         return new TabItem { Header = "规则", Content = panel };
     }
+
     private TabItem BuildPluginTab()
     {
         var panel = new StackPanel
@@ -2145,6 +2609,8 @@ public partial class MainWindow : Window
         panel.Children.Add(enable);
         var info = new TextBlock { Text = "插件规则见 docs/插件接口交接文档.md；也可把带插件接口的 *.exe 拖到下方安装。", Foreground = (Brush)FindResource("MutedBrush"), Margin = new Thickness(0, 4, 0, 0), TextWrapping = TextWrapping.Wrap };
         panel.Children.Add(info);
+
+        // [v3.4.4+] 插件安装拖放区：拖入 *.exe → 复制到 mod/<exe名>/ 并自动生成 plugin.json
         var normalBg = new SolidColorBrush(Color.FromRgb(0xF2, 0xF6, 0xF9));
         var hoverBg = new SolidColorBrush(Color.FromRgb(0xE1, 0xEF, 0xFC));
         var dropZone = new Border
@@ -2173,8 +2639,10 @@ public partial class MainWindow : Window
             TextWrapping = TextWrapping.Wrap,
         };
         panel.Children.Add(installStatus);
+
         var list = new TextBox { IsReadOnly = true, Height = 160, FontFamily = new FontFamily("Consolas"), FontSize = 11, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         panel.Children.Add(list);
+
         async Task InstallDroppedExesAsync(string[] files)
         {
             var exes = files.Where(p => p.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && File.Exists(p)).ToList();
@@ -2197,6 +2665,7 @@ public partial class MainWindow : Window
             RefreshPluginList(list);
             RefreshQueuePluginChoices();
         }
+
         void OnInstallDragOver(object sender, DragEventArgs e)
         {
             var ok = e.Data.GetDataPresent(DataFormats.FileDrop);
@@ -2223,10 +2692,12 @@ public partial class MainWindow : Window
         panel.DragOver += OnInstallDragOver;
         panel.DragLeave += OnInstallDragLeave;
         panel.Drop += OnInstallDrop;
+
         var btnRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
         var refresh = new Button { Content = "刷新插件列表", Width = 100 };
         refresh.Click += (_, _) => RefreshPluginList(list);
         btnRow.Children.Add(refresh);
+        // [v3.0.4+] 打开插件独立窗口（替代原占半屏的分屏面板）
         var openWin = new Button { Content = "打开插件窗口", Width = 110, Margin = new Thickness(6, 0, 0, 0) };
         openWin.Click += (_, _) => OpenPluginWindow();
         btnRow.Children.Add(openWin);
@@ -2234,6 +2705,7 @@ public partial class MainWindow : Window
         RefreshPluginList(list);
         return new TabItem { Header = "插件", Content = panel };
     }
+
     private void RefreshPluginList(TextBox list)
     {
         var infos = PluginScanner.Scan(Controller.Settings);
@@ -2241,12 +2713,14 @@ public partial class MainWindow : Window
             $"{System.IO.Path.GetFileName(i.Path)}  ->  {i.Name}  v{i.GetManifestString("version") ?? "?"}  [{i.GetManifestString("visibility") ?? "?"}]").ToList();
         list.Text = lines.Count > 0 ? string.Join("\n", lines) + "\n" : "未发现插件\n";
     }
+
     private void SetPluginEnable(bool enable)
     {
         Controller.Settings.Data["plugin_enable"] = enable;
         Controller.Settings.Save();
         SyncPluginPanel();
     }
+
     private TabItem BuildAboutTab()
     {
         var panel = new StackPanel { Margin = new Thickness(8) };
@@ -2261,6 +2735,9 @@ public partial class MainWindow : Window
         panel.Children.Add(disc);
         return new TabItem { Header = "关于", Content = panel };
     }
+
+    // ==================== 插件面板 ====================
+    /// <summary>[v3.2.0+] imgzip 下半区「打开伪装压缩包」的临时后缀会话。</summary>
     private sealed class ImgZipOpenSession
     {
         public string Original = "";      // 拖入的原文件（图片伪装的压缩包）
@@ -2268,6 +2745,7 @@ public partial class MainWindow : Window
         public DateTime Started;          // UTC，用于「未检测到窗口」兜底清理
         public bool SeenWindow;           // 是否已跟踪到打开窗口
     }
+
     private sealed class PluginPageState
     {
         public string Kind { get; init; } = "generic";
@@ -2278,22 +2756,29 @@ public partial class MainWindow : Window
         public bool Paused;
         public volatile bool Stop;
         public HashSet<string> Done { get; } = new();
+        // [v3.2.0+] 插件页不再有日志区：Page = 页面根 UI，ActiveIid = 当前处理行（过程/结果写进队列行）
         public object? Page;
         public string? ActiveIid;
         public Button? ToggleBtn;
         public string Password = "";
         public string ApateMode = "复制体一键解除";
+        // [v3.1.0+] 三-一：最多解除轮数（默认 5，写 settings.json 的 apate_rounds）
         public int ApateRounds = 5;
+        // [v3.4.5+] apate：解除伪装成功后把原伪装文件移入回收站（默认开，写 settings.json 的 apate_recycle）
         public bool ApateRecycle = true;
+        // [v3.1.0+] 三-四：平摊整理模式（模式标签文本）
         public string FlattenMode = "模式一·正常平摊";
+        // [v3.2.0+] imgzip：压缩成功后删除原文件夹（移入回收站），默认开
         public bool ImgZipDeleteSource = true;
         public TextBlock? OpenStatusText;                 // 下半区状态文字（替代日志）
         public List<ImgZipOpenSession> OpenSessions { get; } = new();
+        // [v3.1.0+] 三-三：bil 选项（与 settings.json 的 bil_options 同步）
         public string BilMode = "0";            // 0=只音频 1=合成视频 3=音频+视频
         public string BilVideoExt = "m4s";
         public string BilDup = "bracket";
         public bool BilUseExcel;
         public string BilCustomOut = "";        // 空 = 源目录旁（<原名>_bil）
+        // bil 状态/控制双通道（worker 线程写路径，UI 线程轮询/写控制）
         public volatile string? BilStatusFile;
         public volatile string? BilControlFile;
         public string? BilCurrentIid;           // 当前处理行（供进度刷新说明列）
@@ -2301,22 +2786,31 @@ public partial class MainWindow : Window
         public ProgressBar? BilProgress;
         public TextBlock? BilStatusText;
         public bool PhoneBusy;                       // 手机缓存检测进行中（防重复点击）
+        // [v3.1.0+] 三-二：restoreab 密码框引用（保存按钮 + Ctrl+S 回写规则文件）
         public TextBox? PasswordBox;
+        // [v3.4.5+] restoreab：解除伪装成功后把原伪装文件移入回收站（默认关，持久化 restoreab_recycle_source）
         public bool RestoreabRecycleSource;
+        // [v3.7.0+] 内置查重插件页：后台扫描服务 + 状态文字 + 进度条
         public DupCheckService? DupService;
         public TextBlock? DupStatus;
         public ProgressBar? DupProgress;
+        // [v3.7.2+] 内置查重页文件队列区：拖入文件/文件夹展开 + 双哈希记录 + 输出
         public TextBox? DupOutputBox;
         public ListBox? DupResultList;                 // 查重结果：整组路径（逐条可右键/双击/点击跳转）
         public System.Collections.ObjectModel.ObservableCollection<DupResultItem> DupResults { get; } = new();
+        // 线程安全：主线程只读控件并拍「纯值快照」传给 worker；worker 只发消息，UI 更新走 Dispatcher。
     }
+
+    /// <summary>[v3.1.0+] 插件 worker 启动时的纯值快照（三-〇-2 第 5 节线程安全规则）。</summary>
     private sealed record PluginSnap(
         string Kind, string Password,
         string ApateMode, int ApateRounds, bool ApateRecycle,
         string BilMode, string BilVideoExt, string BilDup, bool BilUseExcel, string BilCustomOut,
         string FlattenMode, bool ImgZipDeleteSource, bool RestoreabRecycleSource);
+
     private void BuildPluginPanel()
     {
+        // [v3.2.0+] 默认页不再有日志区；页 UI 由 OpenPluginWindow 塞进独立窗口
         _pluginPages["默认"] = new PluginPageState
         {
             Kind = "default",
@@ -2330,14 +2824,25 @@ public partial class MainWindow : Window
             },
         };
     }
+
     private void SyncPluginPanel()
     {
+        // [v3.0.3+] 软件内分屏面板恒隐藏；插件界面改由 PluginWindow 承载（v3.0.4）
         _pluginSideVisible = false;
         PluginPanel.Visibility = Visibility.Collapsed;
+        // 插件未启用时关闭独立窗口
         bool enabled = Controller.Settings.Data.TryGetValue("plugin_enable", out var v) && v is true;
         if (!enabled) ClosePluginWindow();
+        // [v3.0.2+] 队列行的插件下拉框随插件启用状态显隐并刷新识别到的插件
         RefreshQueuePluginChoices();
     }
+
+    // ==================== [v3.0.4+] 插件独立窗口 / [v3.1.0+] 主程序控制插件页 ====================
+    /// <summary>
+    /// 打开（或聚焦）插件独立窗口。[v3.1.0+] 插件窗口不再自带下拉（三-〇-2 第 0 节）：
+    /// 传 pluginName 直接切到该页；不传则用主窗口「清空队列」同行下拉的当前选中，
+    /// 选「无」时提示先在主程序下拉里选插件。
+    /// </summary>
     public void OpenPluginWindow(string? pluginName = null)
     {
         if (string.IsNullOrEmpty(pluginName))
@@ -2358,6 +2863,7 @@ public partial class MainWindow : Window
             _pluginWindow.WindowClosed += () =>
             {
                 _pluginWindow = null;
+                // 窗口手动关闭后把主程序下拉复位为「无」，保持“窗口开着 ⟺ 下拉选中具体插件”一致
                 ResetQueuePluginToNone();
             };
         }
@@ -2366,6 +2872,8 @@ public partial class MainWindow : Window
         _pluginWindow.Show();
         _pluginWindow.Activate();
     }
+
+    /// <summary>把主窗口插件下拉复位为「无」（带防递归标志，不触发开关窗口逻辑）。</summary>
     private void ResetQueuePluginToNone()
     {
         if (CmbQueuePlugin.SelectedIndex == 0 || CmbQueuePlugin.SelectedItem as string == "无") return;
@@ -2373,12 +2881,15 @@ public partial class MainWindow : Window
         try { CmbQueuePlugin.SelectedIndex = 0; }
         finally { _refreshingQueuePlugin = false; }
     }
+
     private void ClosePluginWindow()
     {
         StopDupCheckService();
         _pluginWindow?.Close();
         _pluginWindow = null;
     }
+
+    /// <summary>[v3.7.0+] 停止内置查重页后台扫描（切换/关闭插件窗口时调用）。</summary>
     private void StopDupCheckService()
     {
         if (_pluginPages.TryGetValue(BuiltinDupPluginName, out var st))
@@ -2390,6 +2901,8 @@ public partial class MainWindow : Window
             st.Stop = true; // 同时停哈希记录后台任务
         }
     }
+
+    /// <summary>构建或取出插件页，并把其 UI 塞进独立窗口（页面状态按插件名缓存，切换不丢）。</summary>
     private void ActivatePluginPage(string name)
     {
         if (string.IsNullOrEmpty(name)) name = "默认";
@@ -2402,35 +2915,48 @@ public partial class MainWindow : Window
         }
         _pluginWindow?.SetPage(state.Page);
         _pluginWindow?.SetPageTitle(name == "默认" ? null : PluginDisplayName(name));
-        _pluginWindow?.SetAbout(PluginDisplayName(name), BuildPluginAboutText(name, state.Kind));
+        _pluginWindow?.SetAbout(PluginDisplayName(name), BuildPluginAboutText(name, state.Kind, CaesiumPluginPresent()));
     }
+
+    // [v3.0.2+] 「清空队列」同行右侧的插件下拉框：
+    //   选项顺序：无（默认）→ 各插件名（来自 PluginScanner 识别）。仅启用插件时显示。
+    //   [v3.0.4+] 选中具体插件→打开独立窗口并切页；选「无」→关闭窗口。
     private bool _refreshingQueuePlugin;
     private void RefreshQueuePluginChoices()
     {
         bool enabled = Controller.Settings.Data.TryGetValue("plugin_enable", out var v) && v is true;
+        // [v3.7.3] 内置「查重」页只跟随「设置 → 保存」哈希记录开关，不依赖插件总开关：
+        // 插件总开关关、查重开时下拉仍显示且只含「无 / 查重（内置）」；两者都关时下拉隐藏。
         bool dupOn = Controller.Settings.HashRecordEnabled;
         CmbQueuePlugin.Visibility = (enabled || dupOn) ? Visibility.Visible : Visibility.Collapsed;
         if (!enabled && !dupOn)
         {
+            // 下拉隐藏时清掉旧选项，避免残留「查重（内置）」等可选项
             _refreshingQueuePlugin = true;
             try { CmbQueuePlugin.Items.Clear(); CmbQueuePlugin.SelectedIndex = -1; }
             finally { _refreshingQueuePlugin = false; }
             return;
         }
+
         _refreshingQueuePlugin = true;
         try
         {
             string? current = CmbQueuePlugin.SelectedItem as string ?? "无";
             CmbQueuePlugin.Items.Clear();
             CmbQueuePlugin.Items.Add("无"); // 默认项：不显示插件页面
+            // [v3.7.2+] 内置查重页：软件内置、不可删除、设置-插件不显示；
+            // 仅「设置 → 保存」开启哈希记录（hash_record_enable）时在主窗口下拉出现，与删除标记无关。
+            // [v3.7.4] 下拉里显示「查重」，不带「（内置）」后缀（内部键名仍是 BuiltinDupPluginName）。
             if (dupOn)
                 CmbQueuePlugin.Items.Add(BuiltinDupDisplayName);
+            // [v3.0.7+] 插件下拉按展示名去重，避免重复选项；mod 插件仍受插件总开关控制
             if (enabled)
             {
                 foreach (var name in PluginScanner.Scan(Controller.Settings)
                              .Select(i => i.Name)
                              .Distinct(StringComparer.OrdinalIgnoreCase))
                 {
+                    // 内置查重页已占用「查重」显示名时，跳过同名 mod 插件避免歧义
                     if (dupOn && string.Equals(name, BuiltinDupDisplayName, StringComparison.OrdinalIgnoreCase)) continue;
                     if (!CmbQueuePlugin.Items.Contains(name)) CmbQueuePlugin.Items.Add(name);
                 }
@@ -2440,14 +2966,19 @@ public partial class MainWindow : Window
         }
         finally { _refreshingQueuePlugin = false; }
     }
+
+    /// <summary>[v3.7.4] 下拉显示名 → 内部插件页键名（内置查重页显示「查重」，内部键为「查重（内置）」）。</summary>
     private string NormalizePluginName(string? name)
     {
         if (string.Equals(name, BuiltinDupDisplayName, StringComparison.Ordinal) && Controller.Settings.HashRecordEnabled)
             return BuiltinDupPluginName;
         return name ?? "";
     }
+
+    /// <summary>[v3.7.4] 内部插件页键名 → 界面显示名。</summary>
     private static string PluginDisplayName(string internalName) =>
         string.Equals(internalName, BuiltinDupPluginName, StringComparison.Ordinal) ? BuiltinDupDisplayName : internalName;
+
     private void OnQueuePluginChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_refreshingQueuePlugin) return;
@@ -2455,10 +2986,15 @@ public partial class MainWindow : Window
         if (name == "无") ClosePluginWindow();
         else OpenPluginWindow(name);
     }
+
+    // [v3.1.0+] 旧面板下拉/宿主的驱动已由独立窗口接管；插件窗口不再有下拉（三-〇-2 第 0 节），
+    // 页面切换唯一入口 = 主窗口 CmbQueuePlugin。
     private void OnPluginPageChanged(object sender, SelectionChangedEventArgs e) { /* 由 CmbQueuePlugin 驱动 */ }
     private void ShowPluginPage(PluginPageState state) => _pluginWindow?.SetPage(state.Page);
+
     private PluginPageState BuildPluginPage(string name)
     {
+        // [v3.7.0+] 内置查重插件页（不走 mod/ 插件协议）
         if (string.Equals(name, BuiltinDupPluginName, StringComparison.Ordinal))
         {
             var dupState = new PluginPageState { Kind = "dupcheck", Plugin = name };
@@ -2468,15 +3004,21 @@ public partial class MainWindow : Window
         var infos = PluginScanner.Scan(Controller.Settings);
         var info = infos.FirstOrDefault(i => i.Name == name);
         var ident = info?.Id.ToLowerInvariant() ?? "";
+        // [v3.1.0+] 新增 kind：flatten（批量文件夹平摊整理，三-四）与 imgzip（任务三专属页）
         var kind = ident.Contains("restoreab") ? "restoreab"
             : ident.Contains("apate") ? "apate"
             : ident.Contains("flatten") ? "flatten"
             : ident.Contains("imgzip") ? "imgzip"
             : ident.Contains("bil") ? "bil"
             : "generic";
+
         var state = new PluginPageState { Kind = kind, Plugin = name };
+
         var dp = new DockPanel();
         var top = new StackPanel { Margin = new Thickness(0, 0, 0, 6) };
+
+        // ---- 专属选项区（三-〇-2 第 2/3 节：每个选项独占一行，Label 在上、控件占满宽；
+        //      两套 UI 共用同一页面，420 宽吸附态下不出现横向滚动条） ----
         if (kind == "restoreab")
         {
             state.Password = Controller.ReadRestoreabPassword();
@@ -2490,6 +3032,7 @@ public partial class MainWindow : Window
             pwdRow.Children.Add(saveBtn);
             WireEditorShortcuts(pwd, () => SaveRestoreabPassword(name, state)); // Ctrl+S
             top.Children.Add(MutedHint("保存后写入优先规则「文件:restoreab:<密码>」；re 密码优先尝试 此密码 → coop（95%+）→ 空密码；仍失败再兜底尝试优先规则、文件名括号、记住的密码与密码组。"));
+            // [v3.4.5+] 解除伪装成功后是否把原伪装文件移入回收站（默认关，持久化 restoreab_recycle_source）
             if (Controller.Settings.Data.TryGetValue("restoreab_recycle_source", out var rrsv))
                 state.RestoreabRecycleSource = rrsv is true;
             var recRow = NewOptionRow(top, "解除伪装后：");
@@ -2501,6 +3044,7 @@ public partial class MainWindow : Window
             chkRecycle.Checked += (_, _) => { state.RestoreabRecycleSource = true; Controller.Settings.Data["restoreab_recycle_source"] = true; Controller.Settings.Save(); };
             chkRecycle.Unchecked += (_, _) => { state.RestoreabRecycleSource = false; Controller.Settings.Data["restoreab_recycle_source"] = false; Controller.Settings.Save(); };
             recRow.Children.Add(chkRecycle);
+            // [v4.0.9] RE 优先后缀规则：命中这些后缀且内含压缩包签名时，优先交给 re 解除伪装（密码默认 coop）
             var suffixRow = NewOptionRow(top, "RE 优先后缀（分号分隔）：");
             var suffixBox = new TextBox
             {
@@ -2523,6 +3067,7 @@ public partial class MainWindow : Window
         }
         else if (kind == "apate")
         {
+            // 解除方式：持久化 apate_mode（重建页/重启恢复，三-一 待补齐 1）
             if (Controller.Settings.Data.TryGetValue("apate_mode", out var am) && am is string ams && ams.Length > 0)
                 state.ApateMode = ams;
             var modeRow = NewOptionRow(top, "解除方式：");
@@ -2530,6 +3075,7 @@ public partial class MainWindow : Window
             cmbMode.Items.Add("复制体一键解除");
             cmbMode.Items.Add("正常解除一次");
             cmbMode.SelectedIndex = state.ApateMode == "正常解除一次" ? 1 : 0;
+            // 最多解除轮数：持久化 apate_rounds；仅「复制体一键解除」可编辑（三-一 待补齐 1）
             if (Controller.Settings.Data.TryGetValue("apate_rounds", out var ar) && int.TryParse(ar?.ToString(), out var arv) && arv is 1 or 3 or 5 or 10)
                 state.ApateRounds = arv;
             var roundsRow = NewOptionRow(top, "最多解除轮数：");
@@ -2553,6 +3099,7 @@ public partial class MainWindow : Window
             };
             modeRow.Children.Add(cmbMode);
             roundsRow.Children.Add(cmbRounds);
+            // [v3.4.5+] 解除伪装成功后是否把原伪装文件移入回收站（默认开，持久化 apate_recycle）
             if (Controller.Settings.Data.TryGetValue("apate_recycle", out var arsv))
                 state.ApateRecycle = arsv is true;
             var recycleRow = NewOptionRow(top, "解除成功后处理原文件：");
@@ -2565,6 +3112,7 @@ public partial class MainWindow : Window
             chkRecycle.Unchecked += (_, _) => { state.ApateRecycle = false; Controller.Settings.Data["apate_recycle"] = false; Controller.Settings.Save(); };
             recycleRow.Children.Add(chkRecycle);
             top.Children.Add(MutedHint("还原出压缩包会自动加入主队列解压；产物默认落在源文件旁。"));
+            // [v3.4.2+] 两行项目地址提示：原软件（上游）+ 本插件仓库
             top.Children.Add(MutedHint($"原软件项目地址：{AppInfo.ApateUpstreamUrl}"));
             top.Children.Add(MutedHint($"本插件项目地址：{AppInfo.ApatePluginUrl}"));
         }
@@ -2604,6 +3152,7 @@ public partial class MainWindow : Window
             var excelRow = NewOptionRow(top, "保留视频来源：");
             var chkExcel = new CheckBox { Content = "生成/更新 视频索引.xlsx（固定存主程序 exe 同目录，跨次累积）", IsChecked = state.BilUseExcel };
             excelRow.Children.Add(chkExcel);
+
             void BilOptionChanged()
             {
                 state.BilMode = cmbMode.SelectedIndex switch { 1 => "1", 2 => "3", _ => "0" };
@@ -2640,6 +3189,7 @@ public partial class MainWindow : Window
         }
         else if (kind == "flatten")
         {
+            // 处理模式：持久化 flatten_mode（三-四）
             if (Controller.Settings.Data.TryGetValue("flatten_mode", out var fm) && fm is string fms && fms.Length > 0)
                 state.FlattenMode = fms;
             var modeRow = NewOptionRow(top, "处理模式：");
@@ -2663,6 +3213,7 @@ public partial class MainWindow : Window
         }
         else if (kind == "imgzip")
         {
+            // [v3.2.0+] 压缩成功后是否删除原文件夹（移入回收站），默认开，持久化 imgzip_delete_source
             if (Controller.Settings.Data.TryGetValue("imgzip_delete_source", out var idsv))
                 state.ImgZipDeleteSource = !(idsv is bool b && b == false);
             var delRow = NewOptionRow(top, "压缩成功后删除原文件夹：");
@@ -2675,13 +3226,19 @@ public partial class MainWindow : Window
             chkDel.Unchecked += (_, _) => { state.ImgZipDeleteSource = false; Controller.Settings.Data["imgzip_delete_source"] = false; Controller.Settings.Save(); };
             delRow.Children.Add(chkDel);
             top.Children.Add(MutedHint("上半队列：拖入含图片/视频的文件夹（不含压缩包、不含子文件夹）或图片压缩包（zip/rar/7z）→ 取首张图片作封面，简单伪装成图片（文件夹打包成 zip；压缩包则封面+原压缩包）。下半区：拖入图片伪装的压缩包以临时打开。"));
-            top.Children.Add(MutedHint("封面预压缩：在「⚙ 设置 → 压缩图片」开启总开关后，伪装前会先用 CaesiumCLT 压缩封面图再拼接（更小的伪装文件头）；未开启或缺少引擎时使用原封面。"));
+            // [v4.3.3] 未安装压缩图片插件时不展示引用该设置页的提示（over 发布包无 caesiumclt）
+            if (CaesiumPluginPresent())
+                top.Children.Add(MutedHint("封面预压缩：在「⚙ 设置 → 压缩图片」开启总开关后，伪装前会先用 CaesiumCLT 压缩封面图再拼接（更小的伪装文件头）；未开启或缺少引擎时使用原封面。"));
         }
+
         DockPanel.SetDock(top, Dock.Top);
         dp.Children.Add(top);
+
+        // ---- 队列（列宽收紧：文件 * / 状态 64 / 说明 *；行悬停 350ms 弹全路径 tooltip） ----
         var queueLabel = new TextBlock { Text = kind == "bil" ? "插件队列（拖入 B 站缓存文件夹 / entry.json）：" : kind == "flatten" ? "插件队列（拖入文件夹 / 文件）：" : kind == "imgzip" ? "插件队列（拖入含图片 / 视频的文件夹或压缩包）：" : "插件队列（拖入文件）：" };
         DockPanel.SetDock(queueLabel, Dock.Top);
         dp.Children.Add(queueLabel);
+
         var grid = new DataGrid { AutoGenerateColumns = false, IsReadOnly = true, CanUserAddRows = false, HeadersVisibility = DataGridHeadersVisibility.Column, Height = 140 };
         grid.Columns.Add(new DataGridTextColumn { Header = "文件", Binding = new System.Windows.Data.Binding("Name"), Width = new DataGridLength(1, DataGridLengthUnitType.Star) });
         grid.Columns.Add(new DataGridTextColumn { Header = "状态", Binding = new System.Windows.Data.Binding("Status"), Width = 64 });
@@ -2693,6 +3250,8 @@ public partial class MainWindow : Window
         grid.ItemsSource = state.Rows;
         DockPanel.SetDock(grid, Dock.Top);
         dp.Children.Add(grid);
+
+        // ---- 按钮行（WrapPanel：吸附态窄宽时自动折行，保证按钮文字完整） ----
         var buttons = new WrapPanel { Margin = new Thickness(0, 6, 0, 6) };
         var toggleBtn = new Button { Content = "开始", Width = 80 };
         toggleBtn.Click += (_, _) => TogglePluginQueue(name);
@@ -2721,6 +3280,8 @@ public partial class MainWindow : Window
         }
         DockPanel.SetDock(buttons, Dock.Top);
         dp.Children.Add(buttons);
+
+        // ---- bil 进度区（三-三：进度条 + 状态文字，由 PollPluginStatus 轮询 status_file 驱动） ----
         if (kind == "bil")
         {
             var pp = new StackPanel { Margin = new Thickness(0, 0, 0, 4) };
@@ -2733,8 +3294,11 @@ public partial class MainWindow : Window
             DockPanel.SetDock(pp, Dock.Top);
             dp.Children.Add(pp);
         }
+
+        // ---- [v3.2.0+] 插件页不再有日志区；结果/过程直接显示在队列「状态 / 说明」列 ----
         if (kind == "imgzip")
         {
+            // 下半区：拖入「图片伪装的压缩包」→ 临时加 .zip 后缀、系统默认应用打开、关闭后自动删后缀
             var openPanel = new Border
             {
                 Background = new SolidColorBrush(Color.FromRgb(0xf2, 0xf7, 0xff)),
@@ -2777,6 +3341,8 @@ public partial class MainWindow : Window
             };
             dp.Children.Add(openPanel); // 最后加入 → 占满页面下半
         }
+
+        // [v3.7.4] 插件页面显示不全：统一套纵向滚动条（吸附态 420 宽、窗口较矮时也能完整查看）
         state.Page = new ScrollViewer
         {
             Content = dp,
@@ -2785,7 +3351,9 @@ public partial class MainWindow : Window
         };
         return state;
     }
-    private static string BuildPluginAboutText(string name, string kind)
+
+    /// <summary>[v3.7.4] 插件窗口标题栏「关于」按钮显示的详细介绍（原页面顶部简介移到这里）。</summary>
+    private static string BuildPluginAboutText(string name, string kind, bool caesiumPresent)
     {
         switch (kind)
         {
@@ -2851,7 +3419,7 @@ public partial class MainWindow : Window
                 return
                     "【imgzip 插件页 · 详细介绍】\n\n" +
                     "· 上半区队列：拖入含图片 / 视频的文件夹（不含压缩包、不含子文件夹）或图片压缩包（zip/rar/7z）→ 取首张图片作封面，简单伪装成图片：文件夹打包成 zip（封面+zip）；压缩包取包内第一张可用图片作封面（封面+原压缩包，原包内容不变）。\n" +
-                    "· 封面预压缩：在「设置 → 压缩图片」开启后，伪装前会先用 CaesiumCLT 压缩封面图（更小的封面 + zip）；未开启或引擎缺失时用原封面。\n" +
+                    (caesiumPresent ? "· 封面预压缩：在「设置 → 压缩图片」开启后，伪装前会先用 CaesiumCLT 压缩封面图（更小的封面 + zip）；未开启或引擎缺失时用原封面。\n" : "") +
                     "· 压缩成功后删除原文件夹 / 原压缩包：默认开，移入回收站可还原。\n" +
                     "· 下半区：拖入「图片伪装的压缩包」→ 同目录临时副本加 .zip 后缀并用系统默认应用打开，窗口关闭后自动清理后缀（也可点「完成 / 清理后缀」手动清理）。";
             default:
@@ -2862,11 +3430,19 @@ public partial class MainWindow : Window
                     "· 插件页面的选项与队列过程 / 结果都会显示在页面里；窗口较矮时可用右侧滚动条上下查看。";
         }
     }
+
+    // ==================== [v3.7.2+] 内置查重插件页（软件内置、不可删除，仅开启保存时下拉显示） ====================
     private object BuildDupCheckPage(PluginPageState state)
     {
+        // [v3.7.4] 布局：根 DockPanel = 上部可滚动区（控制/状态/查重结果/文件队列）+ 底部固定区
+        //（导入/清空/输出 按钮 + 输出文件夹框）。底部固定区始终可见（最下面的输出框必定显示），
+        // 按钮位于文件队列与输出框之间；窗口较矮时上部出现纵向滚动条，页面不再被截断。
         var dp = new DockPanel();
         var upper = new StackPanel { Margin = new Thickness(0, 0, 4, 0) };
+
+        // ---- 顶部：查重控制（开始/暂停继续/终止） + 状态/进度（原顶部简介已移到标题栏「关于」） ----
         var top = new StackPanel { Margin = new Thickness(0, 0, 0, 6) };
+
         var dupBtns = new WrapPanel { Margin = new Thickness(0, 0, 0, 4) };
         var btnStart = new Button { Content = "开始", Width = 78 };
         var btnPause = new Button { Content = "暂停", Width = 78, Margin = new Thickness(6, 0, 0, 0), IsEnabled = false };
@@ -2875,6 +3451,7 @@ public partial class MainWindow : Window
         dupBtns.Children.Add(btnPause);
         dupBtns.Children.Add(btnStop);
         top.Children.Add(dupBtns);
+
         var status = new TextBlock
         {
             Text = "就绪。点「开始」扫描查重；或直接拖入文件记录双哈希。",
@@ -2885,6 +3462,7 @@ public partial class MainWindow : Window
         state.DupStatus = status;
         var bar = new ProgressBar { Height = 10, IsIndeterminate = false, Margin = new Thickness(0, 0, 0, 6) };
         state.DupProgress = bar;
+
         void SetRunningUi(bool running, bool paused = false)
         {
             btnStart.IsEnabled = !running;
@@ -2893,6 +3471,7 @@ public partial class MainWindow : Window
             btnPause.Content = paused ? "继续" : "暂停";
             bar.IsIndeterminate = running;
         }
+
         btnStart.Click += (_, _) =>
         {
             if (state.DupService != null && state.DupService.IsRunning) return;
@@ -2902,6 +3481,7 @@ public partial class MainWindow : Window
             var folders = Controller.Settings.DupCheckFolders;
             status.Text = $"开始扫描…（排查文件夹 {folders.Count} 个；记录：{Controller.HashRecordSummary()}）";
             SetRunningUi(true);
+
             svc.Progress += text => Dispatcher.BeginInvoke(new Action(() => status.Text = text));
             svc.Finished += result => Dispatcher.BeginInvoke(new Action(() =>
             {
@@ -2911,6 +3491,7 @@ public partial class MainWindow : Window
                 status.Text = result.Summary +
                     " ｜ Krokiet 缓存：" + (result.CacheFile.Length > 0 ? result.CacheFile : "(未找到 cache_duplicates_Blake3_120.bin/.json)") +
                     " ｜ Everything：" + result.EverythingMode;
+                // 整组全部路径逐条列出（确认重复在前，疑似重复在后）
                 state.DupResults.Clear();
                 foreach (var g in result.Groups)
                     foreach (var e in g.Entries)
@@ -2922,6 +3503,7 @@ public partial class MainWindow : Window
             }));
             svc.Failed += err => Dispatcher.BeginInvoke(new Action(() => { SetRunningUi(false); status.Text = "扫描失败：" + err; }));
             svc.Cancelled += () => Dispatcher.BeginInvoke(new Action(() => { SetRunningUi(false); status.Text = "已终止。"; }));
+
             svc.Start(new DupCheckService.Options
             {
                 DataDir = Controller.Settings.RecordDirectory,
@@ -2934,6 +3516,7 @@ public partial class MainWindow : Window
         };
         btnPause.Click += (_, _) =>
         {
+            // 查重服务与哈希记录后台任务一起暂停/继续（保留已记录值，重开软件可继续）
             var svc = state.DupService;
             if (svc != null && svc.IsRunning) svc.TogglePause();
             state.Paused = !state.Paused;
@@ -2948,20 +3531,29 @@ public partial class MainWindow : Window
             btnPause.Content = "暂停";
             status.Text = "已终止本轮；已记录的值保留。";
         };
+
         top.Children.Add(bar);
         top.Children.Add(status);
         upper.Children.Add(top);
+
+        // ---- 重复结果区（上）：整组全部路径，逐条点击跳转 / 双击打开 / 右键自绘四项菜单 ----
         var resultLabel = new TextBlock { Text = "查重结果（整组路径：单击=定位选中，双击=默认应用打开，右键=复制/剪切/删除/属性）：", Margin = new Thickness(0, 0, 0, 2), TextWrapping = TextWrapping.Wrap };
         upper.Children.Add(resultLabel);
+
         var resultList = new ListBox { Height = 150, Margin = new Thickness(0, 0, 0, 6) };
         state.DupResultList = resultList;
         resultList.ItemsSource = state.DupResults;
+        // [v3.7.3] 修复打开内置查重页即崩溃：原写法 new DataTemplate(Func<IServiceProvider, object>) 在 WPF 里
+        // 只会匹配到 DataTemplate(object dataType) 构造，构造时抛 ArgumentException
+        //（"Func`2 不是 DataTemplate.DataType 的有效类型；它必须是 String 或 Type"）。
+        // 改用 ListBox 原生 DisplayMemberPath 显示整条路径，行样式 ToolTip 绑定说明。
         resultList.DisplayMemberPath = "Path";
         var resultStyle = new Style(typeof(ListBoxItem));
         resultStyle.Setters.Add(new Setter(ListBoxItem.PaddingProperty, new Thickness(4, 1, 4, 1)));
         resultStyle.Setters.Add(new Setter(FrameworkElement.ToolTipProperty, new System.Windows.Data.Binding("Note")));
         resultStyle.Setters.Add(new Setter(ToolTipService.InitialShowDelayProperty, 350));
         resultList.ItemContainerStyle = resultStyle;
+        // 单击 = 在资源管理器定位选中；双击 = 默认应用打开。用短延时区分，避免双击时跳转两次。
         var clickTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(240) };
         string? pendingJump = null;
         clickTimer.Tick += (_, _) =>
@@ -2981,6 +3573,7 @@ public partial class MainWindow : Window
         };
         resultList.PreviewMouseLeftButtonUp += (_, e) =>
         {
+            // 仅点击列表项时触发定位跳转（点滚动条/空白不跳）
             if (resultList.SelectedItem is DupResultItem it && e.OriginalSource is DependencyObject d &&
                 ItemsControl.ContainerFromElement(resultList, d) is ListBoxItem)
             {
@@ -3000,8 +3593,11 @@ public partial class MainWindow : Window
         };
         resultList.ContextMenu = new ContextMenu();
         upper.Children.Add(resultList);
+
+        // ---- 文件队列区（中）：拖入文件/文件夹展开 + 双哈希记录（按钮行在下方固定区，位于队列与输出框之间） ----
         var queueLabel = new TextBlock { Text = "文件队列（拖入文件/文件夹 → 展开文件并记录 Blake3+SHA256 双哈希；导入 = 主队列解压成功文件）：", Margin = new Thickness(0, 0, 0, 2), TextWrapping = TextWrapping.Wrap };
         upper.Children.Add(queueLabel);
+
         var grid = new DataGrid { AutoGenerateColumns = false, IsReadOnly = true, CanUserAddRows = false, HeadersVisibility = DataGridHeadersVisibility.Column, Height = 140 };
         grid.Columns.Add(new DataGridTextColumn { Header = "文件", Binding = new System.Windows.Data.Binding("Name"), Width = new DataGridLength(1, DataGridLengthUnitType.Star) });
         grid.Columns.Add(new DataGridTextColumn { Header = "状态", Binding = new System.Windows.Data.Binding("Status"), Width = 64 });
@@ -3012,6 +3608,8 @@ public partial class MainWindow : Window
         grid.RowStyle = rowStyle;
         grid.ItemsSource = state.Rows;
         upper.Children.Add(grid);
+
+        // 导入/清空/输出 按钮行（放入底部固定区：位于文件队列与输出文件夹框之间，始终可见）
         var queueBtns = new WrapPanel { Margin = new Thickness(0, 0, 0, 4) };
         var btnImport = new Button { Content = "导入", Width = 66, Padding = new Thickness(6, 2, 6, 2) };
         btnImport.Click += (_, _) => DupImportFromMainQueue(state);
@@ -3022,6 +3620,8 @@ public partial class MainWindow : Window
         queueBtns.Children.Add(btnImport);
         queueBtns.Children.Add(btnClear);
         queueBtns.Children.Add(btnOutput);
+
+        // ---- 输出文件夹区（下，必定显示）：拖入文件夹自动填入 / 手填 / 选择 / 打开；空白按输出提示 ----
         var outPanel = new Border
         {
             Background = new SolidColorBrush(Color.FromRgb(0xf2, 0xf7, 0xff)),
@@ -3078,11 +3678,14 @@ public partial class MainWindow : Window
                 e.Handled = true;
             }
         };
+        // 底部固定区：按钮行 + 输出文件夹框（Dock.Bottom，永远可见，不随上方内容滚动）
         var bottom = new StackPanel { Margin = new Thickness(0, 4, 0, 0) };
         bottom.Children.Add(queueBtns);
         bottom.Children.Add(outPanel);
         DockPanel.SetDock(bottom, Dock.Bottom);
         dp.Children.Add(bottom);
+
+        // 上部可滚动区（最后加入 → 占满剩余空间；内容超高时出现纵向滚动条）
         var scroll = new ScrollViewer
         {
             Content = upper,
@@ -3090,15 +3693,21 @@ public partial class MainWindow : Window
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
         };
         dp.Children.Add(scroll);
+
+        // 页面级拖入文件 → 展开 + 双哈希记录（窗口级 OnDrop 会先冒泡到这里？由 AddPluginQueue 分流）
         dp.AllowDrop = true;
+
         state.Page = dp;
         return dp;
     }
+
+    /// <summary>[v3.7.2+] 自绘右键菜单：复制 / 剪切 / 删除（回收站）/ 属性（Win10 风格四项）。</summary>
     private void BuildDupResultContextMenu(ContextMenu menu, DupResultItem item)
     {
         menu.Items.Clear();
         var path = item.Path;
         bool exists = File.Exists(path) || Directory.Exists(path);
+
         var copy = new MenuItem { Header = "复制" };
         copy.Click += (_, _) =>
         {
@@ -3141,6 +3750,8 @@ public partial class MainWindow : Window
         menu.Items.Add(del);
         menu.Items.Add(props);
     }
+
+    /// <summary>[v3.7.2+] 导入：把主队列「解压成功」行的输出路径交给本页队列（只传路径，不动磁盘）。</summary>
     private void DupImportFromMainQueue(PluginPageState state)
     {
         var paths = _queueRows.Where(r => r.Tag == "ok" && r.Output != null &&
@@ -3154,6 +3765,8 @@ public partial class MainWindow : Window
         DupEnqueuePaths(state, paths);
         if (state.DupStatus != null) state.DupStatus.Text = $"已从主队列导入 {paths.Count} 个成功产物，正在后台记录双哈希…";
     }
+
+    /// <summary>[v3.7.2+] 拖入/导入的文件加入本页队列并后台算双哈希、写入双表（≤4 线程有上限）。</summary>
     private void DupEnqueuePaths(PluginPageState state, IEnumerable<string> paths)
     {
         var files = new List<string>();
@@ -3168,6 +3781,8 @@ public partial class MainWindow : Window
         }
         files = files.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         if (files.Count == 0) return;
+
+        // 新一轮记录：清除上一轮的终止/暂停标志
         state.Stop = false;
         state.Paused = false;
         var added = 0;
@@ -3179,6 +3794,7 @@ public partial class MainWindow : Window
             state.RowInfo[iid] = f;
             added++;
         }
+        // 后台并行算哈希（≤4），结果回到 UI 线程写状态与双表
         var snapshot = files.ToList();
         var pathToIid = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var kv in state.RowInfo) pathToIid[kv.Value] = kv.Key;
@@ -3216,6 +3832,8 @@ public partial class MainWindow : Window
             }
         });
     }
+
+    /// <summary>[v3.7.2+] 输出：先复制队列文件到输出文件夹，全部成功后删除原文件（回收站），并同步双表路径。</summary>
     private void DupOutputQueue(PluginPageState state, TextBlock status)
     {
         var outDir = state.DupOutputBox?.Text.Trim() ?? "";
@@ -3232,6 +3850,7 @@ public partial class MainWindow : Window
         }
         try { Directory.CreateDirectory(outDir); }
         catch (Exception ex) { MessageBox.Show("无法创建输出文件夹：" + ex.Message, "输出失败", MessageBoxButton.OK, MessageBoxImage.Error); return; }
+
         status.Text = $"正在输出 {sources.Count} 个文件…";
         var moveMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         int copied = 0;
@@ -3255,6 +3874,7 @@ public partial class MainWindow : Window
                 return; // 任一失败则整体保留原文件
             }
         }
+        // 全部复制成功 → 删除原文件（回收站）
         var err = ShellInterop.RecyclePaths(moveMap.Keys);
         if (err != null)
         {
@@ -3267,6 +3887,7 @@ public partial class MainWindow : Window
             status.Text = $"输出完成：{copied} 个文件已复制到 {outDir}，原文件已移入回收站，双表路径已更新。";
         }
         ShellInterop.RefreshExplorer(outDir);
+        // 队列行同步到新落点
         foreach (var kv in moveMap)
         {
             foreach (var row in state.Rows)
@@ -3283,6 +3904,9 @@ public partial class MainWindow : Window
         }
         Log($"查重页输出：{copied} 个文件 → {outDir}");
     }
+
+    // ---- [v3.1.0+] 插件页构建辅助 ----
+    /// <summary>选项行：Label 独占一行在上，控件占满整行宽度（三-〇-2 紧凑排版规范）。</summary>
     private StackPanel NewOptionRow(StackPanel parent, string label)
     {
         var row = new StackPanel { Margin = new Thickness(0, 0, 0, 6) };
@@ -3290,6 +3914,7 @@ public partial class MainWindow : Window
         parent.Children.Add(row);
         return row;
     }
+
     private TextBlock MutedHint(string text) => new()
     {
         Text = text,
@@ -3297,12 +3922,15 @@ public partial class MainWindow : Window
         TextWrapping = TextWrapping.Wrap,
         Margin = new Thickness(0, 0, 0, 6),
     };
+
     private static string FlattenHint(string mode) => mode switch
     {
         "模式二·重命名平摊" => "拖入内含多个子文件夹的文件夹，或一堆文件夹；文件移到外层并改名为所在子文件夹的名字。",
         "模式三·检查恢复" => "拖入含多个文件的文件夹 / 一堆文件 / 单个文件；仅恢复已唯一化的 -_x、!_-_x_ 标记，不动未标记文件。",
         _ => "拖入内含多个子文件夹的文件夹，或一堆文件夹；文件保持原名平摊到外层。",
     };
+
+    /// <summary>bil 选项持久化（settings.json 的 bil_options，三-三）。</summary>
     private void SaveBilOptions(PluginPageState state)
     {
         var dict = new Dictionary<string, object?>
@@ -3316,10 +3944,14 @@ public partial class MainWindow : Window
         Controller.Settings.Data["bil_options"] = dict;
         Controller.Settings.Save();
     }
+
     private void LoadBilOptionsInto(PluginPageState state)
     {
         try
         {
+            // [v3.2.1+] SettingsStore.Load() 已把 JSON 归一化为原生 CLR 值，bil_options 读回是
+            // Dictionary<string, object?>（旧实现要求 JsonElement，恢复设置后会整段跳过）；
+            // 这里同时兼容字典与旧 JsonElement 两种形态。
             if (!Controller.Settings.Data.TryGetValue("bil_options", out var raw)) return;
             var dict = raw as Dictionary<string, object?>;
             var je = raw is System.Text.Json.JsonElement e && e.ValueKind == System.Text.Json.JsonValueKind.Object
@@ -3346,6 +3978,8 @@ public partial class MainWindow : Window
         }
         catch (Exception) { }
     }
+
+    /// <summary>restoreab 密码保存：回写 priority_rules.txt 的「文件:restoreab:<密码>」行（三-二 待补齐 ①）。</summary>
     private void SaveRestoreabPassword(string name, PluginPageState state)
     {
         var pwd = state.PasswordBox?.Text ?? state.Password;
@@ -3355,23 +3989,38 @@ public partial class MainWindow : Window
         else
             PluginLog(name, $"restoreab 密码保存失败：{err}");
     }
+
+    // ==================== [v4.2.0] 右键菜单 / 单实例命令入口 ====================
+    /// <summary>应用启动参数或 spool 收到的命令（主队列 Q / 插件队列 W）。</summary>
     public void ApplyLaunchCommand(LaunchCommand cmd)
     {
         if (cmd == null || cmd.Paths.Count == 0) return;
         QueueExternalCommand(cmd);
     }
+
     private void ConsumeLaunchQueue()
     {
         try
         {
             var cmds = LaunchCommandQueue.Drain();
-            foreach (var cmd in cmds) QueueExternalCommand(cmd);
+            foreach (var cmd in cmds)
+            {
+                // [v4.3.0] 再次双击 exe：恢复前台（退出托盘后台/悬浮球），同一进程队列不刷新
+                if (cmd.IsRestore)
+                {
+                    RestoreFromTrayOrBall();
+                    continue;
+                }
+                QueueExternalCommand(cmd);
+            }
         }
         catch (Exception) { }
     }
+
     private void QueueExternalCommand(LaunchCommand cmd)
     {
         if (cmd.Paths.Count == 0) return;
+        EnsureUiPump();
         if (cmd.IsPlugin)
         {
             var key = cmd.Plugin ?? "";
@@ -3388,9 +4037,11 @@ public partial class MainWindow : Window
         _externalLaunchDebounce?.Stop();
         _externalLaunchDebounce?.Start();
     }
+
     private void FlushExternalCommands()
     {
         _externalLaunchDebounce?.Stop();
+        EnsureUiPump();
         if (_pendingExternalMain.Count > 0)
         {
             var paths = new List<string>(_pendingExternalMain);
@@ -3404,9 +4055,11 @@ public partial class MainWindow : Window
             foreach (var kv in groups) EnqueuePluginPaths(kv.Key, kv.Value);
         }
     }
+
     private void EnqueuePluginPaths(string pluginKey, List<string> paths)
     {
         if (paths.Count == 0) return;
+        EnsureUiPump();
         var infos = PluginScanner.Scan(Controller.Settings);
         var info = infos.FirstOrDefault(i =>
             string.Equals(i.Id, pluginKey, StringComparison.OrdinalIgnoreCase) ||
@@ -3428,6 +4081,7 @@ public partial class MainWindow : Window
         AddPluginQueue(paths);
         Log($"插件队列：已从右键菜单添加到「{display}」：{paths.Count} 项");
     }
+
     private void AddPluginQueue(List<string> paths)
     {
         var name = _currentPluginPage;
@@ -3436,6 +4090,7 @@ public partial class MainWindow : Window
             Log("插件队列：请先在下拉框选择具体插件，再拖入文件");
             return;
         }
+        // [v3.7.2+] 内置查重页：拖入文件/文件夹 → 展开 + 双哈希记录（走专属队列）
         if (state.Kind == "dupcheck")
         {
             DupEnqueuePaths(state, paths);
@@ -3448,6 +4103,8 @@ public partial class MainWindow : Window
         {
             var path = ArchiveSniff.CleanPathText(raw);
             if (!File.Exists(path) && !Directory.Exists(path)) { PluginLog(name, $"忽略：路径不存在 -> {path}"); continue; }
+            // [v3.4.5+] apate 插件页只处理 apate 伪装文件：不是 apate 伪装（如仅加了 .jpg 的 新建3.zip.jpg、
+            // 普通压缩包、文件夹等）直接转回主队列走正常解压流程，避免 apate 插件报「尾部长度标记不合理」。
             if (state.Kind == "apate" && !(File.Exists(path) && ApateSniff.IsApateFile(path)))
             {
                 bounce.Add(path);
@@ -3467,6 +4124,7 @@ public partial class MainWindow : Window
             StartPluginQueue(name);
         }
     }
+
     private void StartPluginQueue(string name)
     {
         if (!_pluginPages.TryGetValue(name, out var state) || state.Processing) return;
@@ -3476,12 +4134,16 @@ public partial class MainWindow : Window
         state.Stop = false;
         state.Done.Clear();
         SetPluginButton(name, "暂停");
+
+        // [v3.1.0+] 纯值快照（线程安全：worker 只读快照，不碰控件）
         var snapshot = new PluginSnap(state.Kind, state.Password, state.ApateMode, state.ApateRounds, state.ApateRecycle,
             state.BilMode, state.BilVideoExt, state.BilDup, state.BilUseExcel, state.BilCustomOut,
             state.FlattenMode, state.ImgZipDeleteSource, state.RestoreabRecycleSource);
+
         var t = new Thread(() => PluginWorker(name, state, snapshot)) { IsBackground = true };
         t.Start();
     }
+
     private void PluginWorker(string name, PluginPageState state, PluginSnap snap)
     {
         try
@@ -3491,12 +4153,15 @@ public partial class MainWindow : Window
             {
                 while (state.Paused && !state.Stop) Thread.Sleep(100);
                 if (state.Stop) break;
+
                 if (idx >= state.Rows.Count) break;
                 var row = state.Rows[idx];
                 if (state.Done.Contains(row.Iid)) { idx++; continue; }
                 var source = row.Src!;
                 Controller.UiQueue.Enqueue(new UiMessage.PluginActiveRow(name, row.Iid));
                 Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"处理：{System.IO.Path.GetFileName(source)}"));
+
+                // [v3.1.0+] 平摊整理模式三：本次拖入的全部行一起检查恢复（三-四「仅检查本次拖入文件」的批量语义）
                 if (snap.Kind == "flatten" && snap.FlattenMode.StartsWith("模式三"))
                 {
                     var batch = new List<string>();
@@ -3514,6 +4179,7 @@ public partial class MainWindow : Window
                     idx = state.Rows.Count;
                     continue;
                 }
+
                 PluginResult result;
                 if (snap.Kind == "restoreab")
                 {
@@ -3537,6 +4203,7 @@ public partial class MainWindow : Window
                 }
                 else
                 {
+                    // 通用流程。[v3.1.0+] 补产物交付与 workdir 清理（旧版产物留在 tmp 泄漏）
                     result = Controller.PluginRunner.RunOnCopy(name, source, "");
                     try
                     {
@@ -3563,6 +4230,8 @@ public partial class MainWindow : Window
             Controller.UiQueue.Enqueue(new UiMessage.PluginButton(name, "开始"));
         }
     }
+
+    /// <summary>[v3.1.0+] 通用插件产物交付：搬到源文件旁（唯一名避让），产物是压缩包时投递主队列。</summary>
     private void DeliverGeneric(string name, string source, string iid, PluginResult result)
     {
         try
@@ -3592,10 +4261,13 @@ public partial class MainWindow : Window
             Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"产物交付异常：{ex.Message}"));
         }
     }
+
     private PluginResult RunRestoreab(string name, string source, string iid, string password, bool recycleSource)
     {
+        // [v3.6.0+] 候选顺序与主流程一致：规则(插件页密码 + 命中的优先规则) → 无密码 → 上次密码 → 常用密码优先 → 密码组
         var groupList = PasswordRules.LoadPasswordFile(Controller.Settings.PasswordFile);
         var priority = new List<string>();
+        // [v4.0.7] 插件页密码框为空/规则缺失时兜底用 re 插件默认密码 coop
         if (string.IsNullOrEmpty(password)) password = BottomExtractor.RestoreabDefaultPassword;
         if (!string.IsNullOrEmpty(password)) priority.Add(password);
         if (Controller.Settings.Data.TryGetValue("priority_rules", out var pr) && pr is true)
@@ -3609,6 +4281,8 @@ public partial class MainWindow : Window
         var candidates = PasswordRules.BuildCandidates(groupList, Controller.Settings.KnownPasswords,
             priority, lastFirst, usageEnabled ? Controller.Settings.GetPasswordUsage() : null);
         var lastPwd = Controller.Settings.KnownPasswords.FirstOrDefault(k => !string.IsNullOrEmpty(k)) ?? "";
+        // [v4.0.6] 把主程序目录与本机 Bandizip(bz.exe) 路径传给 re 插件：其处理 WinZip AES 等
+        // Python zipfile 不支持的加密 ZIP 时需要调用 bz.exe；插件在临时工作目录里自己找不到。
         var restoreabOpts = new Dictionary<string, object?> { ["app_dir"] = AppContext.BaseDirectory };
         try
         {
@@ -3617,11 +4291,13 @@ public partial class MainWindow : Window
             if (!string.IsNullOrEmpty(bzPath)) restoreabOpts["bz_path"] = bzPath;
         }
         catch (Exception) { }
+
         PluginResult? last = null;
         int attempt = 0;
         foreach (var pwd in candidates)
         {
             attempt++;
+            // [v3.1.0+] 三-二：日志显示每次密码尝试（不记明文，走 PasswordRules.DisplayPassword）
             var groupIndex = groupList.IndexOf(pwd);
             var label = pwd.Length == 0
                 ? "空密码"
@@ -3640,9 +4316,12 @@ public partial class MainWindow : Window
             PluginRunner.CleanupPluginWork(result.Workdir);
         }
         var fail = last ?? new PluginResult { Ok = false, Error = "所有密码均失败" };
+        // [v3.1.0+] 三-二 待补齐 ②：行状态/说明回写
         Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, "失败", fail.Error));
         return fail;
     }
+
+    /// <summary>restoreab 产物交付：单文件放源旁唯一名，多文件建 &lt;原名&gt;_还原/ 文件夹，压缩包投递主队列。</summary>
     private void DeliverRestoreab(string name, string source, string iid, PluginResult result, string pwd, bool recycleSource)
     {
         try
@@ -3661,6 +4340,7 @@ public partial class MainWindow : Window
                 var dest = FileOps.UniqueTarget(sourceDir, System.IO.Path.GetFileName(item));
                 File.Move(item, dest);
                 Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"还原成功：1 个文件 -> {dest}{(pwd.Length > 0 ? $"（密码：{PasswordRules.DisplayPassword(pwd)}）" : "")}"));
+                // [v3.1.0+] 行状态/落点回写（双击可打开）
                 Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, "成功", $"已还原：{System.IO.Path.GetFileName(dest)}"));
                 Controller.UiQueue.Enqueue(new UiMessage.PluginRowOutput(name, iid, dest));
                 if (ArchiveSniff.IsProbablyArchive(dest))
@@ -3692,6 +4372,8 @@ public partial class MainWindow : Window
             PluginRunner.CleanupPluginWork(result.Workdir);
         }
     }
+
+    /// <summary>[v3.4.5+] 解除伪装成功后将原伪装文件移入回收站（apate / restoreab 插件页选项，默认关；可撤销）。</summary>
     private void RecycleApateSource(string name, string source)
     {
         try
@@ -3710,13 +4392,17 @@ public partial class MainWindow : Window
             Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"原伪装文件移入回收站异常：{ex.Message}"));
         }
     }
+
     private PluginResult RunApate(string name, string source, string iid, string apateMode, int rounds, bool recycleSource)
     {
         bool loop = apateMode == "复制体一键解除";
+        // [v3.1.0+] 三-一：最多解除轮数来自插件页下拉（1/3/5/10，默认 5），「正常解除一次」固定 1 轮
         int maxRounds = loop ? Math.Clamp(rounds, 1, 10) : 1;
         var current = source;
         var workdirs = new List<string>();
         var sourceDir = System.IO.Path.GetDirectoryName(source)!;
+        // [v4.1.5] allow_non_archive=true：多层 apate 的中间层（仍是 mp4 壳）默认会被插件当「非压缩包」拒绝；
+        // 主程序拿到还原结果后按内容结构判断是否还有下一层（或最终为普通文件）。
         var revealOptions = new Dictionary<string, object?> { ["allow_non_archive"] = true };
         bool sourceStructural = ApateSniff.IsApateFile(source);
         try
@@ -3724,17 +4410,20 @@ public partial class MainWindow : Window
             for (int round = 0; round < maxRounds; round++)
             {
                 Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"第 {round + 1}/{maxRounds} 轮解除…"));
+                // [v4.1.5] 还原结果由主程序按内容分类：压缩包 / 下一层 apate 伪装 / 普通文件。
                 var result = Controller.PluginRunner.RunOnCopy(name, current, "", revealOptions);
                 if (result.Workdir.Length > 0) workdirs.Add(result.Workdir);
                 if (!result.Ok)
                 {
                     Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"解除失败：{System.IO.Path.GetFileName(source)} - {result.Error}"));
+                    // [v3.1.0+] 三-一 待补齐 ②：行状态/说明回写
                     Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, "失败", result.Error));
                     return result;
                 }
                 var restored = result.Output;
                 if (restored.Length == 0 || !File.Exists(restored))
                 {
+                    // [v3.4.5+] 插件返回成功却没给出产物（旧版用 continue 会空循环到「解除次数用尽」，误导）
                     var missing = new PluginResult { Ok = false, Error = "插件未返回还原结果" };
                     Controller.UiQueue.Enqueue(new UiMessage.PluginLog(name, $"解除失败：{System.IO.Path.GetFileName(source)} - {missing.Error}"));
                     Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, "失败", missing.Error));
@@ -3742,6 +4431,9 @@ public partial class MainWindow : Window
                 }
                 if (ArchiveSniff.HeaderIsArchive(restored))
                 {
+                    // 还原出的压缩包投递主队列
+                    // [v3.4.2+] 不再拼「_还原」，并剥掉源文件名里残留的原压缩包后缀（如 xxx.7Z.mp4 → xxx）：
+                    // 还原包命名为 xxx.7z，主队列解压出的文件夹/单文件自然就是 xxx（重名由 UniqueTarget 避让）。
                     var ext = FileTypes.KindExt.GetValueOrDefault(ArchiveSniff.SniffKind(restored), System.IO.Path.GetExtension(restored));
                     var stem = FileOps.RestoredArchiveStem(source);
                     var dest = FileOps.UniqueTarget(sourceDir, $"{stem}{ext}");
@@ -3753,6 +4445,7 @@ public partial class MainWindow : Window
                     if (recycleSource) RecycleApateSource(name, source);
                     return result;
                 }
+                // [v4.1.5] 内层仍是 apate 伪装层（多层伪装）：按内容结构判断（allow_non_archive 下普通文件也会被标 intermediate）。
                 if (ApateSniff.IsApateFile(restored))
                 {
                     if (round < maxRounds - 1)
@@ -3767,6 +4460,7 @@ public partial class MainWindow : Window
                     Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, "失败", noMore.Error));
                     return noMore;
                 }
+                // [v4.1.5] 非压缩包结果：源文件结构上不是 apate 伪装时放弃，避免命名疑似文件误还原出垃圾。
                 if (!sourceStructural)
                 {
                     var bad = new PluginResult { Ok = false, Error = "还原结果不是压缩格式，已放弃" };
@@ -3774,6 +4468,8 @@ public partial class MainWindow : Window
                     Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, "失败", bad.Error));
                     return bad;
                 }
+                // 普通文件（如 新建文本文档.txt.mp4 → 新建文本文档.txt）：解除成功但非压缩包，
+                // 直接放在源文件旁；目标名沿用清理后的主干名（已带扩展名时不再追加），无扩展名按内容补常见扩展名
                 var plainStem = FileOps.RestoredArchiveStem(source);
                 if (System.IO.Path.GetExtension(plainStem).Length == 0)
                     plainStem += ApateSniff.GuessExtension(restored);
@@ -3795,6 +4491,7 @@ public partial class MainWindow : Window
             foreach (var w in workdirs) PluginRunner.CleanupPluginWork(w);
         }
     }
+
     private void TogglePluginQueue(string name)
     {
         if (!_pluginPages.TryGetValue(name, out var state)) return;
@@ -3802,6 +4499,7 @@ public partial class MainWindow : Window
         else if (!state.Paused)
         {
             state.Paused = true;
+            // [v3.1.0+] 三-三：bil 的暂停走 control_file（协作暂停，当前 ffmpeg 步骤挂起）
             if (state.Kind == "bil") WriteBilControl(state, "pause");
             SetPluginButton(name, "继续");
             PluginLog(name, state.Kind == "bil" ? "已暂停（插件协作暂停，点「继续」恢复）" : "已暂停（当前文件处理完后停下）");
@@ -3814,11 +4512,13 @@ public partial class MainWindow : Window
             PluginLog(name, "已继续");
         }
     }
+
     private void ClearPluginQueue(string name)
     {
         if (!_pluginPages.TryGetValue(name, out var state)) return;
         state.Stop = true;
         state.Paused = false;
+        // [v3.1.0+] 三-三：bil 清空时同时写 control=stop，让卡在 RunOnCopy 的 worker 尽快回来
         if (state.Kind == "bil") WriteBilControl(state, "stop");
         state.Rows.Clear();
         state.RowInfo.Clear();
@@ -3826,6 +4526,8 @@ public partial class MainWindow : Window
         SetPluginButton(name, "开始");
         PluginLog(name, "队列已清空");
     }
+
+    // ==================== [v3.1.0+] bil 专属流程（三-三） ====================
     private PluginResult RunBil(string name, PluginPageState state, string source, string iid, PluginSnap snap)
     {
         var opts = new Dictionary<string, object?>
@@ -3845,6 +4547,7 @@ public partial class MainWindow : Window
         {
             result = Controller.PluginRunner.RunOnCopy(name, source, "", opts, w =>
             {
+                // workdir 建好即记录双通道路径，UI 轮询/写控制即可开始
                 state.BilStatusFile = System.IO.Path.Combine(w, "status.json");
                 state.BilControlFile = System.IO.Path.Combine(w, "control.json");
             });
@@ -3869,6 +4572,8 @@ public partial class MainWindow : Window
         }
         return result;
     }
+
+    /// <summary>bil 产物交付：默认落源缓存目录旁 &lt;缓存目录名&gt;_bil（已存在则复用），自定义则全落自定目录；保持相对结构。</summary>
     private string? DeliverBil(string name, string source, string iid, PluginResult result, string customOut)
     {
         try
@@ -3894,6 +4599,7 @@ public partial class MainWindow : Window
                 }
                 else
                 {
+                    // 单个 entry.json：缓存目录名 = 其所在文件夹
                     var parent = System.IO.Path.GetDirectoryName(source)!;
                     srcDir = System.IO.Path.GetDirectoryName(parent)!;
                     baseName = System.IO.Path.GetFileName(parent);
@@ -3923,6 +4629,8 @@ public partial class MainWindow : Window
             return null;
         }
     }
+
+    /// <summary>「中断当前」：写 control=stop 终止正在跑的 ffmpeg，当前行失败收尾后继续下一行。</summary>
     private void BilInterruptCurrent(string name)
     {
         if (!_pluginPages.TryGetValue(name, out var state) || !state.Processing) return;
@@ -3931,6 +4639,8 @@ public partial class MainWindow : Window
         else
             PluginLog(name, "控制通道尚未建立（任务刚开始或已结束），请稍候再试");
     }
+
+    /// <summary>写 bil control_file（run/pause/resume/stop）。路径未建立或写失败返回 false。</summary>
     private static bool WriteBilControl(PluginPageState state, string action)
     {
         var path = state.BilControlFile; // volatile 读一次
@@ -3943,6 +4653,8 @@ public partial class MainWindow : Window
         }
         catch (Exception) { return false; }
     }
+
+    /// <summary>打开输出目录：自定义目录优先，否则最近一次成功行的落点。</summary>
     private void BilOpenOutput(string name)
     {
         if (!_pluginPages.TryGetValue(name, out var state)) return;
@@ -3959,6 +4671,8 @@ public partial class MainWindow : Window
         }
         PluginLog(name, "默认输出位置在源缓存文件夹旁（<缓存目录名>_bil）；处理成功后可在队列行双击打开。");
     }
+
+    /// <summary>完整工具：启动 bil 插件目录里的 bil.exe（等价双击独立 GUI）。</summary>
     private void BilOpenFullTool(string name)
     {
         var info = PluginScanner.Scan(Controller.Settings).FirstOrDefault(i => i.Name == name);
@@ -3972,6 +4686,8 @@ public partial class MainWindow : Window
         }
         catch (Exception ex) { PluginLog(name, $"启动完整工具失败：{ex.Message}"); }
     }
+
+    /// <summary>手机缓存：设备预检 → 盘符形态找缓存目录 → MTP 形态递归找并打开（对应 Python 版三段式）。</summary>
     private void BilOpenPhoneCache(string name)
     {
         if (!_pluginPages.TryGetValue(name, out var state)) return;
@@ -4003,15 +4719,25 @@ public partial class MainWindow : Window
             finally { state.PhoneBusy = false; }
         });
     }
+
+    // ==================== [v3.2.0+] imgzip 专属流程 ====================
+    // 上半队列：拖入「含图片/视频、无压缩包、无子文件夹」的文件夹 → 头张图片作封面，
+    // 整个文件夹打包成 zip，再拼成「封面 + 压缩包」的伪装图片；也支持拖入图片压缩包（zip/rar/7z）→ 包内首张图片作封面 + 原压缩包；按选项决定是否把原文件夹/原压缩包移入回收站。
+    // 下半区：拖入「图片伪装的压缩包」→ 临时加 .zip 后缀并用系统默认应用打开，关闭后自动删后缀。
     private PluginResult RunImgzipFolder(string name, PluginPageState state, string source, string iid, bool deleteSource)
     {
+        // 核心算法在 Kernel/Core/ImgZipMaker.cs（可独立端到端测试）；这里只负责把结果写进队列行
+        // [v4.0.4] 传入 Settings：开启「设置 → 压缩图片」时，ImgZipMaker 先用 CaesiumCLT 预压缩封面图再伪装
         var rep = ImgZipMaker.Make(source, deleteSource, System.IO.Path.Combine(Controller.Settings.Dir, "tmp"), Controller.Settings);
         Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, rep.Status, rep.Detail));
         if (rep.Ok && rep.Output != null)
             Controller.UiQueue.Enqueue(new UiMessage.PluginRowOutput(name, iid, rep.Output));
         return new PluginResult { Ok = rep.Ok, Output = rep.Output ?? "", Error = rep.Detail, Reason = rep.Detail };
     }
+
+    // ---- imgzip 下半区：临时添加 .zip 后缀打开伪装包，关闭后自动清理 ----
     private const string ImgZipHintText = "⬇ 拖入「图片伪装的压缩包」：临时添加 .zip 后缀并用系统默认应用打开，关闭后自动删除后缀（也可点右侧按钮手动清理）";
+
     private void ImgZipStartOpen(string name, List<string> paths)
     {
         if (!_pluginPages.TryGetValue(name, out var state)) return;
@@ -4026,6 +4752,7 @@ public partial class MainWindow : Window
             if (state.OpenSessions.Any(s => string.Equals(s.Original, path, StringComparison.OrdinalIgnoreCase)))
                 continue; // 已在打开中
             var dir = System.IO.Path.GetDirectoryName(path)!;
+            // 添加后缀 .zip（例：sample.jpg → sample.jpg.zip）；用副本避免默认应用写入破坏原文件
             var tempZip = FileOps.UniqueTarget(dir, System.IO.Path.GetFileName(path) + ".zip");
             try { File.Copy(path, tempZip, false); }
             catch (Exception ex)
@@ -4048,6 +4775,8 @@ public partial class MainWindow : Window
             }
         }
     }
+
+    /// <summary>800ms 轮询临时打开窗口：出现后关闭即清理 .zip；20 秒内始终没检测到窗口则兜底清理。</summary>
     private void ImgZipPollOpenSessions()
     {
         foreach (var (name, state) in _pluginPages)
@@ -4078,6 +4807,7 @@ public partial class MainWindow : Window
                     : $"仍有 {state.OpenSessions.Count} 个临时 .zip 等待关闭或手动清理…";
         }
     }
+
     private static void ImgZipCleanupSession(PluginPageState state, ImgZipOpenSession s, string? message = null)
     {
         try { if (File.Exists(s.TempZip)) File.Delete(s.TempZip); }
@@ -4085,12 +4815,17 @@ public partial class MainWindow : Window
         state.OpenSessions.Remove(s);
         if (message != null && state.OpenStatusText != null) state.OpenStatusText.Text = message;
     }
+
     private void ImgZipFinishAllSessions(string name)
     {
         if (!_pluginPages.TryGetValue(name, out var state)) return;
         foreach (var s in state.OpenSessions.ToList()) ImgZipCleanupSession(state, s);
         if (state.OpenStatusText != null) state.OpenStatusText.Text = "已清理全部临时 .zip 后缀";
     }
+
+    // ==================== [v3.1.0+] 平摊整理专属流程（三-四） ====================
+    // 需求明确「直接整理拖入目录、结果落回原目录」，因此不走插件临时副本模式，
+    // 由主程序直接调用 Kernel 的 FlattenOrganizer 操作原目录（回收站可还原）。
     private PluginResult RunFlatten(string name, string source, string iid, string flattenMode)
     {
         if (!Directory.Exists(source))
@@ -4101,12 +4836,14 @@ public partial class MainWindow : Window
         var rep = flattenMode.StartsWith("模式二") ? FlattenOrganizer.RunMode2(source) : FlattenOrganizer.RunMode1(source);
         return FinishFlatten(name, rep, new[] { iid });
     }
+
     private PluginResult RunFlattenBatch(string name, PluginPageState state, List<string> paths)
     {
         var rep = FlattenOrganizer.RunMode3(paths);
         var iids = state.Rows.Where(r => r.Src != null && paths.Contains(r.Src, StringComparer.OrdinalIgnoreCase)).Select(r => r.Iid).ToList();
         return FinishFlatten(name, rep, iids);
     }
+
     private PluginResult FinishFlatten(string name, FlattenReport rep, IReadOnlyList<string> iids)
     {
         foreach (var line in rep.Logs)
@@ -4118,6 +4855,11 @@ public partial class MainWindow : Window
             Controller.UiQueue.Enqueue(new UiMessage.PluginRowStatus(name, iid, rowStatus, detail));
         return new PluginResult { Ok = rep.Failed == 0, Error = rep.Error ?? "" };
     }
+
+    /// <summary>
+    /// [v3.2.0+] 插件页取消日志区：过程/结果文字直接写进当前处理行的「说明」列，
+    /// 由 PluginRowStatus 在结束时覆盖为最终成功/失败与落点摘要。
+    /// </summary>
     private void PluginLog(string name, string text)
     {
         if (!_pluginPages.TryGetValue(name, out var state)) return;
@@ -4129,6 +4871,7 @@ public partial class MainWindow : Window
             if (row != null) row.Detail = Truncate((text ?? "").Replace("\r", " ").Replace("\n", " "), 140);
         });
     }
+
     private void SetPluginButton(string name, string text)
     {
         Dispatcher.Invoke(() =>
@@ -4137,6 +4880,7 @@ public partial class MainWindow : Window
                 state.ToggleBtn.Content = text;
         });
     }
+
     private void UpdatePluginRow(string name, string iid, string status, string detail)
     {
         Dispatcher.Invoke(() =>
@@ -4146,6 +4890,7 @@ public partial class MainWindow : Window
             if (row != null) { row.Status = status; row.Detail = detail; }
         });
     }
+
     private void UpdatePluginRowOutput(string name, string iid, string path)
     {
         Dispatcher.Invoke(() =>
@@ -4155,9 +4900,12 @@ public partial class MainWindow : Window
             if (row != null) row.Output = path;
         });
     }
+
     private void PollPluginStatus()
     {
         if (Controller.IsShutdown) return;
+        // [v3.1.0+] 三-三 待补齐 ②：bil 状态文件轮询（800ms）——进度条、状态文字、增量日志、行说明列。
+        // 适配器原子写 status_file（写 .tmp 再 os.replace），这里读到的永远是完整 JSON。
         foreach (var (name, state) in _pluginPages)
         {
             var statusPath = state.BilStatusFile;
@@ -4170,6 +4918,7 @@ public partial class MainWindow : Window
                 var pstate = root.TryGetProperty("state", out var s) ? s.GetString() ?? "" : "";
                 int done = root.TryGetProperty("done", out var d) && d.ValueKind == System.Text.Json.JsonValueKind.Number ? d.GetInt32() : 0;
                 int total = root.TryGetProperty("total", out var t) && t.ValueKind == System.Text.Json.JsonValueKind.Number ? t.GetInt32() : 0;
+
                 if (total > 0)
                 {
                     state.BilProgress.IsIndeterminate = false;
@@ -4188,6 +4937,8 @@ public partial class MainWindow : Window
                     _ => "",
                 };
                 if (text.Length > 0) state.BilStatusText!.Text = text;
+
+                // [v3.2.0+] 不再渲染增量日志，进度文字直接写进当前行说明列
                 if (state.BilCurrentIid != null && text.Length > 0)
                 {
                     var row = state.Rows.FirstOrDefault(r => r.Iid == state.BilCurrentIid);
@@ -4196,8 +4947,10 @@ public partial class MainWindow : Window
             }
             catch (Exception) { /* 状态文件损坏/占用：等下一轮 */ }
         }
+        // [v3.2.0+] imgzip 下半区「临时 .zip 后缀」自动跟踪与清理
         ImgZipPollOpenSessions();
     }
+
     private void OnCyclePluginWidth(object sender, RoutedEventArgs e)
     {
         var choices = new[] { 0, 480, 620 };
@@ -4211,13 +4964,206 @@ public partial class MainWindow : Window
         PluginPanel.Width = next == 0 ? 420 : next;
         BtnPluginWidth.Content = next == 0 ? "宽度 自动" : $"宽度 {next}";
     }
+
     private void OnCollapsePlugin(object sender, RoutedEventArgs e)
     {
         _pluginSideVisible = false;
         PluginPanel.Visibility = Visibility.Collapsed;
     }
+
+    // ==================== [v4.3.0] 系统托盘后台模式 ====================
+    public bool IsBallMode => _ballMode;
+    public bool IsTrayHidden => _trayHidden;
+    public bool TrayEnabled => Controller.Settings.Data.TryGetValue("tray_enable", out var v) && v is true;
+
+    private void SaveWindowGeometry()
+    {
+        try { Controller.Settings.Data["window_geometry"] = $"{Width:F0}x{Height:F0}+{Left:F0}+{Top:F0}"; }
+        catch (Exception) { }
+    }
+
+    /// <summary>右键 Q/W 且设置开启系统托盘：启动即隐藏主窗口，仅创建句柄 + 托盘图标，后台静默处理。</summary>
+    public void StartHiddenInTray()
+    {
+        // 悬浮球模式与纯托盘后台互斥：恢复悬浮球时由悬浮球流程负责主窗口隐藏/显示与 UI 泵
+        if (Controller.Settings.Data.TryGetValue("ball_mode", out var bm) && bm is true)
+        {
+            Show();
+            return;
+        }
+        if (!_trayIcon.Ensure())
+        {
+            // 托盘不可用绝不能隐形：回退正常显示主窗口
+            Show();
+            return;
+        }
+        try
+        {
+            // 仅创建窗口句柄（接收 WM_QUERYENDSESSION 等会话消息），不真正显示窗体
+            new WindowInteropHelper(this).EnsureHandle();
+        }
+        catch (Exception)
+        {
+            try { Show(); Hide(); } catch (Exception) { }
+        }
+        EnterTrayBackgroundMode(startup: true);
+    }
+
+    private bool TryHideToTray(CancelEventArgs e)
+    {
+        if (_ballMode) return false;
+        if (!_trayIcon.Ensure()) return false;
+        SaveWindowGeometry();
+        try { Controller.Settings.Save(); } catch (Exception) { }
+        e.Cancel = true;
+        Hide();
+        EnterTrayBackgroundMode(startup: false);
+        return true;
+    }
+
+    private void EnterTrayBackgroundMode(bool startup)
+    {
+        _trayHidden = true;
+        _forceExit = false;
+        try
+        {
+            // 低功耗：隐藏后 UI 泵降频到 200ms 且空闲时停表；队列轮询/插件轮询同步降频
+            _uiPump.Interval = TimeSpan.FromMilliseconds(200);
+            if (_launchQueueTimer != null) _launchQueueTimer.Interval = TimeSpan.FromMilliseconds(250);
+            if (_pluginRefresh != null) _pluginRefresh.Interval = TimeSpan.FromMilliseconds(1600);
+            _trayIcon.SetTrayTip(true);
+            EnsureUiPump();
+            MaybePauseUiPumpForTray();
+            if (!startup)
+                Log("已最小化到系统托盘后台运行（双击 exe 或托盘图标可恢复前台，托盘右键可退出程序）");
+            Win32.TrimWorkingSet();
+        }
+        catch (Exception) { }
+    }
+
+    private void EnsureUiPump()
+    {
+        try
+        {
+            var ms = _trayHidden ? 200 : 80;
+            if (Math.Abs(_uiPump.Interval.TotalMilliseconds - ms) > 1)
+                _uiPump.Interval = TimeSpan.FromMilliseconds(ms);
+            if (!_uiPump.IsEnabled) _uiPump.Start();
+        }
+        catch (Exception) { }
+    }
+
+    private bool HasBackgroundWork =>
+        Controller.HasPendingWork || !Controller.UiQueue.IsEmpty ||
+        _expandingCount > 0 || _pendingExternalMain.Count > 0 || _pendingExternalPlugins.Count > 0 ||
+        (_externalLaunchDebounce?.IsEnabled ?? false);
+
+    private void MaybePauseUiPumpForTray()
+    {
+        if (!_trayHidden) return;
+        if (HasBackgroundWork) return;
+        try { if (_uiPump.IsEnabled) _uiPump.Stop(); } catch (Exception) { }
+    }
+
+    private void OnControllerWorkStarted()
+    {
+        if (Dispatcher.CheckAccess())
+        {
+            if (_trayHidden) EnsureUiPump();
+        }
+        else
+        {
+            try { Dispatcher.BeginInvoke(new Action(() => { if (_trayHidden) EnsureUiPump(); })); }
+            catch (Exception) { }
+        }
+    }
+
+    /// <summary>再次双击 exe 或双击托盘图标：取消托盘后台/悬浮球状态，恢复主窗口前台（同一进程，队列不刷新）。</summary>
+    public void RestoreFromTrayOrBall()
+    {
+        if (_ballMode)
+        {
+            ExitBallFromBall();
+            return;
+        }
+        if (_trayHidden || !IsVisible)
+        {
+            ShowFromTray();
+            return;
+        }
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+        Win32.BringToFront(this);
+    }
+
+    private void UseNormalTimerRates()
+    {
+        try
+        {
+            _uiPump.Interval = TimeSpan.FromMilliseconds(80);
+            if (_launchQueueTimer != null) _launchQueueTimer.Interval = TimeSpan.FromMilliseconds(150);
+            if (_pluginRefresh != null) _pluginRefresh.Interval = TimeSpan.FromMilliseconds(800);
+        }
+        catch (Exception) { }
+    }
+
+    private void ShowFromTray()
+    {
+        bool wasHidden = _trayHidden;
+        _trayHidden = false;
+        _forceExit = false;
+        try
+        {
+            UseNormalTimerRates();
+            _trayIcon.StopFlash();
+            _trayIcon.SetTrayTip(false);
+            EnsureUiPump();
+        }
+        catch (Exception) { }
+        Show();
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+        Win32.BringToFront(this);
+        if (wasHidden)
+        {
+            // 立即处理隐藏期间积压的 UI 消息（队列与进度保持原样，不重置、不重新入队）
+            try { PumpUi(); } catch (Exception) { }
+        }
+    }
+
+    public void OpenSettingsFromTray()
+    {
+        RestoreFromTrayOrBall();
+        if (!_settingsVisible) ToggleSettingsPanel();
+    }
+
+    /// <summary>托盘菜单「退出程序」：真正退出（即使开启了系统托盘也不拦截隐藏）。</summary>
+    public void ExitFromTrayMenu()
+    {
+        _forceExit = true;
+        Close();
+    }
+
+    /// <summary>Windows 关机/注销/会话结束：立即终止解压（杀子进程）、停表、销毁托盘，不弹窗不阻塞。</summary>
+    public void PrepareForSystemShutdown()
+    {
+        if (_systemShutdown) return;
+        _systemShutdown = true;
+        try { _uiPump?.Stop(); } catch (Exception) { }
+        try { _pluginRefresh?.Stop(); } catch (Exception) { }
+        try { _launchQueueTimer?.Stop(); } catch (Exception) { }
+        try { _externalLaunchDebounce?.Stop(); } catch (Exception) { }
+        try { _trayIcon.Dispose(); } catch (Exception) { }
+        // Controller.Shutdown：置停止标志 + CancelAllEngines 杀掉所有在跑 bz/7z 子进程与并行密码试解子进程
+        try { Controller.Shutdown(); } catch (Exception) { }
+    }
+
+    // ==================== 悬浮球 ====================
     public void ToggleBallMode() => SetBallMode(!_ballMode);
+
+    // [v3.6.7+] 到底模式开关联动悬浮球待机表情，不打断转圈/结果态
     public void RefreshBallFace() => _ballWindow?.RefreshFace();
+
     private void SetBallMode(bool on)
     {
         if (on == _ballMode) return;
@@ -4226,9 +5172,18 @@ public partial class MainWindow : Window
         {
             try
             {
+                // [v4.3.0] 悬浮球模式与托盘后台互斥：清托盘后台标记、恢复常规计时器并确保 UI 泵运行
+                _trayHidden = false;
+                UseNormalTimerRates();
+                EnsureUiPump();
+                // [v3.0.8+] 先确保托盘图标存在：悬浮球模式下主窗口 Hide()，
+                // 托盘始终有可操作入口（双击恢复/右键退出），无需任务管理器强杀
                 _trayIcon.Ensure();
                 _ballWindow = new BallWindow(this);
                 _ballWindow.Show();
+                // [v3.0.8+] 悬浮球保险：Show() 后立刻校验是否真的可见。
+                // 若创建/显示失败（异常或窗口未激活），自动回退到正常模式，
+                // 保证桌面/任务栏始终有可操作入口，无需任务管理器强杀。
                 _ballWindow.Dispatcher.BeginInvoke(new Action(() =>
                 {
                     if (_ballMode && _ballWindow != null && !_ballWindow.IsVisible)
@@ -4240,6 +5195,7 @@ public partial class MainWindow : Window
             }
             catch (Exception)
             {
+                // 进入悬浮球失败：退回正常模式，绝不让程序"隐形"
                 _ballMode = false;
                 if (_ballWindow != null) { try { _ballWindow.Close(); } catch (Exception) { } _ballWindow = null; }
                 Show();
@@ -4251,6 +5207,9 @@ public partial class MainWindow : Window
         {
             if (_ballWindow != null) { try { _ballWindow.Close(); } catch (Exception) { } _ballWindow = null; }
             CollapseSettingsPanel(); // [v3.6.7+] 退出悬浮球回到正常队列页
+            _trayIcon.StopFlash();
+            _trayIcon.SetTrayTip(false);
+            if (!TrayEnabled) _trayIcon.Dispose();
             Show();
             Activate();
             SyncPluginPanel();
@@ -4259,6 +5218,11 @@ public partial class MainWindow : Window
         Controller.Settings.Save();
         BtnBall.Content = on ? "◉ 悬浮球：开" : "◉ 悬浮球模式";
     }
+
+    // [v3.6.7+] 退出悬浮球时收起设置页、回到正常队列页面。
+    // 旧实现只 Show() 主窗口：若进球前设置页是展开的（如右键「设置界面」进过设置再开球），
+    // 取消悬浮球后会直接停在设置页。仅显式点击「设置界面」菜单时，
+    // 调用方才在 ExitBallFromBall() 之后紧跟 ToggleSettingsPanel() 打开设置。
     public void CollapseSettingsPanel()
     {
         if (!_settingsVisible && SettingsPanel.Visibility != Visibility.Visible) return;
@@ -4266,14 +5230,20 @@ public partial class MainWindow : Window
         SettingsPanel.Visibility = Visibility.Collapsed;
         BtnSettings.Content = "⚙ 设置";
     }
+
     public void ExitBallFromBall()
     {
         _ballMode = false;
         Controller.Settings.Data["ball_mode"] = false;
         Controller.Settings.Save();
         BtnBall.Content = "◉ 悬浮球模式";
+        // [v3.0.8+] 退出时务必关闭悬浮球窗口，否则残留一个孤儿窗口
         if (_ballWindow != null) { try { _ballWindow.Close(); } catch (Exception) { } _ballWindow = null; }
         CollapseSettingsPanel(); // [v3.6.7+] 固定回到正常队列页面，不自动进入设置页
+        _trayIcon.StopFlash();
+        _trayIcon.SetTrayTip(false);
+        // [v4.3.0] 未开启系统托盘时，悬浮球退出后不再需要托盘保险图标
+        if (!TrayEnabled) _trayIcon.Dispose();
         Show();
         Activate();
         SyncPluginPanel();

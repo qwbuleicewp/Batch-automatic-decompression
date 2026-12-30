@@ -175,8 +175,28 @@ public class AppController
         ["success"] = 0, ["skipped"] = 0, ["failed"] = 0, ["cancelled"] = 0,
     };
 
-    /// <summary>一批处理完的回调（正常模式闪标题 / 悬浮球换图标）。</summary>
+    /// <summary>一批处理完的回调（正常模式闪标题 / 悬浮球换图标 / 托盘图标闪烁）。</summary>
     public event Action<string>? BatchFinished;
+
+    /// <summary>[v4.3.0] 新任务已入队（UI 泵在托盘后台可能处于休眠态，用此事件唤醒）。</summary>
+    public event Action? WorkStarted;
+
+    /// <summary>[v4.3.0] 是否仍有待处理/在跑的解压或预检/展开任务（托盘后台据此决定是否休眠 UI 泵）。</summary>
+    public bool HasPendingWork
+    {
+        get
+        {
+            lock (_queueLock)
+            {
+                if (_pending > 0 || _pendingChecks > 0 || Volatile.Read(ref _activeRuns) > 0 || Busy || _stopPending) return true;
+            }
+            lock (_expandLock)
+            {
+                if (_expandRunning || _pendingExpands.Count > 0) return true;
+            }
+            return false;
+        }
+    }
 
     public AppController(SettingsStore? settings = null, IExtractEngine? engine = null)
     {
@@ -1117,6 +1137,7 @@ public class AppController
             UiQueue.Enqueue(new UiMessage.Log(jobs.Count > 0
                 ? $"已加入队列：{added} 个文件（其中 {jobs.Count} 组分卷后台校验中）"
                 : $"已加入队列：{added} 个文件"));
+            try { WorkStarted?.Invoke(); } catch (Exception) { }
         }
         return added;
     }
@@ -1318,6 +1339,7 @@ public class AppController
                 {
                     if (!AcceptPrecheck(job)) return;
                     _queue.Add(new WorkItem(job.Iid, job.Path, new List<string> { job.Path }, job.Mode, job.RootDir, job.OutputDir));
+                    Monitor.PulseAll(_queueLock);
                     UiQueue.Enqueue(new UiMessage.Status(job.Iid, "排队中", "普通压缩包（非分卷）"));
                 }
                 UiQueue.Enqueue(new UiMessage.Log($"非分卷，直接解压：{System.IO.Path.GetFileName(job.Path)}"));
@@ -1353,6 +1375,7 @@ public class AppController
                     }
                     _queue.Add(new WorkItem(job.Iid, rep,
                         new List<string>(members), job.Mode, job.RootDir, job.OutputDir, forcedGroup));
+                    Monitor.PulseAll(_queueLock);
                     UiQueue.Enqueue(new UiMessage.Status(job.Iid, "排队中", $"分卷完整：{members.Count} 卷"));
                 }
                 if (changeTo != null) UiQueue.Enqueue(new UiMessage.QueueSrc(job.Iid, changeTo));
@@ -1624,10 +1647,11 @@ public class AppController
             if (item == null)
             {
                 if (_shutdown || (_singleThreadFallback && st.Index != 0)) return;
+                // [v4.3.0] 空闲/暂停/终止等待统一进入 Monitor.Wait（500ms 安全超时，状态变化均会 PulseAll 立即唤醒）：
+                // 旧实现暂停/终止态不 Wait 会空转占 CPU，托盘后台低功耗要求空闲时不忙等
                 lock (_queueLock)
                 {
-                    if (!_shutdown && !_stop && !_pause)
-                        Monitor.Wait(_queueLock, 100);
+                    if (!_shutdown) Monitor.Wait(_queueLock, 500);
                 }
                 continue;
             }
@@ -1803,6 +1827,7 @@ public class AppController
                 {
                     _stopPending = false;
                     _stop = false;
+                    Monitor.PulseAll(_queueLock);
                 }
                 noPending = _pending <= 0;
                 if (noPending && _batchHadSuccess)
