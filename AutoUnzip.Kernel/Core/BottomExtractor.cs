@@ -297,7 +297,11 @@ public sealed class BottomExtractor
         //   ① apate 结构命中（apate 文件内部也含压缩包字节，必须先于 RE 判定）；
         //   ② RE 结构命中（PDF/图片前缀 + 合法内嵌容器，不再依赖 .pdf 后缀）；
         //   ③ apate 命名可疑（.7z.mp4 / .mp4.mp4.mp4）最后尝试，失败继续常规流程。
-        if (!ArchiveSniff.HeaderIsArchive(path))
+        // [v4.2.8] 已由分卷预检验证的异名 zip 分卷主卷（如 1111.zip，文件头可能是续接压缩数据而非 PK）
+        // 必须直接交给 Processor 按分卷组处理，不能先走 apate/restoreab 伪装识别（否则会被误当伪装剥壳）。
+        bool isForcedVolumeMember = _forcedVolumeGroup != null && _forcedVolumeGroup.Count > 0 &&
+            _forcedVolumeGroup.Any(p => string.Equals(SafeFull(p), full, StringComparison.OrdinalIgnoreCase));
+        if (!isForcedVolumeMember && !ArchiveSniff.HeaderIsArchive(path))
         {
             if (_apate != null && ApateSniff.IsApateFile(path))
             {

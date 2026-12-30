@@ -612,7 +612,8 @@ public class AppController
     public sealed record DropExpansion(List<DropItem> Items, List<string> Logs);
     // [v3.7.7+] 展开 + 分卷/预检判定的完整计划（全部只读计算，无共享状态变更）
     public sealed record DropPlanItem(DropItem Drop, string? PrecheckGroupKey, string? VolumeGroup);
-    public sealed record DropPlan(List<DropPlanItem> Items, List<string> Logs, List<string> Batch);
+    public sealed record DropPlan(List<DropPlanItem> Items, List<string> Logs, List<string> Batch,
+        bool BottomMode = false);
 
     public ExpandOptions ExpandOptionsSnapshot()
     {
@@ -851,12 +852,18 @@ public class AppController
                 return new DropPlan(new List<DropPlanItem>(), new List<string>(), new List<string>());
             var path = drop.Path;
             var part = VolumePrecheck.Parse(path);
+            bool needsPrecheck = VolumePrecheck.NeedsPrecheck(path, batch, batchDirCache);
             string? precheckKey = null;
             string? group = null;
-            if (part != null && VolumePrecheck.NeedsPrecheck(path, batch))
+            if (part != null && needsPrecheck)
             {
                 // [v4.1.6] 作用域键：不同目录各自的完整同名分卷组（正常\001+002 与 分开\1\001+分开\2\002）不再互相去重
                 precheckKey = VolumePrecheck.GroupScopeKey(path, batch);
+            }
+            else if (needsPrecheck)
+            {
+                // [zip 异主干] .zip 主卷（Parse 为 null 但同批存在异主干 .zNN 分卷）：单独建作用域键
+                precheckKey = VolumePrecheck.ZipMainScopeKey(path);
             }
             else
             {
@@ -875,7 +882,7 @@ public class AppController
         var logs = new List<string>(exp.Logs);
         // [第四节 新想法 3] 自动创建 / 空路径 / 无效路径回退提示，统一随本批日志输出一次
         if (!string.IsNullOrEmpty(opt.OutputNote)) logs.Insert(0, "输出位置：" + opt.OutputNote);
-        return new DropPlan(items, logs, batch);
+        return new DropPlan(items, logs, batch, opt.Bottom);
     }
 
     private long SnapshotEpoch()
@@ -1102,7 +1109,7 @@ public class AppController
         if (jobs.Count > 0)
         {
             EnqueueBusy(true);
-            StartPrecheckBatch(jobs, plan.Batch, list);
+            StartPrecheckBatch(jobs, plan.Batch, list, plan.Items.Select(i => i.Drop.Path).ToList(), plan.BottomMode);
         }
         if (added > 0)
         {
@@ -1115,7 +1122,8 @@ public class AppController
     }
 
     // ---- [v3.4.0+] 分卷完整性后台预检 ----
-    private void StartPrecheckBatch(List<PrecheckJob> jobs, List<string> batch, IReadOnlyList<string> dropPaths)
+    private void StartPrecheckBatch(List<PrecheckJob> jobs, List<string> batch, IReadOnlyList<string> dropPaths,
+        IReadOnlyList<string> planItemPaths, bool bottomMode)
     {
         // [v3.7.7+] 引擎探测（注册表/文件检查）也移入后台，提交点不再占用 UI 线程
         Task.Run(() =>
@@ -1128,6 +1136,8 @@ public class AppController
             // 无外部 7z/bz 引擎时不试拼、不自动配对，仅用候选集合决定缺卷时的「纯净文件夹」提示。
             var precheckPaths = jobs.Select(j => j.Path).ToList();
             var candidates = CrossStemVolumeResolver.FindCandidateGroups(precheckPaths);
+            // [zip 异主干] 追加 zip 分卷（主卷 .zip + 分卷 .zNN）的异主干候选组
+            candidates.AddRange(CrossStemVolumeResolver.FindZipDiskGroups(precheckPaths));
             var pairCandidates = new HashSet<string>(candidates.SelectMany(g => g), StringComparer.OrdinalIgnoreCase);
             var candidateGroupByPath = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             foreach (var g in candidates)
@@ -1136,10 +1146,53 @@ public class AppController
             {
                 lock (_queueLock) return _stop || _shutdown;
             }
-            var verified = CrossStemVolumeResolver.ResolveCandidates(candidates, seven, bz, PairCancelled);
+            // [v4.2.8] 确认是分卷组但缺卷的成员 → 缺卷说明（队列行显示「分卷不完整」）
+            var incompleteByPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var verified = CrossStemVolumeResolver.ResolveCandidates(candidates, seven, bz, PairCancelled,
+                incompleteByPath);
             var groupByPath = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             foreach (var g in verified)
                 foreach (var p in g) groupByPath[p] = g;
+
+            // [v4.2.10] 异主干/异名分卷组配对成功后，按「合并后的整组 = 一个包」重新计算落点与模式：
+            // 展开阶段跨名分卷会被当成多个独立包（同一目录多包 → wrap；跨目录各算各的 land），
+            // 配对成功后若仍沿用旧落点，会在原目录里套出 1111\、25874125842\、1\ 之类的多余文件夹。
+            string FullKey(string p)
+            {
+                try { return System.IO.Path.GetFullPath(p); }
+                catch (Exception) { return p; }
+            }
+            var verifiedMemberKeys = new HashSet<string>(
+                verified.SelectMany(g => g).Select(FullKey), StringComparer.OrdinalIgnoreCase);
+            var planKeys = planItemPaths.Select(FullKey).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            int logicalPackages = verified.Count + planKeys.Count(k => !verifiedMemberKeys.Contains(k));
+            var placementByLead = new Dictionary<string, (string Mode, string? RootDir)>(StringComparer.OrdinalIgnoreCase);
+            foreach (var g in verified)
+            {
+                if (g.Count == 0) continue;
+                string? boundary = null;
+                foreach (var d in dropPaths)
+                {
+                    if (!Directory.Exists(d)) continue;
+                    if (!g.All(m => IsPathUnderDir(m, d))) continue;
+                    if (boundary == null || d.Length > boundary.Length) boundary = d;
+                }
+                if (boundary == null) continue; // 直接拖入散文件：保持原有 archive 落点
+                var land = CommonAncestorDir(g, boundary);
+                if (string.IsNullOrEmpty(land)) continue;
+                var landKey = NormalizeDir(land);
+                int otherAtLand = planKeys.Count(k => !verifiedMemberKeys.Contains(k) &&
+                    string.Equals(NormalizeDir(System.IO.Path.GetDirectoryName(k) ?? ""), landKey,
+                        StringComparison.OrdinalIgnoreCase));
+                // 同落点还有别的独立包 → 各包仍按包名 wrap，避免互相覆盖；否则整组按单包规则摊入
+                // （到底模式 bottom_root；普通模式 into_root）。整个拖入只有这一个包时按拖入根摊平。
+                var placement = otherAtLand > 0
+                    ? ("wrap", (string?)null)
+                    : bottomMode
+                        ? ("bottom_root", logicalPackages == 1 ? NormalizeDir(boundary) : land)
+                        : ("into_root", land);
+                placementByLead[FullKey(g[0])] = placement;
+            }
 
             string? DropRootFor(string path)
             {
@@ -1169,6 +1222,14 @@ public class AppController
                     if (group != null && !string.Equals(job.Path, group[0], StringComparison.OrdinalIgnoreCase))
                     {
                         FinishMergedPrecheckJob(job, group[0]);
+                        return;
+                    }
+                    if (group != null && placementByLead.TryGetValue(FullKey(job.Path), out var placement))
+                        job = job with { Mode = placement.Mode, RootDir = placement.RootDir };
+                    // 已确认属于某个分卷组但该组缺卷：直接标记「分卷不完整」，不进入解压
+                    if (incompleteByPath.TryGetValue(job.Path, out var incompleteDetail))
+                    {
+                        FinishPrecheckWithError(job, incompleteDetail);
                         return;
                     }
                     // 仅扫描该组代表卷所在目录（含有限深度子目录）+ 同批拖入文件，
@@ -1249,6 +1310,19 @@ public class AppController
     {
         try
         {
+            // [v4.2.8] 防御性兜底：被带进预检但不是分卷命名、也没被异主干配对验证为分卷（如普通 .zip），
+            // 绝不报「分卷预检异常」，直接按普通文件进入解压队列。
+            if (forcedGroup == null && VolumePrecheck.Parse(job.Path) == null)
+            {
+                lock (_queueLock)
+                {
+                    if (!AcceptPrecheck(job)) return;
+                    _queue.Add(new WorkItem(job.Iid, job.Path, new List<string> { job.Path }, job.Mode, job.RootDir, job.OutputDir));
+                    UiQueue.Enqueue(new UiMessage.Status(job.Iid, "排队中", "普通压缩包（非分卷）"));
+                }
+                UiQueue.Enqueue(new UiMessage.Log($"非分卷，直接解压：{System.IO.Path.GetFileName(job.Path)}"));
+                return;
+            }
             var result = forcedGroup == null ? VolumePrecheck.CheckGroup(job.Path, pool, seven) : null;
             // 参与异主干候选配对但试拼未通过时，孤立的 .001 不能因「自身编号从 1 起连续」被误判为完整单卷
             bool loneCandidate = forcedGroup == null && pairCandidates != null && pairCandidates.Contains(job.Path)
@@ -1342,6 +1416,8 @@ public class AppController
         {
             if (AcceptPrecheck(job))
             {
+                if (detail.StartsWith("分卷不完整", StringComparison.Ordinal))
+                    UiQueue.Enqueue(new UiMessage.Log($"分卷不完整：{System.IO.Path.GetFileName(job.Path)} — {detail}"));
                 UiQueue.Enqueue(new UiMessage.Done(job.Iid,
                     new FileReport(job.Path, "failed", detail) { StatusLabel = "分卷不完整" }));
                 ReleasePathLocked(job.Path);

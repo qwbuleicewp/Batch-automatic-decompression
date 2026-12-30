@@ -396,6 +396,9 @@ public static class ArchiveSniff
             l0.Add((i0.Value.stem, name));
         }
 
+        // [zip 异主干] 异主干 zip 分卷组证据（编号 1 分卷文件头 + 异主干 .zip 主卷）
+        bool hasZipGroup = VolumePrecheck.HasCrossStemZipGroup(allFiles);
+
         foreach (var name in allFiles.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
         {
             var ext = System.IO.Path.GetExtension(name).ToLowerInvariant();
@@ -416,6 +419,12 @@ public static class ArchiveSniff
                     // 仅当同批（拖入文件夹内）存在编号互补、位宽相同、主干不同的伙伴时才收录孤立编号卷，
                     // 避免把 photo.2024.jpg 等普通文件误收进队列；最终是否配对仍由试拼验证决定。
                     if (HasCrossStemComplement(name, info.Value, byWidthNum)) { found.Add(name); continue; }
+                }
+                // [zip 异主干] .zNN 分卷：存在异主干 zip 分卷组证据时收集（中间分卷文件头可能是续接数据）
+                if (hasZipGroup)
+                {
+                    var zp = VolumePrecheck.Parse(name);
+                    if (zp != null && zp.IsZipDisk && zp.Number >= 1) { found.Add(name); continue; }
                 }
                 if (includeOthers) found.Add(name);
             }

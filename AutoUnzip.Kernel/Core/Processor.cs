@@ -163,21 +163,33 @@ public class Processor
                 _log($"  · 识别为分卷组：{group.Count} 卷，首卷 {System.IO.Path.GetFileName(first)}");
                 if (!ArchiveSniff.HeaderIsArchive(first))
                 {
-                    // [v4.2.0] 首卷头不是压缩格式：先按字节定位器找前缀伪装（copy /b a.mp4+b.7z.001）
-                    var locFirst = PrefixStripLocator.Inspect(first);
-                    if (locFirst.Matched && locFirst.Offset > 0)
+                    // [zip 异主干] forcedGroup 首卷是 zip 主卷时直接走分卷改名解压（zip 分卷主卷文件头可能非 PK）
+                    if (forcedVolumeGroup != null && VolumePrecheck.ParseZipMain(first) != null)
                     {
-                        _log($"  · 首卷前缀伪装：{locFirst.Reason}");
-                        var prefixedReport = ProcessPrefixedVolumeGroup(group, path, locFirst, placeMode,
-                            extractRoot, outputDir, customTargetDir);
+                        var zipReport = ProcessVolumeGroup(group, path, placeMode, extractRoot, outputDir, customTargetDir);
                         if (Aborted) return CancelledReport(path);
-                        if (prefixedReport.Status == "success") return prefixedReport;
-                        if (prefixedReport.StatusLabel == SpacePrecheck.FailStatusLabel) return prefixedReport;
-                        _log("  · 按前缀分卷解压未成功，改按单个文件尝试");
+                        if (zipReport.Status == "success") return zipReport;
+                        if (zipReport.StatusLabel == SpacePrecheck.FailStatusLabel) return zipReport;
+                        _log("  · 按 zip 分卷解压未成功，改按单个文件尝试");
                     }
                     else
                     {
-                        _log("  · 首卷文件头不是压缩格式，不是有效分卷");
+                        // [v4.2.0] 首卷头不是压缩格式：先按字节定位器找前缀伪装（copy /b a.mp4+b.7z.001）
+                        var locFirst = PrefixStripLocator.Inspect(first);
+                        if (locFirst.Matched && locFirst.Offset > 0)
+                        {
+                            _log($"  · 首卷前缀伪装：{locFirst.Reason}");
+                            var prefixedReport = ProcessPrefixedVolumeGroup(group, path, locFirst, placeMode,
+                                extractRoot, outputDir, customTargetDir);
+                            if (Aborted) return CancelledReport(path);
+                            if (prefixedReport.Status == "success") return prefixedReport;
+                            if (prefixedReport.StatusLabel == SpacePrecheck.FailStatusLabel) return prefixedReport;
+                            _log("  · 按前缀分卷解压未成功，改按单个文件尝试");
+                        }
+                        else
+                        {
+                            _log("  · 首卷文件头不是压缩格式，不是有效分卷");
+                        }
                     }
                 }
                 else
@@ -268,10 +280,20 @@ public class Processor
             foreach (var member in group)
             {
                 counter++;
-                var info = VolumeDetect.SplitVolumeInfo(member);
-                var number = info?.number ?? counter.ToString().PadLeft(3, '0');
-                var width = number.Length;
-                var stdName = $"{stemText}.{int.Parse(number).ToString().PadLeft(width, '0')}";
+                // [zip 异主干] zip 分卷组按统一主干命名（主卷 .zip / 分卷 .zNN）；其余走数字分卷命名
+                var zipStd = VolumePrecheck.ZipVolumeStdName(member, stemText);
+                string stdName;
+                if (zipStd != null)
+                {
+                    stdName = zipStd;
+                }
+                else
+                {
+                    var info = VolumeDetect.SplitVolumeInfo(member);
+                    var number = info?.number ?? counter.ToString().PadLeft(3, '0');
+                    var width = number.Length;
+                    stdName = $"{stemText}.{int.Parse(number).ToString().PadLeft(width, '0')}";
+                }
                 var tmpName = $"{stdName}.__tmp{FileOps.NextStageCounter()}";
                 var tmpPath = System.IO.Path.Combine(folder, tmpName);
                 File.Move(member, tmpPath);
